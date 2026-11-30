@@ -91,7 +91,7 @@ void RenderPipeline::LoadINI()
 	mLanguage = ini.GetValue("Overlay", "Language", "auto");
 	mLogMenuMetrics = ini.GetBoolValue("Debug", "LogMenuMetrics", false);
 	mScreenshotDiagnostics = ini.GetBoolValue("Debug", "ScreenshotDiagnostics", false);
-	mQualityLevel = std::clamp(mQualityLevel, 0, 4);
+	mQualityLevel = std::clamp(mQualityLevel, 0, MaxQuality(mUpscaleType));
     TheosRenderPipeline::Appearance::Runtime::Get().Configure(TheosRenderPipeline::Appearance::Runtime::Load(ini));
 
 	// A reload after the feature exists (e.g. kDataLoaded) must not stomp the

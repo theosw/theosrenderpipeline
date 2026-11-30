@@ -33,13 +33,37 @@ int main()
     }
     {
         const auto dlaa = Upscaler::ForAdapter({3, 2, 11, true, true}, false);
-        Require(dlaa.mode == 4 && dlaa.quality == 4, "DLAA on another GPU runs XeSS Ultra Quality");
+        Require(dlaa.mode == 4 && dlaa.quality == kNativeQuality, "DLAA on another GPU runs XeSS native AA");
         Require(Upscaler::ForAdapter({3, 2, 11, true, true}, true).mode == 3, "NVIDIA keeps DLAA");
         Require(Upscaler::ForAdapter({7, 9, 11, true, true}, false).mode == 4, "an invalid saved mode on another GPU still runs XeSS");
         Upscaler::Configuration configuration;
         configuration.Initialize(dlaa);
-        Require(configuration.Startup().AllocationQuality() == 4 && !configuration.Unsaved(),
-            "the substituted XeSS allocates Ultra Quality and is not reported as an unsaved edit");
+        Require(configuration.Startup().AllocationQuality() == kNativeQuality && !configuration.Unsaved(),
+            "the substituted XeSS allocates native AA and is not reported as an unsaved edit");
+    }
+    for (const int mode : {4, 5, 6}) {
+        // XeSS and FSR keep native AA (5) through sanitizing, save and restart.
+        const Upscaler::Creation native{mode, kNativeQuality, 11, true, true};
+        Require(Upscaler::Sanitize(native).quality == kNativeQuality && RendersNative(mode, kNativeQuality),
+            "XeSS/FSR native AA survives sanitizing");
+        Require(Upscaler::ForAdapter(native, false) == native && Upscaler::ForAdapter(native, true) == native,
+            "XeSS/FSR native AA is unchanged on any GPU");
+        Require(Upscaler::Sanitize({mode, 9, 11, true, true}).quality == kNativeQuality, "out-of-range quality clamps to native AA");
+        Upscaler::Configuration configuration;
+        configuration.Initialize({mode, 2, 11, true, true});
+        configuration.Request(native);
+        Require(configuration.NeedsRestart() && configuration.LiveCandidate().quality == 2,
+            "native AA waits for restart; the live allocation keeps its size");
+        configuration.Saved(); configuration.Initialize(configuration.Persisted());
+        Require(configuration.Startup().AllocationQuality() == kNativeQuality && !configuration.NeedsRestart(),
+            "native AA allocates after restart");
+    }
+    {
+        // DLSS has no native scale: it reaches native through DLAA.
+        Require(Upscaler::Sanitize({0, kNativeQuality, 11, true, true}).quality == 4, "DLSS clamps native to Ultra Quality");
+        Require(Upscaler::Sanitize({3, 2, 11, true, true}).AllocationQuality() == kNativeQuality && RendersNative(3, 0),
+            "DLAA allocates native");
+        Require(!RendersNative(0, 4) && !RendersNative(4, 4) && !RendersNative(5, 4), "scaled presets are not native");
     }
     constexpr int outputs[][2]{{5120,1440}, {1920,1080}, {2560,1440}, {3840,2160}, {1919,1079}};
     constexpr int expected[][2]{{2560,720}, {2970,835}, {3413,960}, {1707,480}, {3982,1120}, {5120,1440}};

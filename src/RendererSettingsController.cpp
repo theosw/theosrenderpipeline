@@ -157,7 +157,7 @@ RendererSettingsResult RendererSettingsController::Apply(const RendererSettingsD
     }
     upscaler_.mToggleOverlayHotkey = settingsDraft.menuHotkey;
     upscaler_.mUpscaleType = settingsDraft.upscaleType;
-    upscaler_.mQualityLevel = std::clamp(settingsDraft.qualityLevel, 0, 4);
+    upscaler_.mQualityLevel = std::clamp(settingsDraft.qualityLevel, 0, MaxQuality(settingsDraft.upscaleType));
     upscaler_.mDLSSPreset = settingsDraft.dlssPreset;
     upscaler_.mAutoExposure = settingsDraft.autoExposure;
     upscaler_.mSharpening = settingsDraft.sharpening;

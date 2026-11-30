@@ -20,18 +20,18 @@ namespace TheosRenderPipeline::Upscaler
         value.mode = value.mode == ::UpscaleType::DLAA || value.mode == ::UpscaleType::XeSS || IsFSR(value.mode)
                          ? value.mode
                          : static_cast<int>(::UpscaleType::DLSS);
-        value.quality = std::clamp(value.quality, 0, 4);
+        value.quality = std::clamp(value.quality, 0, MaxQuality(value.mode));
         value.preset = TheosRenderPipeline::DLSSPreset::Sanitize(value.preset);
         return value;
     }
 
     // DLSS and DLAA need an NVIDIA GPU. Elsewhere XeSS runs for the session,
-    // keeping the quality index (same order); DLAA takes Ultra Quality.
+    // keeping the quality index (same order); DLAA takes XeSS native AA.
     inline Creation ForAdapter(Creation value, bool nvidiaAdapter)
     {
         value = Sanitize(value);
         if (nvidiaAdapter || value.mode == ::UpscaleType::XeSS || IsFSR(value.mode)) { return value; }
-        if (value.mode == ::UpscaleType::DLAA) { value.quality = 4; }
+        if (value.mode == ::UpscaleType::DLAA) { value.quality = kNativeQuality; }
         value.mode = ::UpscaleType::XeSS;
         return value;
     }
