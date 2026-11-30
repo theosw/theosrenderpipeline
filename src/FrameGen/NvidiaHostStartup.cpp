@@ -108,6 +108,10 @@ HRESULT NvidiaHost::CreateSwapChain(IDXGIFactory* a_factory, ID3D11Device* a_dev
     backend.ConfigureANRFlipMetering(settings.sourceDLSSG.flipMetering);
     backend.RequestANRMultiplier(settings.sourceDLSSG.generation.generatedFrames + 1);
     backend.ConfigureXeFGTensor(settings.sourceDLSSG.xefgTensorCores);
+    TheosRenderPipeline::XeFGPresenter::RequestAMDBackend(settings.sourceDLSSG.xefgUseAMD);
+    TheosRenderPipeline::XeFGPresenter::RequestAMDTuning({settings.sourceDLSSG.xefgAMDAsync, settings.sourceDLSSG.xefgAMDHybridSpin,
+        settings.sourceDLSSG.xefgAMDWaitOnFence, settings.sourceDLSSG.xefgAMDSafetyMarginMs, settings.sourceDLSSG.xefgAMDVarianceFactor,
+        settings.sourceDLSSG.xefgAMDDiagnostics});
     backend.ConfigureXeFGVSyncCadence(settings.sourceDLSSG.xefgEvenPacing);
     backend.ConfigureCommunityLens(settings.sourceDLSSG.communityLens);
     if (settings.sourceDLSSG.fsrWatermark) {

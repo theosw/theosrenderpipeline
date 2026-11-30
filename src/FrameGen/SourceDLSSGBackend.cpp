@@ -488,7 +488,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		} else if (intelStartup) {
 			if (!CheckXeFG(xefg_.Create(device12_.Get(), queue_.Get(), nativeFactory_.Get(), desc, XeFGStartupInvertedDepth(communityShaders), &native, 0,
 					XeFGConfiguration(), IntelPipelines(XeFGPipelineCache(), xefg_.PipelineCacheName(), xefg_.RuntimeModule()), nullptr, XeFGVSyncCadence()))) { return fault_; }
-			providerStatus_ = "Intel XeFG presenter; latency owner=XeLL";
+			providerStatus_ = xefg_.UsingAMD() ? "AMD FSR frame generation presenter (XeFG slot)" : "Intel XeFG presenter; latency owner=XeLL";
 		} else if (!Check(streamlineFactory_->CreateSwapChain(queue_.Get(), &desc, &native), "Streamline swapchain")) { return fault_; }
 		retainedNative_ = native;
 		PollDisplayHDR(true);
