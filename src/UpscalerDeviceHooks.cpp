@@ -253,10 +253,13 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChain(IDXGIAdapter* pAdapter, D3D_DRIV
         {
             // Prefer a MinHook inline entry detour so IDXGIFactory's vtable slot
             // stays unchanged for DXGI hooks (e.g. CS Video Fix / MinHook) that
-            // resolve their trampoline via this->vtable[10] at call time.
+            // resolve their trampoline via this->vtable[10] at call time. If a
+            // prior inline jump cannot be chained, fail rather than overwriting
+            // vtable[10] and breaking that predecessor.
+            const bool priorJump = TheosRenderPipeline::DxgiEntryHook::CreateSwapChainHasPriorJump(factory.Get());
             const bool inlineHook = TheosRenderPipeline::DxgiEntryHook::InstallCreateSwapChain(
                 factory.Get(), &hk_IDXGIFactory_CreateSwapChain, ptrFactoryCreateSwapChainInline);
-            if (!inlineHook)
+            if (!inlineHook && !priorJump)
             {
                 TheosRenderPipeline::InstallVTableHook(
                     factory.Get(), 10, &hk_IDXGIFactory_CreateSwapChain, ptrFactoryCreateSwapChainVTable);

@@ -33,12 +33,25 @@ namespace TheosRenderPipeline::DxgiEntryHook
             return true;
         }
 
+        bool ReadIndirectJumpCell(std::uintptr_t address, std::uintptr_t& outCell)
+        {
+            outCell = 0;
+            std::array<std::uint8_t, 7> bytes{};
+            if (!HookSafety::Read(address, bytes.data(), bytes.size())) { return false; }
+            std::size_t offset = 0;
+            if ((bytes[0] & 0xF0) == 0x40) { offset = 1; } // optional REX prefix (e.g. 48 FF 25)
+            if (bytes[offset] != 0xFF || bytes[offset + 1] != 0x25) { return false; }
+            outCell = HookSafety::RelativeTarget(address, offset + 6, bytes.data() + offset + 2);
+            return true;
+        }
+
         bool HasPriorEntryJump(void* target)
         {
             const auto site = reinterpret_cast<std::uintptr_t>(target);
-            std::array<std::uint8_t, 6> bytes{};
+            std::array<std::uint8_t, 7> bytes{};
             if (!HookSafety::Read(site, bytes.data(), bytes.size())) { return false; }
-            if (bytes[0] == 0xE9 || (bytes[0] == 0xFF && bytes[1] == 0x25)) { return true; }
+            std::uintptr_t ignored{};
+            if (bytes[0] == 0xE9 || ReadIndirectJumpCell(site, ignored)) { return true; }
             // MinHook hotpatch form: 2-byte short jump back 5 bytes (EB F9) paired
             // with an E9 rel32 placed in the 5-byte padding immediately above entry.
             if (bytes[0] == 0xEB && bytes[1] == 0xF9 && site >= 5) {
@@ -55,16 +68,10 @@ namespace TheosRenderPipeline::DxgiEntryHook
         {
             const auto site = reinterpret_cast<std::uintptr_t>(target);
             const auto tramp = reinterpret_cast<std::uintptr_t>(trampoline);
-            std::array<std::uint8_t, 6> src{};
-            if (!HookSafety::Read(site, src.data(), src.size())) { return false; }
-            if (src[0] != 0xFF || src[1] != 0x25) { return true; }
-            std::array<std::uint8_t, 6> dst{};
-            if (!HookSafety::Read(tramp, dst.data(), dst.size()) || dst[0] != 0xFF || dst[1] != 0x25) {
-                return false;
-            }
-            const auto expectedCell = HookSafety::RelativeTarget(site, 6, src.data() + 2);
-            const auto relocatedCell = HookSafety::RelativeTarget(tramp, 6, dst.data() + 2);
-            return relocatedCell == expectedCell;
+            std::uintptr_t expectedCell{};
+            if (!ReadIndirectJumpCell(site, expectedCell)) { return true; }
+            std::uintptr_t relocatedCell{};
+            return ReadIndirectJumpCell(tramp, relocatedCell) && relocatedCell == expectedCell;
         }
 
         template<class Fn>
@@ -180,6 +187,12 @@ namespace TheosRenderPipeline::DxgiEntryHook
     {
         static const auto dispatchers = PresentDispatchers(std::make_index_sequence<Capacity>{});
         return InstallOnSlot(swapChain, 8, hook, outOriginal, onlyIfPriorJump, presentSlots, dispatchers);
+    }
+
+    bool CreateSwapChainHasPriorJump(IDXGIFactory* factory)
+    {
+        void* target{};
+        return ReadVTableSlot(factory, 10, target) && HasPriorEntryJump(target);
     }
 
     bool PresentHasPriorJump(IDXGISwapChain* swapChain)

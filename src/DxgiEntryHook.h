@@ -25,8 +25,13 @@ namespace TheosRenderPipeline::DxgiEntryHook
     bool InstallPresent(IDXGISwapChain* swapChain, PresentFn hook,
         std::atomic<PresentFn>& outOriginal, bool onlyIfPriorJump = false);
 
-    // True when swapChain->vtable[8] already has an inline entry jump (E9, FF 25,
-    // or MinHook's EB F9 hotpatch), meaning vtable-slot patching would break a
-    // predecessor that resolves its trampoline via this->vtable[8].
+    // True when factory->vtable[10] already has an inline entry jump (E9,
+    // optional-REX FF 25, or MinHook's EB F9 hotpatch), meaning vtable-slot
+    // patching would break a predecessor that resolves its trampoline via vtable[10].
+    bool CreateSwapChainHasPriorJump(IDXGIFactory* factory);
+
+    // True when swapChain->vtable[8] already has an inline entry jump (E9,
+    // optional-REX FF 25, or MinHook's EB F9 hotpatch), meaning vtable-slot
+    // patching would break a predecessor that resolves its trampoline via vtable[8].
     bool PresentHasPriorJump(IDXGISwapChain* swapChain);
 }

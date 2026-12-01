@@ -107,11 +107,14 @@ namespace TheosRenderPipeline::ReShadeGameDevice
                 for (std::size_t i = 0; i < Capacity; ++i) {
                     if (factoryInlineTargets[i] || factoryFallbackSlots[i]) { continue; }
                     // Prefer MinHook inline entry detour so native vtable[10] stays
-                    // untouched for CS Video Fix / MinHook DXGI layers.
+                    // untouched for CS Video Fix / MinHook DXGI layers. Never
+                    // overwrite vtable[10] if an existing inline predecessor could
+                    // not be chained.
+                    const bool priorJump = DxgiEntryHook::CreateSwapChainHasPriorJump(native.Get());
                     if (DxgiEntryHook::InstallCreateSwapChain(native.Get(), hooks[i], factoryOriginals[i])) {
                         factoryInlineTargets[i] = target;
                         installed = true;
-                    } else if (factoryRegistry.Install(slot, reinterpret_cast<std::uintptr_t>(hooks[i]), factoryFallbackOriginals[i])) {
+                    } else if (!priorJump && factoryRegistry.Install(slot, reinterpret_cast<std::uintptr_t>(hooks[i]), factoryFallbackOriginals[i])) {
                         factoryFallbackSlots[i] = slot;
                         installed = true;
                     }

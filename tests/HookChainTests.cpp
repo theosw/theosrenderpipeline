@@ -325,6 +325,16 @@ namespace
                 }
             }
         });
+        struct WorkerJoinGuard
+        {
+            std::atomic<bool>& stop;
+            std::thread& worker;
+            ~WorkerJoinGuard()
+            {
+                stop.store(true, std::memory_order_release);
+                if (worker.joinable()) { worker.join(); }
+            }
+        } workerGuard{stopCaller, concurrentCaller};
         const auto waitUntil = [](auto predicate, unsigned timeoutMs) {
             const auto start = GetTickCount64();
             while (!predicate() && (GetTickCount64() - start) < timeoutMs) { SwitchToThread(); }
