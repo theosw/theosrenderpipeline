@@ -87,8 +87,9 @@ namespace TheosRenderPipeline::Upscaler
             auto value = requested_;
             const bool fixedAlgorithm = startup_.mode == ::UpscaleType::DLSS || startup_.mode == ::UpscaleType::XeSS || IsFSR(startup_.mode);
             // Vendor-neutral methods can switch without initializing NVIDIA.
-            // Entry to DLSS from either still requires services + SDK preflight.
-            if (!fixedAlgorithm || value.mode == ::UpscaleType::DLAA ||
+            // Entry to DLSS from either still requires services + SDK preflight,
+            // and DLSS cannot adopt a native (kNativeQuality) allocation.
+            if (!fixedAlgorithm || value.mode == ::UpscaleType::DLAA || startup_.quality > MaxQuality(value.mode) ||
                 (value.mode == ::UpscaleType::DLSS && startup_.mode != ::UpscaleType::DLSS && !nvidiaServicesReady_)) { value.mode = effective_.mode; }
             if (requested_.mode == rejectedMode_) { value.mode = effective_.mode; }
             value.quality = startup_.quality;

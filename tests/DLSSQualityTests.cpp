@@ -57,6 +57,19 @@ int main()
         configuration.Saved(); configuration.Initialize(configuration.Persisted());
         Require(configuration.Startup().AllocationQuality() == kNativeQuality && !configuration.NeedsRestart(),
             "native AA allocates after restart");
+        configuration.Completed(true);
+        configuration.SetNvidiaServicesReady(true);
+        // Live switch from XeSS/FSR Native to DLSS must not allocate DLAA under a DLSS mode.
+        configuration.Request({0, 4, 11, true, true});
+        Require(configuration.NeedsRestart() && !configuration.NeedsLiveChange() &&
+            configuration.LiveCandidate().mode == mode && configuration.LiveCandidate().quality == kNativeQuality,
+            "switching from XeSS/FSR native AA to DLSS waits for restart instead of adopting quality 5");
+        // Live switch between vendor-neutral native AA modes keeps the native allocation.
+        const int peer = mode == 4 ? 5 : 4;
+        configuration.Request({peer, kNativeQuality, 11, true, true});
+        Require(!configuration.NeedsRestart() && configuration.NeedsLiveChange() &&
+            configuration.LiveCandidate().mode == peer && configuration.LiveCandidate().quality == kNativeQuality,
+            "XeSS and FSR switch live at native AA");
     }
     {
         // DLSS has no native scale: it reaches native through DLAA.
