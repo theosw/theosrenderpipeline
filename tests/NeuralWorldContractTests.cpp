@@ -282,7 +282,12 @@ int main()
             caps.fsrReady=false;caps.xeSSReady=true;
         }
         caps.backend=NRBackend::HIP;caps.amdAdapter=true;caps.fsrReady=true;caps.xeSSReady=false;
-        Require(NeuralSettingsUnavailable(FSR,caps),"HIP FSR remains refused until validated");
+        Require(!NeuralSettingsUnavailable(FSR,caps),"HIP admits ready FSR 3.1 without XeSS");
+        Require(!NeuralSettingsUnavailable(FSR4,caps),"HIP admits ready FSR 4 without XeSS");
+        Require(std::string_view(NeuralSettingsUnavailable(XeSS,caps))==NeuralRendering::kHIPUpscalerReason,"a ready FSR host cannot satisfy a requested HIP XeSS route");
+        Require(std::string_view(NeuralSettingsUnavailable(DLSS,caps))==NeuralRendering::kHIPUpscalerReason,"HIP still refuses native DLSS");
+        caps.fsrReady=false;
+        Require(std::string_view(NeuralSettingsUnavailable(FSR,caps))==NeuralRendering::kHIPUpscalerReason,"HIP refuses unready FSR");
         caps.xeSSReady=true;
         Require(!NeuralSettingsUnavailable(XeSS,caps),"HIP XeSS remains supported");
         caps.backend=NRBackend::Vulkan;
@@ -291,15 +296,16 @@ int main()
         caps.neuralAdmissionReason=nullptr;caps.externalWorld=true;caps.xeSSReady=caps.fsrReady=false;
         // Community Shaders upscales on its own route; Vulkan's world pass runs before it,
         // whatever TRP's own (unused) upscaler mode says.
-        for (const int mode : {XeSS,FSR,DLSS})
+        for (const int mode : {XeSS,FSR,FSR4,DLSS})
             Require(!NeuralSettingsUnavailable(mode,caps),"Vulkan runs on the Community Shaders world route");
         caps.neuralAdmissionReason="Vulkan capability probe refused";
         Require(std::string_view(NeuralSettingsUnavailable(DLSS,caps))==caps.neuralAdmissionReason,"probe refusal still applies on Community Shaders");
         caps.neuralAdmissionReason=nullptr;caps.backend=NRBackend::HIP;
-        for (const int mode : {XeSS,FSR,DLSS})
+        for (const int mode : {XeSS,FSR,FSR4,DLSS})
             Require(!NeuralSettingsUnavailable(mode,caps),"HIP runs on the Community Shaders world route");
         caps.externalWorld=false;caps.xeSSReady=false;caps.fsrReady=true;
-        Require(std::string_view(NeuralSettingsUnavailable(FSR,caps))==NeuralRendering::kHIPUpscalerReason,"HIP still refuses TRP FSR");
+        Require(!NeuralSettingsUnavailable(FSR,caps),"HIP admits ready TRP FSR");
+        Require(!NeuralSettingsUnavailable(FSR4,caps),"HIP admits ready TRP FSR 4");
     }
     std::puts("NR world contract: native/external placement, temporal changes, UI ownership and missing runtime/host checks passed.");
 }

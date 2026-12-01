@@ -102,7 +102,7 @@ inline const char* NeuralSettingsUnavailable(int mode, RendererSettingsCapabilit
         if (!capabilities.amdAdapter) return NeuralRendering::kHIPGPUReason;
         if (capabilities.amdNeuralPrerequisite) return capabilities.amdNeuralPrerequisite;
         // Community Shaders upscales on its own route; HIP's world pass runs before it.
-        if (!capabilities.externalWorld && (mode != XeSS || !capabilities.xeSSReady)) return NeuralRendering::kHIPUpscalerReason;
+        if (!capabilities.externalWorld && !((mode == XeSS && capabilities.xeSSReady) || (IsFSR(mode) && capabilities.fsrReady))) return NeuralRendering::kHIPUpscalerReason;
     }
     if (NeuralRendering::TestBackend(capabilities.backend)) {
         // Community Shaders upscales on its own route; the world pass runs before it.

@@ -600,7 +600,7 @@ const char* BackendUnavailableReason(const OverlayUI::FrameView& view, NR::Backe
     const auto& reason = backend == NR::Backend::Vulkan ? view.neuralVulkanReason : view.neuralHIPReason;
     if (!reason.empty()) { return TR(reason.c_str()); }
     if (!view.sourceReady) { return TR("The NVIDIA host is not ready. Check runtime status and restart Skyrim."); }
-    if (backend == NR::Backend::HIP && !view.xessActive && !view.communityShaders) { return TR(NR::kHIPUpscalerReason); }
+    if (backend == NR::Backend::HIP && !view.xessActive && !view.fsrActive && !view.communityShaders) { return TR(NR::kHIPUpscalerReason); }
     if (!view.communityShaders && !view.xessActive && !view.fsrActive) { return TR(NR::kVendorUpscalerReason); }
     return nullptr;
 }
@@ -636,8 +636,8 @@ void DrawNeuralSettings(const OverlayUI::FrameView& view, TheosRenderPipeline::S
     const bool cs = view.communityShaders;
     if (draft.neuralBackend == NR::Backend::HIP) {
         if (!ActivePresetDecor()) DrawNeuralRuntimeCombo(view,draft,ImGui::GetContentRegionAvail().x);
-        ImGui::TextWrapped("%s", TR("AMD HIP/ZLUDA NR: one world pass before XeSS."));
-        ImGui::TextWrapped("%s", TR("A compatible Windows AMD HIP runtime/driver is required. NR starts off; enable it after checking XeSS alone."));
+        ImGui::TextWrapped("%s", TR("AMD HIP/ZLUDA NR: one world pass before XeSS or FSR."));
+        ImGui::TextWrapped("%s", TR("A compatible Windows AMD HIP runtime/driver is required. NR starts off; enable it after checking upscaling alone."));
         const float label = LabelWidth({TR("NR input resolution"), TR("Local structure")});
         if (BeginSettingRows("amdNR", label)) {
             SettingRow(TR("Neural Rendering"), "NeuralRendering", false,
@@ -1358,7 +1358,7 @@ bool DrawNeuralRuntimeCombo(const OverlayUI::FrameView& view, TheosRenderPipelin
         }
         ImGui::SeparatorText(TR("Other GPUs (experimental)"));
         const auto refusal = !view.neuralHIPReason.empty() ? view.neuralHIPReason :
-            !view.xessActive && !view.communityShaders ? std::string(NR::kHIPUpscalerReason) : std::string{};
+            !view.xessActive && !view.fsrActive && !view.communityShaders ? std::string(NR::kHIPUpscalerReason) : std::string{};
         const float ms = view.neuralHIPMilliseconds;
         const bool hipRunning = applied.backend == TheosRenderPipeline::NeuralRendering::Backend::HIP && view.neuralState.active;
         const auto hipName = view.amdAdapter ? std::string(TR("HIP/ZLUDA (default)")) : std::string(TR("HIP/ZLUDA"));

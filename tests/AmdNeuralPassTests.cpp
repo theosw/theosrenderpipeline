@@ -140,6 +140,13 @@ int main() {
     try {
         NeuralOptions options;options.enabled=true;options.beforeUpscaling=true;options.passes=1;
         options.reconstruction.inputScale=.5f;
+        Require(std::string_view(AmdNeuralPass::AdmissionReason(options,false))==TheosRenderPipeline::NeuralRendering::kHIPUpscalerReason,"missing upscaler returns shared HIP refusal");
+        {
+            auto late=options; late.beforeUpscaling=false;
+            Require(AmdNeuralPass::AdmissionReason(late,true)!=nullptr,"after-upscaling placement refused");
+            auto multi=options; multi.passes=2;
+            Require(AmdNeuralPass::AdmissionReason(multi,true)!=nullptr,"multi-pass refused");
+        }
         auto s=AmdNeuralPass::Settings(options); Require(s.resolution_scale==.5f && s.max_age==8 && s.wait_for_network==0,"defaults");
         Require(s.network_preset==0,"new smaller default model mapping");
         auto previous=options; previous.reconstruction.preset=1;
