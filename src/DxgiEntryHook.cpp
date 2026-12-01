@@ -35,9 +35,36 @@ namespace TheosRenderPipeline::DxgiEntryHook
 
         bool HasPriorEntryJump(void* target)
         {
+            const auto site = reinterpret_cast<std::uintptr_t>(target);
             std::array<std::uint8_t, 6> bytes{};
-            if (!HookSafety::Read(reinterpret_cast<std::uintptr_t>(target), bytes.data(), bytes.size())) { return false; }
-            return bytes[0] == 0xE9 || (bytes[0] == 0xFF && bytes[1] == 0x25);
+            if (!HookSafety::Read(site, bytes.data(), bytes.size())) { return false; }
+            if (bytes[0] == 0xE9 || (bytes[0] == 0xFF && bytes[1] == 0x25)) { return true; }
+            // MinHook hotpatch form: 2-byte short jump back 5 bytes (EB F9) paired
+            // with an E9 rel32 placed in the 5-byte padding immediately above entry.
+            if (bytes[0] == 0xEB && bytes[1] == 0xF9 && site >= 5) {
+                std::uint8_t above{};
+                return HookSafety::Read(site - 5, &above, sizeof(above)) && above == 0xE9;
+            }
+            return false;
+        }
+
+        // MinHook's trampoline relocator narrows RIP-relative FF 25 displacements
+        // to 32 bits without range checking. Verify the relocated operand still
+        // resolves to the exact original indirect cell before enabling.
+        bool VerifyRelocatedIndirectJump(void* target, void* trampoline)
+        {
+            const auto site = reinterpret_cast<std::uintptr_t>(target);
+            const auto tramp = reinterpret_cast<std::uintptr_t>(trampoline);
+            std::array<std::uint8_t, 6> src{};
+            if (!HookSafety::Read(site, src.data(), src.size())) { return false; }
+            if (src[0] != 0xFF || src[1] != 0x25) { return true; }
+            std::array<std::uint8_t, 6> dst{};
+            if (!HookSafety::Read(tramp, dst.data(), dst.size()) || dst[0] != 0xFF || dst[1] != 0x25) {
+                return false;
+            }
+            const auto expectedCell = HookSafety::RelativeTarget(site, 6, src.data() + 2);
+            const auto relocatedCell = HookSafety::RelativeTarget(tramp, 6, dst.data() + 2);
+            return relocatedCell == expectedCell;
         }
 
         template<class Fn>
@@ -117,13 +144,19 @@ namespace TheosRenderPipeline::DxgiEntryHook
             if (MH_CreateHook(target, reinterpret_cast<void*>(dispatchers[freeIndex]), &rawOriginal) != MH_OK || !rawOriginal) {
                 return false;
             }
+            if (!VerifyRelocatedIndirectJump(target, rawOriginal)) {
+                // Safe to remove before MH_EnableHook: no thread was ever redirected here.
+                MH_RemoveHook(target);
+                return false;
+            }
             const auto trampoline = reinterpret_cast<Fn>(rawOriginal);
             auto& slot = slots[freeIndex];
             // Publish the trampoline and head BEFORE enabling so no thread can observe null.
             outOriginal.store(trampoline, std::memory_order_release);
             slot.head.store(hook, std::memory_order_release);
             if (MH_EnableHook(target) != MH_OK) {
-                MH_RemoveHook(target);
+                // Never destroy a trampoline after MH_EnableHook attempted Freeze/
+                // ProcessThreadIPs: a resumed thread may still execute in it.
                 slot.head.store(nullptr, std::memory_order_release);
                 outOriginal.store(nullptr, std::memory_order_release);
                 return false;
@@ -147,5 +180,11 @@ namespace TheosRenderPipeline::DxgiEntryHook
     {
         static const auto dispatchers = PresentDispatchers(std::make_index_sequence<Capacity>{});
         return InstallOnSlot(swapChain, 8, hook, outOriginal, onlyIfPriorJump, presentSlots, dispatchers);
+    }
+
+    bool PresentHasPriorJump(IDXGISwapChain* swapChain)
+    {
+        void* target{};
+        return ReadVTableSlot(swapChain, 8, target) && HasPriorEntryJump(target);
     }
 }

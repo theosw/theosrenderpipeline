@@ -72,15 +72,22 @@ namespace
 }
 
 // TRP stepped aside (NVIDIA Smooth Motion): draw only the menu on the admitted
-// game swapchain, forwarding foreign chains and nested presents untouched.
+// game swapchain, forwarding foreign chains, DXGI_PRESENT_TEST probes, and
+// nested presents untouched.
 HRESULT WINAPI hk_SteppedAsidePresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags)
 {
-    if (This == steppedAsideSwapChain.load(std::memory_order_acquire) && !inSteppedAsidePresent)
+    if ((Flags & DXGI_PRESENT_TEST) != 0 ||
+        This != steppedAsideSwapChain.load(std::memory_order_acquire) ||
+        inSteppedAsidePresent)
     {
-        inSteppedAsidePresent = true;
-        OverlayUI::GetSingleton()->OnPresent();
-        inSteppedAsidePresent = false;
+        return CallOriginalSteppedAsidePresent(This, SyncInterval, Flags);
     }
+    struct Guard
+    {
+        Guard() { inSteppedAsidePresent = true; }
+        ~Guard() { inSteppedAsidePresent = false; }
+    } guard;
+    OverlayUI::GetSingleton()->OnPresent();
     return CallOriginalSteppedAsidePresent(This, SyncInterval, Flags);
 }
 
@@ -135,15 +142,8 @@ void BeforeGameSwapChainPresent(IDXGISwapChain* a_swapChain)
 HRESULT WINAPI hk_IDXGIFactory_CreateSwapChain(IDXGIFactory* This, IUnknown* pDevice, DXGI_SWAP_CHAIN_DESC* pDesc,
                                                IDXGISwapChain** ppSwapChain)
 {
-    auto nvidiaHost = NvidiaHost::GetSingleton();
-
-    // The hook is process-wide: forward calls after proxy setup, on other threads,
-    // for unrelated windows, or reentering after the game's request is claimed.
-    if (nvidiaHost->ProxyActive())
-    {
-        logger::info("[FrameGen] additional CreateSwapChain after proxy setup; passing through");
-        return CallOriginalCreateSwapChain(This, pDevice, pDesc, ppSwapChain);
-    }
+    // Check atomic admission state before touching NvidiaHost so foreign factory
+    // calls on other threads never race with host startup or teardown.
     if (gameSwapChainClaimed.load(std::memory_order_acquire) ||
         activeGameCreationThread.load(std::memory_order_acquire) != GetCurrentThreadId() ||
         !pDesc || !ppSwapChain || !pDevice ||
@@ -152,14 +152,28 @@ HRESULT WINAPI hk_IDXGIFactory_CreateSwapChain(IDXGIFactory* This, IUnknown* pDe
         return CallOriginalCreateSwapChain(This, pDevice, pDesc, ppSwapChain);
     }
 
-    ID3D11Device* d3d11Device = nullptr;
-    if (FAILED(pDevice->QueryInterface(IID_PPV_ARGS(&d3d11Device))))
+    auto nvidiaHost = NvidiaHost::GetSingleton();
+    if (nvidiaHost->ProxyActive())
     {
-        logger::warn("[FrameGen] factory CreateSwapChain without a D3D11 device; passing through");
+        logger::info("[FrameGen] additional CreateSwapChain after proxy setup; passing through");
         return CallOriginalCreateSwapChain(This, pDevice, pDesc, ppSwapChain);
     }
 
-    gameSwapChainClaimed.store(true, std::memory_order_release);
+    // Reserve admission before calling into third-party COM QueryInterface wrappers
+    // so a synchronous nested CreateSwapChain cannot double-claim host setup.
+    bool expectedClaimed = false;
+    if (!gameSwapChainClaimed.compare_exchange_strong(expectedClaimed, true, std::memory_order_acq_rel))
+    {
+        return CallOriginalCreateSwapChain(This, pDevice, pDesc, ppSwapChain);
+    }
+
+    ID3D11Device* d3d11Device = nullptr;
+    if (FAILED(pDevice->QueryInterface(IID_PPV_ARGS(&d3d11Device))))
+    {
+        gameSwapChainClaimed.store(false, std::memory_order_release);
+        logger::warn("[FrameGen] factory CreateSwapChain without a D3D11 device; passing through");
+        return CallOriginalCreateSwapChain(This, pDevice, pDesc, ppSwapChain);
+    }
 
     // NVIDIA Smooth Motion is loaded with the game's device, before this first
     // swapchain request. TRP presenting under it gives a black picture and device
@@ -313,10 +327,12 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChain(IDXGIAdapter* pAdapter, D3D_DRIV
         OverlayUI::GetSingleton()->Init(swapChain, device, deviceContext);
         steppedAsideSwapChain.store(swapChain, std::memory_order_release);
         // Only inline-detour Present when a prior inline jump (e.g. CS Video Fix)
-        // is already at the entry; otherwise keep the minimal vtable hook.
-        const bool inlinePresent = TheosRenderPipeline::DxgiEntryHook::InstallPresent(
+        // is already at the entry. If that predecessor cannot be chained inline,
+        // skip the menu hook instead of replacing vtable[8] and breaking it.
+        const bool priorPresentJump = TheosRenderPipeline::DxgiEntryHook::PresentHasPriorJump(swapChain);
+        const bool inlinePresent = priorPresentJump && TheosRenderPipeline::DxgiEntryHook::InstallPresent(
             swapChain, &hk_SteppedAsidePresent, ptrSteppedAsidePresentInline, true);
-        const bool vtablePresent = !inlinePresent &&
+        const bool vtablePresent = !priorPresentJump &&
             TheosRenderPipeline::TryInstallVTableHook(swapChain, 8, &hk_SteppedAsidePresent, ptrSteppedAsidePresentVTable);
         if (!inlinePresent && !vtablePresent) {
             logger::warn("[NvidiaHost] stepped aside: could not detour game swapchain Present; menu unavailable");

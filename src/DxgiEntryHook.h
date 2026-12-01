@@ -18,9 +18,15 @@ namespace TheosRenderPipeline::DxgiEntryHook
 
     // Install a thread-safe MinHook inline entry detour on swapChain->vtable[8]
     // (IDXGISwapChain::Present) without modifying the vtable slot. When
-    // onlyIfPriorJump is true, declines entries without a prior E9/FF25 jump so
-    // stepped-aside mode keeps minimal vtable hooking unless an inline hook
-    // (such as CS Video Fix) is already installed there.
+    // onlyIfPriorJump is true, declines entries without a prior E9/FF25 or
+    // MinHook hotpatch (EB F9 + E9 at entry-5) jump so stepped-aside mode keeps
+    // minimal vtable hooking unless an inline hook (such as CS Video Fix) is
+    // already installed there.
     bool InstallPresent(IDXGISwapChain* swapChain, PresentFn hook,
         std::atomic<PresentFn>& outOriginal, bool onlyIfPriorJump = false);
+
+    // True when swapChain->vtable[8] already has an inline entry jump (E9, FF 25,
+    // or MinHook's EB F9 hotpatch), meaning vtable-slot patching would break a
+    // predecessor that resolves its trampoline via this->vtable[8].
+    bool PresentHasPriorJump(IDXGISwapChain* swapChain);
 }

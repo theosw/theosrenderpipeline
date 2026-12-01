@@ -309,22 +309,33 @@ namespace
         cleanVTable[10] = cleanPage.At(0);
         FakeComObject cleanObj{cleanVTable.data()};
         auto* cleanFactory = reinterpret_cast<IDXGIFactory*>(&cleanObj);
-        std::atomic<bool> stopCaller{false}, callerStarted{false}, callerBadResult{false};
+        std::atomic<bool> stopCaller{false}, callerBadResult{false};
+        std::atomic<unsigned> preInstallHits{0}, postInstallHits{0};
         std::thread concurrentCaller([&] {
-            callerStarted.store(true, std::memory_order_release);
             while (!stopCaller.load(std::memory_order_acquire)) {
                 const auto fn = reinterpret_cast<DxgiCreateFn>(cleanVTable[10]);
                 const HRESULT hr = fn(cleanFactory, reinterpret_cast<IUnknown*>(5ull), nullptr, nullptr);
-                if (hr != static_cast<HRESULT>(5) && hr != static_cast<HRESULT>(105)) {
+                if (hr == static_cast<HRESULT>(5)) {
+                    preInstallHits.fetch_add(1, std::memory_order_release);
+                } else if (hr == static_cast<HRESULT>(105)) {
+                    postInstallHits.fetch_add(1, std::memory_order_release);
+                } else {
                     callerBadResult.store(true, std::memory_order_release);
                     break;
                 }
             }
         });
-        while (!callerStarted.load(std::memory_order_acquire)) { SwitchToThread(); }
+        const auto waitUntil = [](auto predicate, unsigned timeoutMs) {
+            const auto start = GetTickCount64();
+            while (!predicate() && (GetTickCount64() - start) < timeoutMs) { SwitchToThread(); }
+            return predicate();
+        };
+        Require(waitUntil([&] { return preInstallHits.load(std::memory_order_acquire) > 0; }, 1000),
+            "concurrent worker observed pre-install calls before hook enable");
         Require(InstallCreateSwapChain(cleanFactory, &DxgiCleanHook, dxgiCleanOriginal),
             "MinHook installs cleanly over DXGI prologue with concurrent caller");
-        Sleep(5);
+        Require(waitUntil([&] { return postInstallHits.load(std::memory_order_acquire) > 0; }, 1000),
+            "concurrent worker observed post-install hooked calls");
         stopCaller.store(true, std::memory_order_release);
         concurrentCaller.join();
         Require(!callerBadResult.load(std::memory_order_acquire), "concurrent caller observed only valid pre/post hook results");
@@ -412,11 +423,25 @@ namespace
         cleanPresentVTable[8] = cleanPresentPage.At(0);
         FakeComObject cleanPresentObj{cleanPresentVTable.data()};
         std::atomic<DxgiPresentFn> declinedPresentOriginal{};
+        Require(!PresentHasPriorJump(reinterpret_cast<IDXGISwapChain*>(&cleanPresentObj)),
+            "clean Present entry is not flagged as having a prior jump");
         Require(!InstallPresent(reinterpret_cast<IDXGISwapChain*>(&cleanPresentObj), &PresentOurHook, declinedPresentOriginal, true),
             "stepped-aside Present with onlyIfPriorJump declines clean entry");
         Require(declinedPresentOriginal.load() == nullptr && cleanPresentVTable[8] == cleanPresentPage.At(0) &&
             std::memcmp(reinterpret_cast<const void*>(cleanPresentPage.At(0)), body.data(), body.size()) == 0,
             "declined Present install leaves code, vtable and original untouched");
+
+        // MinHook EB F9 short hotpatch form (E9 at entry-5, EB F9 at entry) must be recognized.
+        Page hotpatchPresentPage;
+        const std::uint8_t hotpatchAbove[]{0xE9, 0x00, 0x00, 0x00, 0x00};
+        const std::uint8_t hotpatchEntry[]{0xEB, 0xF9, 0x90, 0x90, 0x90, 0xC3};
+        hotpatchPresentPage.Put(16 - 5, hotpatchAbove, sizeof(hotpatchAbove));
+        hotpatchPresentPage.Put(16, hotpatchEntry, sizeof(hotpatchEntry));
+        std::array<std::uintptr_t, 16> hotpatchVTable{};
+        hotpatchVTable[8] = hotpatchPresentPage.At(16);
+        FakeComObject hotpatchObj{hotpatchVTable.data()};
+        Require(PresentHasPriorJump(reinterpret_cast<IDXGISwapChain*>(&hotpatchObj)),
+            "MinHook EB F9 hotpatch form recognized as prior Present jump");
 
         Page e9PresentPage;
         e9PresentPage.Put(0, body.data(), body.size());

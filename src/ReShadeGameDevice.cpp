@@ -28,7 +28,8 @@ namespace TheosRenderPipeline::ReShadeGameDevice
         using CreateSwapChain = DxgiEntryHook::CreateSwapChainFn;
         std::array<std::atomic<CreateSwapChain>, Capacity> factoryOriginals;
         std::array<CreateSwapChain, Capacity> factoryFallbackOriginals{};
-        std::array<void*, Capacity> factoryTargets{};
+        std::array<void*, Capacity> factoryInlineTargets{};
+        std::array<std::uintptr_t*, Capacity> factoryFallbackSlots{};
         HookSafety::SlotRegistry factoryRegistry;
         struct Handoff { IDXGIFactory* factory{}; IDXGISwapChain* surface{}; bool taken{}; };
         thread_local Handoff* handoff{};
@@ -94,17 +95,28 @@ namespace TheosRenderPipeline::ReShadeGameDevice
             std::lock_guard lock(installMutex);
             static const auto hooks = CreateSwapChainHooks(std::make_index_sequence<Capacity>{});
             bool installed{};
+            // Inline hooks cover every vtable pointing at target; slot-only
+            // fallbacks cover only the specific vtable slot they patched.
             for (std::size_t i = 0; i < Capacity; ++i) {
-                if (factoryTargets[i] == target) { installed = true; break; }
-                if (factoryTargets[i]) { continue; }
-                // Prefer MinHook inline entry detour so native vtable[10] stays
-                // untouched for CS Video Fix / MinHook DXGI layers.
-                installed = DxgiEntryHook::InstallCreateSwapChain(native.Get(), hooks[i], factoryOriginals[i]);
-                if (!installed) {
-                    installed = factoryRegistry.Install(slot, reinterpret_cast<std::uintptr_t>(hooks[i]), factoryFallbackOriginals[i]);
+                if (factoryInlineTargets[i] == target || factoryFallbackSlots[i] == slot) {
+                    installed = true;
+                    break;
                 }
-                if (installed) { factoryTargets[i] = target; }
-                break;
+            }
+            if (!installed) {
+                for (std::size_t i = 0; i < Capacity; ++i) {
+                    if (factoryInlineTargets[i] || factoryFallbackSlots[i]) { continue; }
+                    // Prefer MinHook inline entry detour so native vtable[10] stays
+                    // untouched for CS Video Fix / MinHook DXGI layers.
+                    if (DxgiEntryHook::InstallCreateSwapChain(native.Get(), hooks[i], factoryOriginals[i])) {
+                        factoryInlineTargets[i] = target;
+                        installed = true;
+                    } else if (factoryRegistry.Install(slot, reinterpret_cast<std::uintptr_t>(hooks[i]), factoryFallbackOriginals[i])) {
+                        factoryFallbackSlots[i] = slot;
+                        installed = true;
+                    }
+                    break;
+                }
             }
             if (!installed) { return E_FAIL; }
         }
