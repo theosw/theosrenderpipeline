@@ -1,3 +1,11 @@
+# Unreleased
+
+- Compatibility with Community Shaders Video Fix (`CSVideoFix.dll`) and other
+  MinHook-based DXGI hooks: TRP now hooks `IDXGIFactory::CreateSwapChain` (and
+  stepped-aside `IDXGISwapChain::Present`) inline via an entry detour when safe
+  instead of patching the DXGI vtable slot, fixing `Streamline swapchain failed
+  HRESULT=0x887A0001` at startup.
+
 # 0.7.5
 
 - Experimental ANR frame-generation host in both Standard and Universal

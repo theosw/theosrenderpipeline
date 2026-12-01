@@ -12,6 +12,7 @@
 #include "OverlayUI.h"
 #include "PerformanceTuning.h"
 #include "CommunityShaderIntegration.h"
+#include "HookDetour.h"
 #include "HookInstallation.h"
 #include "StartupHints.h"
 #include "NvidiaAppProfile.h"
@@ -173,14 +174,21 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChain(IDXGIAdapter* pAdapter, D3D_DRIV
         }
         if (factory)
         {
-            // Class-level vtable patch: affects the factory instance DXGI uses
-            // internally for this same factory type.
-            TheosRenderPipeline::InstallVTableHook(factory.Get(), 10, &hk_IDXGIFactory_CreateSwapChain, ptrFactoryCreateSwapChain);
+            // Prefer an inline entry detour so IDXGIFactory's vtable slot stays
+            // unchanged for earlier DXGI hooks (e.g. CS Video Fix / MinHook)
+            // that resolve their trampoline via this->vtable[10] at call time.
+            const bool inlineHook = TheosRenderPipeline::HookSafety::TryInstallVTableEntryDetour(
+                factory.Get(), 10, &hk_IDXGIFactory_CreateSwapChain, ptrFactoryCreateSwapChain);
+            if (!inlineHook)
+            {
+                TheosRenderPipeline::InstallVTableHook(factory.Get(), 10, &hk_IDXGIFactory_CreateSwapChain, ptrFactoryCreateSwapChain);
+            }
             if (!ptrFactoryCreateSwapChain)
             {
                 util::report_and_fail("Theo's Render Pipeline could not install its required NVIDIA swapchain hook.");
             }
-            logger::info("[FrameGen] IDXGIFactory::CreateSwapChain detoured for proxying");
+            logger::info("[FrameGen] IDXGIFactory::CreateSwapChain detoured for proxying ({})",
+                         inlineHook ? "inline entry detour" : "vtable slot");
         }
         else
         {
@@ -235,7 +243,9 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChain(IDXGIAdapter* pAdapter, D3D_DRIV
         RenderPipeline::GetSingleton()->SetupSwapChain(swapChain);
         RenderPipeline::GetSingleton()->PreInit();
         OverlayUI::GetSingleton()->Init(swapChain, device, deviceContext);
-        TheosRenderPipeline::InstallVTableHook(swapChain, 8, &hk_SteppedAsidePresent, ptrSteppedAsidePresent);
+        if (!TheosRenderPipeline::HookSafety::TryInstallVTableEntryDetour(swapChain, 8, &hk_SteppedAsidePresent, ptrSteppedAsidePresent)) {
+            TheosRenderPipeline::InstallVTableHook(swapChain, 8, &hk_SteppedAsidePresent, ptrSteppedAsidePresent);
+        }
         if (!ptrSteppedAsidePresent) {
             logger::warn("[NvidiaHost] stepped aside: could not detour game swapchain Present; menu unavailable");
         }
