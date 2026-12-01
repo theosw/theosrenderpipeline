@@ -206,12 +206,111 @@ namespace
         page.Put(128, badJump, sizeof(badJump)); previous = 1; page.Put(134, &previous, sizeof(previous));
         Require(!InstallEntryDetour(page.At(128), reinterpret_cast<std::uintptr_t>(&Hook)), "malformed entry chain rejected before mutation");
     }
+
+    struct FakeFactory
+    {
+        std::uintptr_t* vtable{};
+    };
+    using CreateSwapChainFn = HRESULT(WINAPI*)(FakeFactory*, std::uint64_t);
+    CreateSwapChainFn vtableOriginal{};
+    std::uintptr_t predecessorExpectedSlot{};
+    CreateSwapChainFn predecessorTrampoline{};
+    unsigned vtableHookCalls{}, vtablePredecessorCalls{};
+    HRESULT WINAPI VTableKeyedPredecessor(FakeFactory* self, std::uint64_t tag)
+    {
+        ++vtablePredecessorCalls;
+        // Matches CS Video Fix's MinHook dispatch: looks up this->vtable[10] at call time.
+        if (!self || !self->vtable || self->vtable[10] != predecessorExpectedSlot) {
+            return static_cast<HRESULT>(0x887A0001u); // DXGI_ERROR_INVALID_CALL
+        }
+        return predecessorTrampoline(self, tag + 10);
+    }
+    HRESULT WINAPI VTableOurHook(FakeFactory* self, std::uint64_t tag)
+    {
+        ++vtableHookCalls;
+        return vtableOriginal(self, tag + 100);
+    }
+    void VTableEntryDetourCase()
+    {
+        // Real dxgi.dll!CDXGIFactory::CreateSwapChain 5-byte prologue (40 55 53 56 57)
+        // followed by a tiny epilogue returning eax = static_cast<HRESULT>(rdx).
+        // push rbp; push rbx; push rsi; push rdi; mov eax, edx; pop rdi; pop rsi; pop rbx; pop rbp; ret
+        constexpr std::array<std::uint8_t, 12> body{
+            0x40, 0x55, 0x53, 0x56, 0x57,
+            0x89, 0xD0, 0x5F, 0x5E, 0x5B, 0x5D, 0xC3
+        };
+        const std::uint8_t absJump[]{0x48,0xB8,0,0,0,0,0,0,0,0,0xFF,0xE0};
+        for (const int kind : {0, 1, 2}) {
+            Page page;
+            page.Put(0, body.data(), body.size());
+            const auto site = page.At(0);
+            std::array<std::uintptr_t, 16> vtable{};
+            vtable[10] = site;
+            FakeFactory factory{vtable.data()};
+            vtableOriginal = nullptr;
+            vtableHookCalls = vtablePredecessorCalls = 0;
+
+            if (kind == 1 || kind == 2) {
+                // Build a MinHook-style trampoline resuming after the overwritten entry.
+                const std::size_t resumeOffset = kind == 1 ? 5u : 12u;
+                if (kind == 1) {
+                    page.Put(256, body.data(), 5);
+                    const std::uint8_t back = 0xE9;
+                    const auto backRel = static_cast<std::int32_t>(page.At(resumeOffset) - page.At(261) - 5);
+                    page.Put(261, &back, 1); page.Put(262, &backRel, 4);
+                } else {
+                    // Full 12-byte body copied (mirrors MinHook's 14-byte FF25 patch with body relocated).
+                    page.Put(256, body.data(), body.size());
+                }
+                predecessorExpectedSlot = site;
+                predecessorTrampoline = reinterpret_cast<CreateSwapChainFn>(page.At(256));
+                const auto handler = reinterpret_cast<std::uintptr_t>(&VTableKeyedPredecessor);
+                page.Put(1024, absJump, sizeof(absJump));
+                page.Put(1026, &handler, sizeof(handler));
+                const auto relay = page.At(1024);
+                if (kind == 1) {
+                    const std::uint8_t op = 0xE9;
+                    const auto rel = static_cast<std::int32_t>(relay - site - 5);
+                    page.Put(0, &op, 1); page.Put(1, &rel, 4);
+                } else {
+                    const std::uint8_t ind[]{0xFF,0x25,0,0,0,0};
+                    page.Put(0, ind, sizeof(ind)); page.Put(6, &relay, sizeof(relay));
+                }
+            }
+
+            Require(TryInstallVTableEntryDetour(&factory, 10, &VTableOurHook, vtableOriginal),
+                "inline vtable entry detour installs over clean DXGI prologue or E9/FF25 predecessor");
+            Require(vtable[10] == site, "vtable slot stays unchanged for vtable-keyed predecessors");
+            const auto call = reinterpret_cast<CreateSwapChainFn>(vtable[10]);
+            const HRESULT hr = call(&factory, 5);
+            const HRESULT expected = static_cast<HRESULT>(5 + 100 + (kind ? 10 : 0));
+            Require(hr == expected, "vtable-keyed predecessor hits its map and returns original result (not 0x887A0001)");
+            Require(vtableHookCalls == 1 && vtablePredecessorCalls == (kind ? 1u : 0u), "each layer runs once");
+            // Second install into an already-populated original must fail closed.
+            Require(!TryInstallVTableEntryDetour(&factory, 10, &VTableOurHook, vtableOriginal),
+                "duplicate inline vtable entry detour rejected");
+        }
+        // An unrecognized RIP-relative prologue with no prior jump must fail closed without mutating code.
+        Page unsafePage;
+        constexpr std::array<std::uint8_t, 8> ripRel{0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0xC3};
+        unsafePage.Put(0, ripRel.data(), ripRel.size());
+        std::array<std::uintptr_t, 16> vtable{};
+        vtable[10] = unsafePage.At(0);
+        FakeFactory factory{vtable.data()};
+        vtableOriginal = nullptr;
+        Require(!TryInstallVTableEntryDetour(&factory, 10, &VTableOurHook, vtableOriginal),
+            "RIP-relative prologue without prior jump rejected for vtable fallback");
+        Require(vtableOriginal == nullptr && vtable[10] == unsafePage.At(0) &&
+            std::memcmp(reinterpret_cast<const void*>(unsafePage.At(0)), ripRel.data(), ripRel.size()) == 0,
+            "rejected inline detour leaves code, vtable and original untouched");
+    }
 }
 int main()
 {
     try {
         for (int kind = 0; kind < 3; ++kind) { EntryCase(kind); }
         ResumeCase();
+        VTableEntryDetourCase();
         namespace Contract = TheosRenderPipeline::NeuralObjects::DrawHook;
         Require(Contract::ForVersion({1,5,97,0})->relocationID == 100854 &&
             Contract::ForVersion({1,6,1170,0})->relocationID == 107644 &&
