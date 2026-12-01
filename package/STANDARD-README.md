@@ -1,4 +1,9 @@
-# Theo's Render Pipeline — Standard, 0.7.5
+# Theo's Render Pipeline — Standard, 0.7.6
+
+Version 0.7.6 adds Native AA (`100% | Native`, `QualityLevel=5`) for XeSS,
+FSR 3.1, and FSR 4, and fixes compatibility with Community Shaders Video Fix
+(`CSVideoFix.dll`) and other MinHook-based DXGI hooks by preserving DXGI vtable
+slots via inline entry detours. See CHANGELOG.md.
 
 Version 0.7.5 adds experimental ANR frame generation (bring your own runtime),
 unified `[FrameGeneration]` settings, experimental GOG Skyrim 1.6.1179 support,
@@ -343,7 +348,7 @@ an RTX 4080 SUPER: ordinary 6.8.0.2158 and full add-on 6.8.0.2155, with
 early NR and x4. Sky Reflection Fix's ReShade registration was excluded;
 Rumble passed a separate initial test. Combined third-party add-ons,
 Standard gameplay and CS with ReShade remain unverified. These were earlier
-development builds; the exact 0.7.5 package has not been tested with ReShade.
+development builds; the exact 0.7.6 package has not been tested with ReShade.
 
 MartysMods ReGrade+ (ReShade 6.6 or newer) used to crash the game while TRP
 started ReShade: it prepares itself only in a device event that ReShade does not
@@ -405,7 +410,7 @@ rendering dimensions.
 ## With the Universal edition
 
 For the RTX 40 MFG unlock or experimental RTX 20/30 support, install the matching
-0.7.5 Universal ZIP after Standard in MO2's left pane. Let Universal win file conflicts. Universal uses
+0.7.6 Universal ZIP after Standard in MO2's left pane. Let Universal win file conflicts. Universal uses
 the NVIDIA runtimes included here, including NR.
 
 Both editions contain settings files; the later mod's files win. Switching
