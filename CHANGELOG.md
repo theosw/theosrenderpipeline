@@ -5,6 +5,11 @@
   stepped-aside `IDXGISwapChain::Present`) inline via an entry detour when safe
   instead of patching the DXGI vtable slot, fixing `Streamline swapchain failed
   HRESULT=0x887A0001` at startup.
+- Native AA render scale (`100% | Native`, `QualityLevel=5`) for XeSS, FSR 3.1,
+  and FSR 4: renders the world at full output resolution with the upscaler
+  performing anti-aliasing only (DLSS continues to use DLAA for native
+  resolution). Saved DLAA on non-NVIDIA GPUs now falls back to XeSS Native AA
+  instead of XeSS Ultra Quality.
 
 # 0.7.5
 

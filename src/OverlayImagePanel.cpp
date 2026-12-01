@@ -225,7 +225,8 @@ void OverlayUI::DrawImagePanel(float tabCardHeight, const FrameView& view)
         const bool xess = settingsDraft.upscaleType == XeSS;
         const bool fsr = IsFSR(settingsDraft.upscaleType);
         const bool vendorNeutral = xess || fsr;
-        const bool native = settingsDraft.upscaleType == DLAA;
+        const bool dlaa = settingsDraft.upscaleType == DLAA;
+        const bool native = RendersNative(settingsDraft.upscaleType, settingsDraft.qualityLevel);
         const float label = ImageLabelWidth();
         DrawOverrideNotice(view.upscaleAlertText.c_str());
         if (BeginSettingRows("upscaling", label))
@@ -241,7 +242,7 @@ void OverlayUI::DrawImagePanel(float tabCardHeight, const FrameView& view)
                         : view.fsr4Reason ? std::string(TR(view.fsr4Reason))
                         : view.fsr4NeedsRestart ? std::string(TR("AMD's ML upscaler. Not enabled by AMD on this GPU: experimental, about 4 to 5 times the cost of FSR 3.1. Needs Save as default and a restart."))
                         : std::string(TR("AMD's ML upscaler (experimental)."));
-                    int mode = settingsDraft.upscaleType == FSR4 ? 4 : settingsDraft.upscaleType == FSR ? 3 : xess ? 2 : native ? 1 : 0;
+                    int mode = settingsDraft.upscaleType == FSR4 ? 4 : settingsDraft.upscaleType == FSR ? 3 : xess ? 2 : dlaa ? 1 : 0;
                     const bool changed = Segmented("mode", mode, {
                         {"DLSS", view.nvidiaFeatures, TR("Requires NVIDIA RTX hardware.")},
                         {"DLAA", view.nvidiaFeatures, TR("Requires NVIDIA RTX hardware.")},
@@ -249,7 +250,11 @@ void OverlayUI::DrawImagePanel(float tabCardHeight, const FrameView& view)
                         {"FSR 3.1", view.fsrRuntimePresent, view.fsrRuntimePresent // not translated: product names and versions
                             ? TR("AMD FSR 3.1 temporal upscaling (experimental). Runs on every GPU.") : missing},
                         {"FSR 4", fsr4Available, fsr4Help.c_str()}});
-                    if (changed) { settingsDraft.upscaleType = mode == 4 ? FSR4 : mode == 3 ? FSR : mode == 2 ? XeSS : mode == 1 ? DLAA : DLSS; }
+                    if (changed) {
+                        settingsDraft.upscaleType = mode == 4 ? FSR4 : mode == 3 ? FSR : mode == 2 ? XeSS : mode == 1 ? DLAA : DLSS;
+                        // DLSS has no native scale (that is DLAA): fall back to its largest.
+                        settingsDraft.qualityLevel = (std::min)(settingsDraft.qualityLevel,MaxQuality(settingsDraft.upscaleType));
+                    }
                     if (IsFSR(view.upscaler.mode) && !view.fsrRunning.empty()) {
                         const auto running = view.fsrFallback.empty() ? TRF("Running: {}", view.fsrRunning)
                             : TRF("{}. Running: {}", TR(view.fsrFallback.c_str()), view.fsrRunning);
@@ -260,17 +265,22 @@ void OverlayUI::DrawImagePanel(float tabCardHeight, const FrameView& view)
             }
             {
                 const RestartHelpScope restart(TR("Changing the render scale needs Save as default and a restart."));
-                SettingRow(TR("Render scale"), nullptr, true, native, [&] {
+                SettingRow(TR("Render scale"), nullptr, true, dlaa, [&] {
+                    // Index 5 (native AA) is offered only where vendorNeutral; DLSS uses DLAA.
                     const char* dlssScales[]{TR("50% | Performance"), TR("58% | Balanced"), TR("67% | Quality"), TR("33% | Ultra Performance"),
-                                             TR("78% | Ultra Quality")};
-                    const char* xessScales[]{TR("Performance"), TR("Balanced"), TR("Quality"), TR("Ultra Performance"), TR("Ultra Quality")};
-                    const char* fsrScales[]{TR("50% | Performance"), TR("59% | Balanced"), TR("67% | Quality"), TR("33% | Ultra Performance"), TR("77% | Ultra Quality (custom)")};
+                                             TR("78% | Ultra Quality"), TR("100% | Native")};
+                    const char* xessScales[]{TR("Performance"), TR("Balanced"), TR("Quality"), TR("Ultra Performance"), TR("Ultra Quality"),
+                                             TR("100% | Native")};
+                    const char* fsrScales[]{TR("50% | Performance"), TR("59% | Balanced"), TR("67% | Quality"), TR("33% | Ultra Performance"),
+                                            TR("77% | Ultra Quality (custom)"), TR("100% | Native")};
                     const auto* scales = fsr ? fsrScales : xess ? xessScales : dlssScales;
                     bool changed = false;
-                    if (ImGui::BeginCombo("##renderScale", native ? TR("100% | Native") : scales[std::clamp(settingsDraft.qualityLevel, 0, 4)]))
+                    if (ImGui::BeginCombo("##renderScale", native ? TR("100% | Native")
+                                                                  : scales[std::clamp(settingsDraft.qualityLevel, 0, MaxQuality(settingsDraft.upscaleType))]))
                     {
-                        for (const int i : {3, 0, 1, 2, 4})
+                        for (const int i : {3, 0, 1, 2, 4, kNativeQuality})
                         {
+                            if (i > MaxQuality(settingsDraft.upscaleType)) { continue; }
                             if (ImGui::Selectable(scales[i], settingsDraft.qualityLevel == i) && settingsDraft.qualityLevel != i)
                             {
                                 settingsDraft.qualityLevel = i;
@@ -281,7 +291,10 @@ void OverlayUI::DrawImagePanel(float tabCardHeight, const FrameView& view)
                     }
                     const auto help = view.nrFriendlyRenderSizeActive
                         ? TRF("Size of the rendered world before upscaling.\nNR render size this session: {} x {}.\nPreset changes take effect after restart.", view.renderWidth, view.renderHeight)
-                        : std::string(native ? TR("DLAA renders at native resolution.") : TR("Size of the rendered world before upscaling."));
+                        : std::string(dlaa ? TR("DLAA renders at native resolution.")
+                            : native ? TR("Renders the world at full output size; the upscaler only anti-aliases. Costs the most.")
+                            : vendorNeutral ? TR("Size of the rendered world before upscaling.\n100% | Native renders at full size and only anti-aliases.")
+                            : TR("Size of the rendered world before upscaling."));
                     DrawSettingsHelp(help.c_str());
                     return changed;
                 });

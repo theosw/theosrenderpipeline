@@ -1,6 +1,7 @@
 #include "FSRUpscaler.h"
 #include "D3D12Helpers.h"
 #include "../PluginPaths.h"
+#include "../UpscaleType.h"
 #if defined(TRP_FSR4_FORCE_UNIVERSAL)
 #include "FSR4Compatibility.h"
 #endif
@@ -181,10 +182,11 @@ namespace TheosRenderPipeline
 
     HRESULT FSRUpscaler::QuerySize(UINT width, UINT height, int quality, FrameExtent& input)
     {
-        if (!width || !height || quality < 0 || quality > 4) { return E_INVALIDARG; }
+        if (!width || !height || quality < 0 || quality > kNativeQuality) { return E_INVALIDARG; }
         // Match the existing quality index. Ultra Quality is a custom 1.3x ratio;
         // AMD exposes arbitrary fixed render extents as well as its named modes.
-        constexpr std::array ratios{2.0, 1.7, 1.5, 3.0, 1.3};
+        // Index 5 is AMD's Native AA (1.0x).
+        constexpr std::array ratios{2.0, 1.7, 1.5, 3.0, 1.3, 1.0};
         input = {std::max(1u, static_cast<UINT>(width / ratios[quality])),
                  std::max(1u, static_cast<UINT>(height / ratios[quality]))};
         return S_OK;

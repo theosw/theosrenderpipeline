@@ -20,18 +20,18 @@ namespace TheosRenderPipeline::Upscaler
         value.mode = value.mode == ::UpscaleType::DLAA || value.mode == ::UpscaleType::XeSS || IsFSR(value.mode)
                          ? value.mode
                          : static_cast<int>(::UpscaleType::DLSS);
-        value.quality = std::clamp(value.quality, 0, 4);
+        value.quality = std::clamp(value.quality, 0, MaxQuality(value.mode));
         value.preset = TheosRenderPipeline::DLSSPreset::Sanitize(value.preset);
         return value;
     }
 
     // DLSS and DLAA need an NVIDIA GPU. Elsewhere XeSS runs for the session,
-    // keeping the quality index (same order); DLAA takes Ultra Quality.
+    // keeping the quality index (same order); DLAA takes XeSS native AA.
     inline Creation ForAdapter(Creation value, bool nvidiaAdapter)
     {
         value = Sanitize(value);
         if (nvidiaAdapter || value.mode == ::UpscaleType::XeSS || IsFSR(value.mode)) { return value; }
-        if (value.mode == ::UpscaleType::DLAA) { value.quality = 4; }
+        if (value.mode == ::UpscaleType::DLAA) { value.quality = kNativeQuality; }
         value.mode = ::UpscaleType::XeSS;
         return value;
     }
@@ -87,8 +87,9 @@ namespace TheosRenderPipeline::Upscaler
             auto value = requested_;
             const bool fixedAlgorithm = startup_.mode == ::UpscaleType::DLSS || startup_.mode == ::UpscaleType::XeSS || IsFSR(startup_.mode);
             // Vendor-neutral methods can switch without initializing NVIDIA.
-            // Entry to DLSS from either still requires services + SDK preflight.
-            if (!fixedAlgorithm || value.mode == ::UpscaleType::DLAA ||
+            // Entry to DLSS from either still requires services + SDK preflight,
+            // and DLSS cannot adopt a native (kNativeQuality) allocation.
+            if (!fixedAlgorithm || value.mode == ::UpscaleType::DLAA || startup_.quality > MaxQuality(value.mode) ||
                 (value.mode == ::UpscaleType::DLSS && startup_.mode != ::UpscaleType::DLSS && !nvidiaServicesReady_)) { value.mode = effective_.mode; }
             if (requested_.mode == rejectedMode_) { value.mode = effective_.mode; }
             value.quality = startup_.quality;

@@ -69,7 +69,9 @@ int main()
         "XeSS Balanced fixed extents accepted for matched comparison");
     Require(!FSRUpscaler::Accepts({1280,800},{1920,1080}) && !FSRUpscaler::Accepts({0,424},{1280,720}) &&
         !FSRUpscaler::Accepts({1921,1080},{1920,1080}), "invalid aspects and extents rejected");
-    Require(FAILED(FSRUpscaler::QuerySize(0,720,1,input)) && FAILED(FSRUpscaler::QuerySize(1280,720,5,input)),
+    Require(SUCCEEDED(FSRUpscaler::QuerySize(1920,1080,5,input)) && input.width == 1920 && input.height == 1080 &&
+        FSRUpscaler::Accepts(input,{1920,1080}), "Native AA (5) renders at the output size");
+    Require(FAILED(FSRUpscaler::QuerySize(0,720,1,input)) && FAILED(FSRUpscaler::QuerySize(1280,720,6,input)),
         "invalid size and quality rejected");
     std::puts("PASS FSR settings, fixed-size transitions, NR/UI admission and allocation bounds");
 }
