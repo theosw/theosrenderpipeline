@@ -1,4 +1,5 @@
 #include "ReShadeGameDevice.h"
+#include "DxgiEntryHook.h"
 #include "HookSafety.h"
 #include <d3d11_4.h>
 #include <d3dcompiler.h>
@@ -24,9 +25,10 @@ namespace TheosRenderPipeline::ReShadeGameDevice
 
         // Native IDXGIFactory::CreateSwapChain, slot 10. ReShade's factory calls
         // it to create the real chain, then wraps whatever it returns.
-        using CreateSwapChain = HRESULT (STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
-        std::array<CreateSwapChain, Capacity> factoryOriginals{};
-        std::array<std::uintptr_t*, Capacity> factorySlots{};
+        using CreateSwapChain = DxgiEntryHook::CreateSwapChainFn;
+        std::array<std::atomic<CreateSwapChain>, Capacity> factoryOriginals;
+        std::array<CreateSwapChain, Capacity> factoryFallbackOriginals{};
+        std::array<void*, Capacity> factoryTargets{};
         HookSafety::SlotRegistry factoryRegistry;
         struct Handoff { IDXGIFactory* factory{}; IDXGISwapChain* surface{}; bool taken{}; };
         thread_local Handoff* handoff{};
@@ -40,7 +42,10 @@ namespace TheosRenderPipeline::ReShadeGameDevice
                 handoff->taken = true;
                 return S_OK;
             }
-            return factoryOriginals[Index](factory, device, desc, out);
+            if (const auto original = factoryOriginals[Index].load(std::memory_order_acquire)) {
+                return original(factory, device, desc, out);
+            }
+            return factoryFallbackOriginals[Index](factory, device, desc, out);
         }
         template<std::size_t... Indices> auto CreateSwapChainHooks(std::index_sequence<Indices...>)
         { return std::array<CreateSwapChain, Capacity>{&CreateSwapChainHook<Indices>...}; }
@@ -81,15 +86,24 @@ namespace TheosRenderPipeline::ReShadeGameDevice
         if (FAILED(hr)) { return hr; }
         // Without ReShade's factory wrapper there is no ordinary construction.
         if (!Unwrap(factory.Get(), native) || native.Get() == factory.Get()) { return E_NOINTERFACE; }
-        auto* slot = reinterpret_cast<std::uintptr_t*>(*reinterpret_cast<void***>(native.Get())) + 10;
+        void* const* vtable = *reinterpret_cast<void* const* const*>(native.Get());
+        void* const target = vtable ? vtable[10] : nullptr;
+        auto* const slot = vtable ? reinterpret_cast<std::uintptr_t*>(const_cast<void**>(vtable)) + 10 : nullptr;
+        if (!target || !slot) { return E_FAIL; }
         {
             std::lock_guard lock(installMutex);
             static const auto hooks = CreateSwapChainHooks(std::make_index_sequence<Capacity>{});
             bool installed{};
             for (std::size_t i = 0; i < Capacity; ++i) {
-                if (factorySlots[i] && factorySlots[i] != slot) { continue; }
-                installed = factoryRegistry.Install(slot, reinterpret_cast<std::uintptr_t>(hooks[i]), factoryOriginals[i]);
-                if (installed) { factorySlots[i] = slot; }
+                if (factoryTargets[i] == target) { installed = true; break; }
+                if (factoryTargets[i]) { continue; }
+                // Prefer MinHook inline entry detour so native vtable[10] stays
+                // untouched for CS Video Fix / MinHook DXGI layers.
+                installed = DxgiEntryHook::InstallCreateSwapChain(native.Get(), hooks[i], factoryOriginals[i]);
+                if (!installed) {
+                    installed = factoryRegistry.Install(slot, reinterpret_cast<std::uintptr_t>(hooks[i]), factoryFallbackOriginals[i]);
+                }
+                if (installed) { factoryTargets[i] = target; }
                 break;
             }
             if (!installed) { return E_FAIL; }

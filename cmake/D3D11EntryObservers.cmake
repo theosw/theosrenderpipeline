@@ -11,6 +11,7 @@ FetchContent_GetProperties(hde64)
 # The ReShade game-device route patches D3D11/DXGI entries with the same MinHook,
 # and the Bottled lens redirect one Community Shaders function.
 add_library(TRPD3D11EntryObservers STATIC
+    "${PROJECT_SOURCE_DIR}/src/DxgiEntryHook.cpp"
     "${PROJECT_SOURCE_DIR}/src/FrameGen/D3D11EntryObservers.cpp"
     "${PROJECT_SOURCE_DIR}/src/FrameGen/BottledLensPatch.cpp"
     "${PROJECT_SOURCE_DIR}/src/ReShadeGameDevice.cpp"

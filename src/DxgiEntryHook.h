@@ -1,0 +1,26 @@
+#pragma once
+#include <dxgi.h>
+#include <atomic>
+
+namespace TheosRenderPipeline::DxgiEntryHook
+{
+    using CreateSwapChainFn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
+    using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
+
+    // Install a thread-safe MinHook inline entry detour on factory->vtable[10]
+    // (IDXGIFactory::CreateSwapChain) without modifying the vtable slot.
+    // Chains multiple internal registrants that target the same implementation
+    // (e.g. UpscalerDeviceHooks and ReShadeGameDevice) and publishes outOriginal
+    // with release semantics before enabling the hook. Returns false without
+    // leaving modified target bytes on failure.
+    bool InstallCreateSwapChain(IDXGIFactory* factory, CreateSwapChainFn hook,
+        std::atomic<CreateSwapChainFn>& outOriginal, bool onlyIfPriorJump = false);
+
+    // Install a thread-safe MinHook inline entry detour on swapChain->vtable[8]
+    // (IDXGISwapChain::Present) without modifying the vtable slot. When
+    // onlyIfPriorJump is true, declines entries without a prior E9/FF25 jump so
+    // stepped-aside mode keeps minimal vtable hooking unless an inline hook
+    // (such as CS Video Fix) is already installed there.
+    bool InstallPresent(IDXGISwapChain* swapChain, PresentFn hook,
+        std::atomic<PresentFn>& outOriginal, bool onlyIfPriorJump = false);
+}
