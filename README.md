@@ -3,9 +3,10 @@
 Rendering integration for Skyrim: NVIDIA DLSS/DLAA and frame generation,
 experimental Intel XeSS upscaling and XeFG frame generation, optional Neural
 Rendering (NR), and native-resolution menus and HUD. Current version:
-**0.7.5**, adding experimental ANR frame generation (bring your own runtime),
-unified `[FrameGeneration]` settings, and experimental GOG 1.6.1179 support
-alongside AMD Radeon NR and FSR 4.
+**0.7.6**, adding Native AA (`100% | Native`) for XeSS and FSR 3.1/4 and
+Community Shaders Video Fix (`CSVideoFix.dll`) DXGI hook compatibility on top
+of 0.7.5's experimental ANR frame generation (bring your own runtime), unified
+`[FrameGeneration]` settings, and experimental GOG 1.6.1179 support.
 See [CHANGELOG.md](CHANGELOG.md) for release changes.
 
 Universal adds experimental Neural Rendering on GTX 10 (Pascal, sm_61), using

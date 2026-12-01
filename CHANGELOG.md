@@ -1,4 +1,4 @@
-# Unreleased
+# 0.7.6
 
 - Compatibility with Community Shaders Video Fix (`CSVideoFix.dll`) and other
   MinHook-based DXGI hooks: TRP now hooks `IDXGIFactory::CreateSwapChain` (and
