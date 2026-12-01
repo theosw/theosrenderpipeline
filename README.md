@@ -200,8 +200,8 @@ switches after the next completed world frame and keeps the upscaling and NR
 settings. While XeFG is active, Intel XeLL handles latency instead of Reflex.
 On a GPU other than NVIDIA, TRP starts XeFG directly without loading NVIDIA's
 runtimes, with XeSS or with Community Shaders' upscaling (FSR on AMD). There,
-a saved DLSS mode runs as XeSS at the same quality and DLAA as XeSS Ultra
-Quality; **Save as default** then stores XeSS. DLSS, DLAA and DLSS-G require NVIDIA RTX hardware. Universal also offers
+a saved DLSS mode runs as XeSS at the same quality and DLAA as XeSS Native AA
+(`100% | Native`); **Save as default** then stores XeSS. DLSS, DLAA and DLSS-G require NVIDIA RTX hardware. Universal also offers
 experimental sm_61 NR; on NVIDIA, NR works with XeSS.
 
 XeFG uses Intel's official x2 by default. With the Universal edition the

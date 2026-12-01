@@ -12,22 +12,83 @@
 #include "OverlayUI.h"
 #include "PerformanceTuning.h"
 #include "CommunityShaderIntegration.h"
-#include "HookDetour.h"
+#include "DxgiEntryHook.h"
 #include "HookInstallation.h"
 #include "StartupHints.h"
 #include "NvidiaAppProfile.h"
 #include "ScreenshotDiagnostics.h"
 #include "EngineScreenshot.h"
+#include <atomic>
 
 decltype(&D3D11CreateDeviceAndSwapChain) ptrD3D11CreateDeviceAndSwapChain;
-decltype(&IDXGIFactory::CreateSwapChain) ptrFactoryCreateSwapChain;
-decltype(&IDXGISwapChain::Present) ptrSteppedAsidePresent;
+namespace
+{
+    std::atomic<TheosRenderPipeline::DxgiEntryHook::CreateSwapChainFn> ptrFactoryCreateSwapChainInline{};
+    decltype(&IDXGIFactory::CreateSwapChain) ptrFactoryCreateSwapChainVTable{};
+    std::atomic<TheosRenderPipeline::DxgiEntryHook::PresentFn> ptrSteppedAsidePresentInline{};
+    decltype(&IDXGISwapChain::Present) ptrSteppedAsidePresentVTable{};
 
-// TRP stepped aside (NVIDIA Smooth Motion): draw only the menu, then the game's own Present.
+    // Scope host acquisition to the admitted game D3D11CreateDeviceAndSwapChain
+    // call so unrelated overlays creating D3D11 swapchains on other threads or
+    // HWNDs pass through without claiming TRP's one-shot host.
+    std::atomic<DWORD> activeGameCreationThread{0};
+    std::atomic<HWND> expectedGameWindow{nullptr};
+    std::atomic<bool> gameSwapChainClaimed{false};
+    std::atomic<IDXGISwapChain*> steppedAsideSwapChain{nullptr};
+    thread_local bool inSteppedAsidePresent{false};
+
+    struct GameCreationScope
+    {
+        explicit GameCreationScope(HWND window)
+        {
+            expectedGameWindow.store(window, std::memory_order_release);
+            activeGameCreationThread.store(GetCurrentThreadId(), std::memory_order_release);
+        }
+        ~GameCreationScope()
+        {
+            activeGameCreationThread.store(0, std::memory_order_release);
+            expectedGameWindow.store(nullptr, std::memory_order_release);
+        }
+    };
+
+    HRESULT CallOriginalCreateSwapChain(IDXGIFactory* This, IUnknown* pDevice, DXGI_SWAP_CHAIN_DESC* pDesc,
+                                        IDXGISwapChain** ppSwapChain)
+    {
+        if (const auto fn = ptrFactoryCreateSwapChainInline.load(std::memory_order_acquire))
+        {
+            return fn(This, pDevice, pDesc, ppSwapChain);
+        }
+        return (This->*ptrFactoryCreateSwapChainVTable)(pDevice, pDesc, ppSwapChain);
+    }
+
+    HRESULT CallOriginalSteppedAsidePresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags)
+    {
+        if (const auto fn = ptrSteppedAsidePresentInline.load(std::memory_order_acquire))
+        {
+            return fn(This, SyncInterval, Flags);
+        }
+        return (This->*ptrSteppedAsidePresentVTable)(SyncInterval, Flags);
+    }
+}
+
+// TRP stepped aside (NVIDIA Smooth Motion): draw only the menu on the admitted
+// game swapchain, forwarding foreign chains, DXGI_PRESENT_TEST probes, and
+// nested presents untouched.
 HRESULT WINAPI hk_SteppedAsidePresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags)
 {
+    if ((Flags & DXGI_PRESENT_TEST) != 0 ||
+        This != steppedAsideSwapChain.load(std::memory_order_acquire) ||
+        inSteppedAsidePresent)
+    {
+        return CallOriginalSteppedAsidePresent(This, SyncInterval, Flags);
+    }
+    struct Guard
+    {
+        Guard() { inSteppedAsidePresent = true; }
+        ~Guard() { inSteppedAsidePresent = false; }
+    } guard;
     OverlayUI::GetSingleton()->OnPresent();
-    return (This->*ptrSteppedAsidePresent)(SyncInterval, Flags);
+    return CallOriginalSteppedAsidePresent(This, SyncInterval, Flags);
 }
 
 void BeforeGameSwapChainPresent(IDXGISwapChain* a_swapChain)
@@ -81,21 +142,37 @@ void BeforeGameSwapChainPresent(IDXGISwapChain* a_swapChain)
 HRESULT WINAPI hk_IDXGIFactory_CreateSwapChain(IDXGIFactory* This, IUnknown* pDevice, DXGI_SWAP_CHAIN_DESC* pDesc,
                                                IDXGISwapChain** ppSwapChain)
 {
-    auto nvidiaHost = NvidiaHost::GetSingleton();
+    // Check atomic admission state before touching NvidiaHost so foreign factory
+    // calls on other threads never race with host startup or teardown.
+    if (gameSwapChainClaimed.load(std::memory_order_acquire) ||
+        activeGameCreationThread.load(std::memory_order_acquire) != GetCurrentThreadId() ||
+        !pDesc || !ppSwapChain || !pDevice ||
+        pDesc->OutputWindow != expectedGameWindow.load(std::memory_order_acquire))
+    {
+        return CallOriginalCreateSwapChain(This, pDevice, pDesc, ppSwapChain);
+    }
 
-    // The vtable detour is class-wide: later swapchain creations from other
-    // components must not re-enter proxy setup over live state.
+    auto nvidiaHost = NvidiaHost::GetSingleton();
     if (nvidiaHost->ProxyActive())
     {
         logger::info("[FrameGen] additional CreateSwapChain after proxy setup; passing through");
-        return (This->*ptrFactoryCreateSwapChain)(pDevice, pDesc, ppSwapChain);
+        return CallOriginalCreateSwapChain(This, pDevice, pDesc, ppSwapChain);
+    }
+
+    // Reserve admission before calling into third-party COM QueryInterface wrappers
+    // so a synchronous nested CreateSwapChain cannot double-claim host setup.
+    bool expectedClaimed = false;
+    if (!gameSwapChainClaimed.compare_exchange_strong(expectedClaimed, true, std::memory_order_acq_rel))
+    {
+        return CallOriginalCreateSwapChain(This, pDevice, pDesc, ppSwapChain);
     }
 
     ID3D11Device* d3d11Device = nullptr;
-    if (!pDesc || !ppSwapChain || !pDevice || FAILED(pDevice->QueryInterface(IID_PPV_ARGS(&d3d11Device))))
+    if (FAILED(pDevice->QueryInterface(IID_PPV_ARGS(&d3d11Device))))
     {
+        gameSwapChainClaimed.store(false, std::memory_order_release);
         logger::warn("[FrameGen] factory CreateSwapChain without a D3D11 device; passing through");
-        return (This->*ptrFactoryCreateSwapChain)(pDevice, pDesc, ppSwapChain);
+        return CallOriginalCreateSwapChain(This, pDevice, pDesc, ppSwapChain);
     }
 
     // NVIDIA Smooth Motion is loaded with the game's device, before this first
@@ -111,7 +188,7 @@ HRESULT WINAPI hk_IDXGIFactory_CreateSwapChain(IDXGIFactory* This, IUnknown* pDe
     if (nvidiaHost->SteppedAside())
     {
         d3d11Device->Release();
-        return (This->*ptrFactoryCreateSwapChain)(pDevice, pDesc, ppSwapChain);
+        return CallOriginalCreateSwapChain(This, pDevice, pDesc, ppSwapChain);
     }
     // The stable render-sized buffer is allocated inside CreateSwapChain, so
     // load its quality/sharpening contract before that one-way size decision.
@@ -161,7 +238,7 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChain(IDXGIAdapter* pAdapter, D3D_DRIV
     frameGen->refreshRate = SourceFrameGeneration::GetRefreshRate(pSwapChainDesc->OutputWindow);
     logger::info("[NvidiaHost] display refresh rate: {:.1f} Hz; host required with interpolation {}",
                  frameGen->refreshRate, frameGen->RuntimeInterpolationRequested() ? "on" : "off");
-    if (!ptrFactoryCreateSwapChain)
+    if (!ptrFactoryCreateSwapChainInline.load(std::memory_order_acquire) && !ptrFactoryCreateSwapChainVTable)
     {
         Microsoft::WRL::ComPtr<IDXGIFactory> factory;
         if (pAdapter)
@@ -174,16 +251,20 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChain(IDXGIAdapter* pAdapter, D3D_DRIV
         }
         if (factory)
         {
-            // Prefer an inline entry detour so IDXGIFactory's vtable slot stays
-            // unchanged for earlier DXGI hooks (e.g. CS Video Fix / MinHook)
-            // that resolve their trampoline via this->vtable[10] at call time.
-            const bool inlineHook = TheosRenderPipeline::HookSafety::TryInstallVTableEntryDetour(
-                factory.Get(), 10, &hk_IDXGIFactory_CreateSwapChain, ptrFactoryCreateSwapChain);
-            if (!inlineHook)
+            // Prefer a MinHook inline entry detour so IDXGIFactory's vtable slot
+            // stays unchanged for DXGI hooks (e.g. CS Video Fix / MinHook) that
+            // resolve their trampoline via this->vtable[10] at call time. If a
+            // prior inline jump cannot be chained, fail rather than overwriting
+            // vtable[10] and breaking that predecessor.
+            const bool priorJump = TheosRenderPipeline::DxgiEntryHook::CreateSwapChainHasPriorJump(factory.Get());
+            const bool inlineHook = TheosRenderPipeline::DxgiEntryHook::InstallCreateSwapChain(
+                factory.Get(), &hk_IDXGIFactory_CreateSwapChain, ptrFactoryCreateSwapChainInline);
+            if (!inlineHook && !priorJump)
             {
-                TheosRenderPipeline::InstallVTableHook(factory.Get(), 10, &hk_IDXGIFactory_CreateSwapChain, ptrFactoryCreateSwapChain);
+                TheosRenderPipeline::InstallVTableHook(
+                    factory.Get(), 10, &hk_IDXGIFactory_CreateSwapChain, ptrFactoryCreateSwapChainVTable);
             }
-            if (!ptrFactoryCreateSwapChain)
+            if (!ptrFactoryCreateSwapChainInline.load(std::memory_order_acquire) && !ptrFactoryCreateSwapChainVTable)
             {
                 util::report_and_fail("Theo's Render Pipeline could not install its required NVIDIA swapchain hook.");
             }
@@ -208,9 +289,13 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChain(IDXGIAdapter* pAdapter, D3D_DRIV
     {
         *ppImmediateContext = nullptr;
     }
-    HRESULT hr = (*ptrD3D11CreateDeviceAndSwapChain)(pAdapter, DriverType, Software, Flags, pFeatureLevels,
-                                                     FeatureLevels, SDKVersion, pSwapChainDesc, ppSwapChain, ppDevice,
-                                                     pFeatureLevel, ppImmediateContext);
+    HRESULT hr = E_FAIL;
+    {
+        GameCreationScope creationScope(pSwapChainDesc->OutputWindow);
+        hr = (*ptrD3D11CreateDeviceAndSwapChain)(pAdapter, DriverType, Software, Flags, pFeatureLevels,
+                                                 FeatureLevels, SDKVersion, pSwapChainDesc, ppSwapChain, ppDevice,
+                                                 pFeatureLevel, ppImmediateContext);
+    }
 
     auto* nvidiaHost = NvidiaHost::GetSingleton();
     hr = TheosRenderPipeline::CompleteDeviceCreation(
@@ -243,13 +328,21 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChain(IDXGIAdapter* pAdapter, D3D_DRIV
         RenderPipeline::GetSingleton()->SetupSwapChain(swapChain);
         RenderPipeline::GetSingleton()->PreInit();
         OverlayUI::GetSingleton()->Init(swapChain, device, deviceContext);
-        if (!TheosRenderPipeline::HookSafety::TryInstallVTableEntryDetour(swapChain, 8, &hk_SteppedAsidePresent, ptrSteppedAsidePresent)) {
-            TheosRenderPipeline::InstallVTableHook(swapChain, 8, &hk_SteppedAsidePresent, ptrSteppedAsidePresent);
-        }
-        if (!ptrSteppedAsidePresent) {
+        steppedAsideSwapChain.store(swapChain, std::memory_order_release);
+        // Only inline-detour Present when a prior inline jump (e.g. CS Video Fix)
+        // is already at the entry. If that predecessor cannot be chained inline,
+        // skip the menu hook instead of replacing vtable[8] and breaking it.
+        const bool priorPresentJump = TheosRenderPipeline::DxgiEntryHook::PresentHasPriorJump(swapChain);
+        const bool inlinePresent = priorPresentJump && TheosRenderPipeline::DxgiEntryHook::InstallPresent(
+            swapChain, &hk_SteppedAsidePresent, ptrSteppedAsidePresentInline, true);
+        const bool vtablePresent = !priorPresentJump &&
+            TheosRenderPipeline::TryInstallVTableHook(swapChain, 8, &hk_SteppedAsidePresent, ptrSteppedAsidePresentVTable);
+        if (!inlinePresent && !vtablePresent) {
             logger::warn("[NvidiaHost] stepped aside: could not detour game swapchain Present; menu unavailable");
+        } else {
+            logger::info("[NvidiaHost] stepped aside: menu only, on the game's own swapchain ({})",
+                         inlinePresent ? "inline entry detour" : "vtable slot");
         }
-        logger::info("[NvidiaHost] stepped aside: menu only, on the game's own swapchain");
         return hr;
     }
     // ENB may return a wrapper distinct from the host's inner immediate

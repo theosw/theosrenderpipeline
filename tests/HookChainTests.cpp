@@ -1,9 +1,12 @@
 #include <RE/Skyrim.h>
 #include <SKSE/SKSE.h>
+#include "DxgiEntryHook.h"
 #include "HookDetour.h"
 #include "NeuralObjectHookContract.h"
+#include <atomic>
 #include <iostream>
 #include <stdexcept>
+#include <thread>
 
 using namespace TheosRenderPipeline::HookSafety;
 namespace
@@ -207,102 +210,272 @@ namespace
         Require(!InstallEntryDetour(page.At(128), reinterpret_cast<std::uintptr_t>(&Hook)), "malformed entry chain rejected before mutation");
     }
 
-    struct FakeFactory
+    struct FakeComObject
     {
         std::uintptr_t* vtable{};
     };
-    using CreateSwapChainFn = HRESULT(WINAPI*)(FakeFactory*, std::uint64_t);
-    CreateSwapChainFn vtableOriginal{};
-    std::uintptr_t predecessorExpectedSlot{};
-    CreateSwapChainFn predecessorTrampoline{};
-    unsigned vtableHookCalls{}, vtablePredecessorCalls{};
-    HRESULT WINAPI VTableKeyedPredecessor(FakeFactory* self, std::uint64_t tag)
+    using DxgiCreateFn = TheosRenderPipeline::DxgiEntryHook::CreateSwapChainFn;
+    using DxgiPresentFn = TheosRenderPipeline::DxgiEntryHook::PresentFn;
+
+    std::atomic<DxgiCreateFn> dxgiCleanOriginal{};
+    std::atomic<DxgiCreateFn> dxgiE9Original{};
+    std::atomic<DxgiCreateFn> dxgiReShadeOriginal{};
+    std::atomic<DxgiCreateFn> dxgiFF25Original{};
+    std::atomic<DxgiPresentFn> dxgiPresentOriginal{};
+
+    std::uintptr_t predecessorExpectedCreateSlot{};
+    DxgiCreateFn predecessorCreateTrampoline{};
+    std::uintptr_t predecessorExpectedPresentSlot{};
+    DxgiPresentFn predecessorPresentTrampoline{};
+
+    std::atomic<unsigned> dxgiHook1Calls{}, dxgiHook2Calls{}, dxgiPredecessorCalls{};
+    std::atomic<bool> syntheticHandoffActive{false};
+    std::atomic<unsigned> ff25TargetCallsA{}, ff25TargetCallsB{};
+    std::atomic<unsigned> presentHookCalls{}, presentPredecessorCalls{};
+
+    HRESULT STDMETHODCALLTYPE DxgiCleanHook(IDXGIFactory* self, IUnknown* dev, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** out)
     {
-        ++vtablePredecessorCalls;
-        // Matches CS Video Fix's MinHook dispatch: looks up this->vtable[10] at call time.
-        if (!self || !self->vtable || self->vtable[10] != predecessorExpectedSlot) {
-            return static_cast<HRESULT>(0x887A0001u); // DXGI_ERROR_INVALID_CALL
+        dxgiHook1Calls.fetch_add(1, std::memory_order_relaxed);
+        const auto orig = dxgiCleanOriginal.load(std::memory_order_acquire);
+        Require(orig != nullptr, "original published before concurrent clean hook entry");
+        return orig(self, dev, desc, out) + 100;
+    }
+    HRESULT STDMETHODCALLTYPE DxgiVTableKeyedPredecessor(IDXGIFactory* self, IUnknown* dev, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** out)
+    {
+        dxgiPredecessorCalls.fetch_add(1, std::memory_order_relaxed);
+        const auto* obj = reinterpret_cast<const FakeComObject*>(self);
+        if (!obj || !obj->vtable || obj->vtable[10] != predecessorExpectedCreateSlot) {
+            return static_cast<HRESULT>(0x887A0001u); // DXGI_ERROR_INVALID_CALL (CSVideoFix miss)
         }
-        return predecessorTrampoline(self, tag + 10);
+        return predecessorCreateTrampoline(self, dev, desc, out) + 10;
     }
-    HRESULT WINAPI VTableOurHook(FakeFactory* self, std::uint64_t tag)
+    HRESULT STDMETHODCALLTYPE DxgiE9Hook(IDXGIFactory* self, IUnknown* dev, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** out)
     {
-        ++vtableHookCalls;
-        return vtableOriginal(self, tag + 100);
+        dxgiHook1Calls.fetch_add(1, std::memory_order_relaxed);
+        return dxgiE9Original.load(std::memory_order_acquire)(self, dev, desc, out) + 100;
     }
+    HRESULT STDMETHODCALLTYPE DxgiReShadeChainHook(IDXGIFactory* self, IUnknown* dev, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** out)
+    {
+        dxgiHook2Calls.fetch_add(1, std::memory_order_relaxed);
+        if (syntheticHandoffActive.load(std::memory_order_acquire)) {
+            return static_cast<HRESULT>(777);
+        }
+        return dxgiReShadeOriginal.load(std::memory_order_acquire)(self, dev, desc, out) + 1000;
+    }
+    HRESULT STDMETHODCALLTYPE DxgiFF25TargetA(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**)
+    {
+        ff25TargetCallsA.fetch_add(1, std::memory_order_relaxed);
+        return static_cast<HRESULT>(11);
+    }
+    HRESULT STDMETHODCALLTYPE DxgiFF25TargetB(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**)
+    {
+        ff25TargetCallsB.fetch_add(1, std::memory_order_relaxed);
+        return static_cast<HRESULT>(22);
+    }
+    HRESULT STDMETHODCALLTYPE DxgiFF25Hook(IDXGIFactory* self, IUnknown* dev, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** out)
+    {
+        return dxgiFF25Original.load(std::memory_order_acquire)(self, dev, desc, out) + 100;
+    }
+    HRESULT STDMETHODCALLTYPE PresentVTableKeyedPredecessor(IDXGISwapChain* self, UINT sync, UINT flags)
+    {
+        presentPredecessorCalls.fetch_add(1, std::memory_order_relaxed);
+        const auto* obj = reinterpret_cast<const FakeComObject*>(self);
+        if (!obj || !obj->vtable || obj->vtable[8] != predecessorExpectedPresentSlot) {
+            return static_cast<HRESULT>(0x887A0001u);
+        }
+        return predecessorPresentTrampoline(self, sync, flags) + 20;
+    }
+    HRESULT STDMETHODCALLTYPE PresentOurHook(IDXGISwapChain* self, UINT sync, UINT flags)
+    {
+        presentHookCalls.fetch_add(1, std::memory_order_relaxed);
+        return dxgiPresentOriginal.load(std::memory_order_acquire)(self, sync, flags) + 200;
+    }
+
     void VTableEntryDetourCase()
     {
+        using namespace TheosRenderPipeline::DxgiEntryHook;
         // Real dxgi.dll!CDXGIFactory::CreateSwapChain 5-byte prologue (40 55 53 56 57)
-        // followed by a tiny epilogue returning eax = static_cast<HRESULT>(rdx).
-        // push rbp; push rbx; push rsi; push rdi; mov eax, edx; pop rdi; pop rsi; pop rbx; pop rbp; ret
+        // followed by a tiny epilogue returning eax = static_cast<HRESULT>(edx) (2nd arg).
         constexpr std::array<std::uint8_t, 12> body{
             0x40, 0x55, 0x53, 0x56, 0x57,
             0x89, 0xD0, 0x5F, 0x5E, 0x5B, 0x5D, 0xC3
         };
         const std::uint8_t absJump[]{0x48,0xB8,0,0,0,0,0,0,0,0,0xFF,0xE0};
-        for (const int kind : {0, 1, 2}) {
-            Page page;
-            page.Put(0, body.data(), body.size());
-            const auto site = page.At(0);
-            std::array<std::uintptr_t, 16> vtable{};
-            vtable[10] = site;
-            FakeFactory factory{vtable.data()};
-            vtableOriginal = nullptr;
-            vtableHookCalls = vtablePredecessorCalls = 0;
 
-            if (kind == 1 || kind == 2) {
-                // Build a MinHook-style trampoline resuming after the overwritten entry.
-                const std::size_t resumeOffset = kind == 1 ? 5u : 12u;
-                if (kind == 1) {
-                    page.Put(256, body.data(), 5);
-                    const std::uint8_t back = 0xE9;
-                    const auto backRel = static_cast<std::int32_t>(page.At(resumeOffset) - page.At(261) - 5);
-                    page.Put(261, &back, 1); page.Put(262, &backRel, 4);
+        // 1. Clean DXGI prologue with a concurrent caller thread active during installation.
+        Page cleanPage;
+        cleanPage.Put(0, body.data(), body.size());
+        std::array<std::uintptr_t, 16> cleanVTable{};
+        cleanVTable[10] = cleanPage.At(0);
+        FakeComObject cleanObj{cleanVTable.data()};
+        auto* cleanFactory = reinterpret_cast<IDXGIFactory*>(&cleanObj);
+        std::atomic<bool> stopCaller{false}, callerBadResult{false};
+        std::atomic<unsigned> preInstallHits{0}, postInstallHits{0};
+        std::thread concurrentCaller([&] {
+            while (!stopCaller.load(std::memory_order_acquire)) {
+                const auto fn = reinterpret_cast<DxgiCreateFn>(cleanVTable[10]);
+                const HRESULT hr = fn(cleanFactory, reinterpret_cast<IUnknown*>(5ull), nullptr, nullptr);
+                if (hr == static_cast<HRESULT>(5)) {
+                    preInstallHits.fetch_add(1, std::memory_order_release);
+                } else if (hr == static_cast<HRESULT>(105)) {
+                    postInstallHits.fetch_add(1, std::memory_order_release);
                 } else {
-                    // Full 12-byte body copied (mirrors MinHook's 14-byte FF25 patch with body relocated).
-                    page.Put(256, body.data(), body.size());
-                }
-                predecessorExpectedSlot = site;
-                predecessorTrampoline = reinterpret_cast<CreateSwapChainFn>(page.At(256));
-                const auto handler = reinterpret_cast<std::uintptr_t>(&VTableKeyedPredecessor);
-                page.Put(1024, absJump, sizeof(absJump));
-                page.Put(1026, &handler, sizeof(handler));
-                const auto relay = page.At(1024);
-                if (kind == 1) {
-                    const std::uint8_t op = 0xE9;
-                    const auto rel = static_cast<std::int32_t>(relay - site - 5);
-                    page.Put(0, &op, 1); page.Put(1, &rel, 4);
-                } else {
-                    const std::uint8_t ind[]{0xFF,0x25,0,0,0,0};
-                    page.Put(0, ind, sizeof(ind)); page.Put(6, &relay, sizeof(relay));
+                    callerBadResult.store(true, std::memory_order_release);
+                    break;
                 }
             }
+        });
+        struct WorkerJoinGuard
+        {
+            std::atomic<bool>& stop;
+            std::thread& worker;
+            ~WorkerJoinGuard()
+            {
+                stop.store(true, std::memory_order_release);
+                if (worker.joinable()) { worker.join(); }
+            }
+        } workerGuard{stopCaller, concurrentCaller};
+        const auto waitUntil = [](auto predicate, unsigned timeoutMs) {
+            const auto start = GetTickCount64();
+            while (!predicate() && (GetTickCount64() - start) < timeoutMs) { SwitchToThread(); }
+            return predicate();
+        };
+        Require(waitUntil([&] { return preInstallHits.load(std::memory_order_acquire) > 0; }, 1000),
+            "concurrent worker observed pre-install calls before hook enable");
+        Require(InstallCreateSwapChain(cleanFactory, &DxgiCleanHook, dxgiCleanOriginal),
+            "MinHook installs cleanly over DXGI prologue with concurrent caller");
+        Require(waitUntil([&] { return postInstallHits.load(std::memory_order_acquire) > 0; }, 1000),
+            "concurrent worker observed post-install hooked calls");
+        stopCaller.store(true, std::memory_order_release);
+        concurrentCaller.join();
+        Require(!callerBadResult.load(std::memory_order_acquire), "concurrent caller observed only valid pre/post hook results");
+        Require(cleanVTable[10] == cleanPage.At(0), "clean install leaves vtable[10] untouched");
+        Require(reinterpret_cast<DxgiCreateFn>(cleanVTable[10])(cleanFactory, reinterpret_cast<IUnknown*>(5ull), nullptr, nullptr) ==
+            static_cast<HRESULT>(105), "clean inline hook forwards COM args after concurrent install");
 
-            Require(TryInstallVTableEntryDetour(&factory, 10, &VTableOurHook, vtableOriginal),
-                "inline vtable entry detour installs over clean DXGI prologue or E9/FF25 predecessor");
-            Require(vtable[10] == site, "vtable slot stays unchanged for vtable-keyed predecessors");
-            const auto call = reinterpret_cast<CreateSwapChainFn>(vtable[10]);
-            const HRESULT hr = call(&factory, 5);
-            const HRESULT expected = static_cast<HRESULT>(5 + 100 + (kind ? 10 : 0));
-            Require(hr == expected, "vtable-keyed predecessor hits its map and returns original result (not 0x887A0001)");
-            Require(vtableHookCalls == 1 && vtablePredecessorCalls == (kind ? 1u : 0u), "each layer runs once");
-            // Second install into an already-populated original must fail closed.
-            Require(!TryInstallVTableEntryDetour(&factory, 10, &VTableOurHook, vtableOriginal),
-                "duplicate inline vtable entry detour rejected");
-        }
-        // An unrecognized RIP-relative prologue with no prior jump must fail closed without mutating code.
-        Page unsafePage;
-        constexpr std::array<std::uint8_t, 8> ripRel{0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0xC3};
-        unsafePage.Put(0, ripRel.data(), ripRel.size());
-        std::array<std::uintptr_t, 16> vtable{};
-        vtable[10] = unsafePage.At(0);
-        FakeFactory factory{vtable.data()};
-        vtableOriginal = nullptr;
-        Require(!TryInstallVTableEntryDetour(&factory, 10, &VTableOurHook, vtableOriginal),
-            "RIP-relative prologue without prior jump rejected for vtable fallback");
-        Require(vtableOriginal == nullptr && vtable[10] == unsafePage.At(0) &&
-            std::memcmp(reinterpret_cast<const void*>(unsafePage.At(0)), ripRel.data(), ripRel.size()) == 0,
-            "rejected inline detour leaves code, vtable and original untouched");
+        // 2. CSVideoFix-style E9 vtable-keyed predecessor + second TRP registrant (ReShadeGameDevice) chaining
+        //    + synthetic handoff followed by ordinary call + duplicate-registration rejection.
+        Page e9Page;
+        e9Page.Put(0, body.data(), body.size());
+        e9Page.Put(256, body.data(), 5);
+        const std::uint8_t backOp = 0xE9;
+        const auto backRel = static_cast<std::int32_t>(e9Page.At(5) - e9Page.At(261) - 5);
+        e9Page.Put(261, &backOp, 1); e9Page.Put(262, &backRel, 4);
+        predecessorExpectedCreateSlot = e9Page.At(0);
+        predecessorCreateTrampoline = reinterpret_cast<DxgiCreateFn>(e9Page.At(256));
+        const auto predHandler = reinterpret_cast<std::uintptr_t>(&DxgiVTableKeyedPredecessor);
+        e9Page.Put(1024, absJump, sizeof(absJump));
+        e9Page.Put(1026, &predHandler, sizeof(predHandler));
+        const auto e9Rel = static_cast<std::int32_t>(e9Page.At(1024) - e9Page.At(0) - 5);
+        e9Page.Put(0, &backOp, 1); e9Page.Put(1, &e9Rel, 4);
+
+        std::array<std::uintptr_t, 16> e9VTable{};
+        e9VTable[10] = e9Page.At(0);
+        FakeComObject e9Obj{e9VTable.data()};
+        auto* e9Factory = reinterpret_cast<IDXGIFactory*>(&e9Obj);
+
+        Require(InstallCreateSwapChain(e9Factory, &DxgiE9Hook, dxgiE9Original),
+            "install first TRP hook over E9 vtable-keyed predecessor");
+        Require(e9VTable[10] == e9Page.At(0), "vtable[10] stays unchanged for CSVideoFix");
+        // Duplicate hook with a fresh null atomic must be rejected (no self-recursion).
+        std::atomic<DxgiCreateFn> duplicateOriginal{};
+        Require(!InstallCreateSwapChain(e9Factory, &DxgiE9Hook, duplicateOriginal) && duplicateOriginal.load() == nullptr,
+            "duplicate registration of same hook on same target rejected");
+        // Second internal registrant (ReShadeGameDevice) chains cleanly on the same target without touching vtable[10].
+        Require(InstallCreateSwapChain(e9Factory, &DxgiReShadeChainHook, dxgiReShadeOriginal),
+            "second internal registrant chains on same DXGI target without vtable mutation");
+        Require(e9VTable[10] == e9Page.At(0), "vtable[10] still unchanged after ReShadeGameDevice chain");
+
+        // Synthetic handoff succeeds without calling downstream.
+        dxgiHook1Calls = dxgiHook2Calls = dxgiPredecessorCalls = 0;
+        syntheticHandoffActive.store(true, std::memory_order_release);
+        Require(reinterpret_cast<DxgiCreateFn>(e9VTable[10])(e9Factory, reinterpret_cast<IUnknown*>(5ull), nullptr, nullptr) ==
+            static_cast<HRESULT>(777), "ReShade synthetic handoff intercepted");
+        Require(dxgiHook2Calls == 1 && dxgiHook1Calls == 0 && dxgiPredecessorCalls == 0, "handoff short-circuits cleanly");
+
+        // Ordinary factory call after synthetic handoff traverses ReShade hook -> TRP hook -> CSVideoFix -> body!
+        syntheticHandoffActive.store(false, std::memory_order_release);
+        dxgiHook1Calls = dxgiHook2Calls = dxgiPredecessorCalls = 0;
+        const HRESULT ordinaryHr = reinterpret_cast<DxgiCreateFn>(e9VTable[10])(
+            e9Factory, reinterpret_cast<IUnknown*>(5ull), nullptr, nullptr);
+        Require(ordinaryHr == static_cast<HRESULT>(5 + 10 + 100 + 1000),
+            "ordinary call after ReShade handoff reaches CSVideoFix with intact vtable[10] (not 0x887A0001)");
+        Require(dxgiHook2Calls == 1 && dxgiHook1Calls == 1 && dxgiPredecessorCalls == 1, "all three layers execute once");
+
+        // 3. External FF 25 [rip+disp] dispatch cell whose target changes live after installation.
+        Page ff25Page;
+        const auto cellAddr = ff25Page.At(512);
+        auto targetPtr = reinterpret_cast<std::uintptr_t>(&DxgiFF25TargetA);
+        ff25Page.Put(512, &targetPtr, sizeof(targetPtr));
+        const std::uint8_t indJump[]{0xFF, 0x25, 0, 0, 0, 0};
+        const auto cellDisp = static_cast<std::int32_t>(cellAddr - (ff25Page.At(0) + 6));
+        ff25Page.Put(0, indJump, sizeof(indJump));
+        ff25Page.Put(2, &cellDisp, 4);
+        std::array<std::uintptr_t, 16> ff25VTable{};
+        ff25VTable[10] = ff25Page.At(0);
+        FakeComObject ff25Obj{ff25VTable.data()};
+        auto* ff25Factory = reinterpret_cast<IDXGIFactory*>(&ff25Obj);
+
+        Require(InstallCreateSwapChain(ff25Factory, &DxgiFF25Hook, dxgiFF25Original),
+            "MinHook installs over external FF 25 dispatch thunk");
+        Require(reinterpret_cast<DxgiCreateFn>(ff25VTable[10])(ff25Factory, nullptr, nullptr, nullptr) ==
+            static_cast<HRESULT>(111) && ff25TargetCallsA == 1, "initial FF 25 target runs");
+        // Live-update the external dispatch cell after hook installation.
+        targetPtr = reinterpret_cast<std::uintptr_t>(&DxgiFF25TargetB);
+        ff25Page.Put(512, &targetPtr, sizeof(targetPtr));
+        Require(reinterpret_cast<DxgiCreateFn>(ff25VTable[10])(ff25Factory, nullptr, nullptr, nullptr) ==
+            static_cast<HRESULT>(122) && ff25TargetCallsB == 1, "relocated FF 25 preserves live external dispatch cell");
+
+        // 4. Stepped-aside Present (onlyIfPriorJump=true): declines clean entry, hooks E9 predecessor.
+        Page cleanPresentPage;
+        cleanPresentPage.Put(0, body.data(), body.size());
+        std::array<std::uintptr_t, 16> cleanPresentVTable{};
+        cleanPresentVTable[8] = cleanPresentPage.At(0);
+        FakeComObject cleanPresentObj{cleanPresentVTable.data()};
+        std::atomic<DxgiPresentFn> declinedPresentOriginal{};
+        Require(!PresentHasPriorJump(reinterpret_cast<IDXGISwapChain*>(&cleanPresentObj)),
+            "clean Present entry is not flagged as having a prior jump");
+        Require(!InstallPresent(reinterpret_cast<IDXGISwapChain*>(&cleanPresentObj), &PresentOurHook, declinedPresentOriginal, true),
+            "stepped-aside Present with onlyIfPriorJump declines clean entry");
+        Require(declinedPresentOriginal.load() == nullptr && cleanPresentVTable[8] == cleanPresentPage.At(0) &&
+            std::memcmp(reinterpret_cast<const void*>(cleanPresentPage.At(0)), body.data(), body.size()) == 0,
+            "declined Present install leaves code, vtable and original untouched");
+
+        // MinHook EB F9 short hotpatch form (E9 at entry-5, EB F9 at entry) must be recognized.
+        Page hotpatchPresentPage;
+        const std::uint8_t hotpatchAbove[]{0xE9, 0x00, 0x00, 0x00, 0x00};
+        const std::uint8_t hotpatchEntry[]{0xEB, 0xF9, 0x90, 0x90, 0x90, 0xC3};
+        hotpatchPresentPage.Put(16 - 5, hotpatchAbove, sizeof(hotpatchAbove));
+        hotpatchPresentPage.Put(16, hotpatchEntry, sizeof(hotpatchEntry));
+        std::array<std::uintptr_t, 16> hotpatchVTable{};
+        hotpatchVTable[8] = hotpatchPresentPage.At(16);
+        FakeComObject hotpatchObj{hotpatchVTable.data()};
+        Require(PresentHasPriorJump(reinterpret_cast<IDXGISwapChain*>(&hotpatchObj)),
+            "MinHook EB F9 hotpatch form recognized as prior Present jump");
+
+        Page e9PresentPage;
+        e9PresentPage.Put(0, body.data(), body.size());
+        e9PresentPage.Put(256, body.data(), 5);
+        const auto presentBackRel = static_cast<std::int32_t>(e9PresentPage.At(5) - e9PresentPage.At(261) - 5);
+        e9PresentPage.Put(261, &backOp, 1); e9PresentPage.Put(262, &presentBackRel, 4);
+        predecessorExpectedPresentSlot = e9PresentPage.At(0);
+        predecessorPresentTrampoline = reinterpret_cast<DxgiPresentFn>(e9PresentPage.At(256));
+        const auto presentPred = reinterpret_cast<std::uintptr_t>(&PresentVTableKeyedPredecessor);
+        e9PresentPage.Put(1024, absJump, sizeof(absJump));
+        e9PresentPage.Put(1026, &presentPred, sizeof(presentPred));
+        const auto presentE9Rel = static_cast<std::int32_t>(e9PresentPage.At(1024) - e9PresentPage.At(0) - 5);
+        e9PresentPage.Put(0, &backOp, 1); e9PresentPage.Put(1, &presentE9Rel, 4);
+        std::array<std::uintptr_t, 16> e9PresentVTable{};
+        e9PresentVTable[8] = e9PresentPage.At(0);
+        FakeComObject e9PresentObj{e9PresentVTable.data()};
+
+        Require(InstallPresent(reinterpret_cast<IDXGISwapChain*>(&e9PresentObj), &PresentOurHook, dxgiPresentOriginal, true),
+            "stepped-aside Present hooks E9 predecessor inline");
+        Require(e9PresentVTable[8] == e9PresentPage.At(0), "Present vtable[8] stays untouched");
+        presentHookCalls = presentPredecessorCalls = 0;
+        Require(reinterpret_cast<DxgiPresentFn>(e9PresentVTable[8])(reinterpret_cast<IDXGISwapChain*>(&e9PresentObj), 7, 0) ==
+            static_cast<HRESULT>(7 + 20 + 200), "Present chain forwards SyncInterval through predecessor");
+        Require(presentHookCalls == 1 && presentPredecessorCalls == 1, "each Present layer runs once");
     }
 }
 int main()
