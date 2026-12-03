@@ -87,6 +87,18 @@ namespace TheosRenderPipeline
             internalBind_ = false;
         }
 
+        // Swaps the bound render targets while keeping the UI pass active and
+        // letting OMSetRenderTargets synchronize coverage blend state.
+        void BindRenderTargetsInternal(ID3D11DeviceContext* context, UINT count,
+            ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv, bool uiTargetBound)
+        {
+            if (!context) { return; }
+            internalBind_ = true;
+            context->OMSetRenderTargets(count, rtvs, dsv);
+            targetBound_ = uiTargetBound;
+            internalBind_ = false;
+        }
+
         void End(ID3D11DeviceContext* context)
         {
             if (!captured_ || !context) {

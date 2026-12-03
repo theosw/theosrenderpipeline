@@ -10,6 +10,7 @@
 #include "FrameGen/FGInputDebugView.h"
 #include "FrameGen/FGMotionRepair.h"
 #include "FrameGen/BottledLensPatch.h"
+#include "FrameGen/WorldAttachedUIPolicy.h"
 
 using namespace TheosRenderPipeline::Overlay;
 
@@ -156,6 +157,84 @@ void OverlayUI::DrawLabGenerationControls(const FrameView& view)
             "Not yet tested in game. Apply to compare; Save as default keeps it."));
         if (!lensReason)
             ImGui::TextWrapped(TR("Last lens draw: %s"), TR(NvidiaHost::GetSingleton()->CommunityFrame().LensRoute()));
+    }
+    {
+        auto& worldUI = TheosRenderPipeline::WorldAttachedUI::Controller::Get();
+        const auto snapshot = worldUI.GetSnapshot();
+        auto* host = NvidiaHost::GetSingleton();
+        const char* worldUIReason = view.communityShaders
+            ? TR("Community Shaders owns the UI pass here; World icons applies to TRP's native UI route (ENB / non-CS).")
+            : !view.dedicatedUITexture || !host->WorldUIAvailable()
+            ? TR("Dedicated native UI composition (HUD Recompose) is required.")
+            : nullptr;
+        if (ImGui::TreeNode(TR("World icons diagnostics (Lab)")))
+        {
+            if (worldUIReason)
+            {
+                ImGui::TextDisabled("%s", worldUIReason);
+            }
+            else if (!snapshot.settings.enabled)
+            {
+                ImGui::TextDisabled("%s", TR("World icons is turned off in Frame generation settings."));
+            }
+            else
+            {
+                bool hudMarkers = snapshot.settings.hudMarkers;
+                if (ImGui::Checkbox(TR("HUD Menu floating markers (SIF / EZLI / Corpses / Quest)"), &hudMarkers))
+                    worldUI.SetHudMarkers(hudMarkers);
+                if (hudMarkers)
+                {
+                    ImGui::Indent(16.0f);
+                    bool syncEveryFrame = snapshot.settings.syncHudMarkersEveryFrame;
+                    if (ImGui::Checkbox(TR("Sync HUD markers every frame (bypass 24 FPS HUD / 1-frame lag)"), &syncEveryFrame))
+                        worldUI.SetSyncHudMarkersEveryFrame(syncEveryFrame);
+                    ImGui::Unindent(16.0f);
+                }
+                bool btps = snapshot.settings.btps;
+                if (ImGui::Checkbox(TR("BTPS selection widgets (+ moreHUD 3D info)"), &btps))
+                    worldUI.SetBtps(btps);
+                bool floatingDamage = snapshot.settings.floatingDamage;
+                if (ImGui::Checkbox(TR("Floating Damage"), &floatingDamage))
+                    worldUI.SetFloatingDamage(floatingDamage);
+                bool stampGuides = snapshot.settings.stampMotionAndDepth;
+                if (ImGui::Checkbox(TR("Stamp icon motion vectors + foreground depth (post-NR)"), &stampGuides))
+                    worldUI.SetStampMotionAndDepth(stampGuides);
+                bool hideWorld = snapshot.settings.debugHideWorldLayer;
+                if (ImGui::Checkbox(TR("Hide world-attached layer (debug isolation check)"), &hideWorld))
+                    worldUI.SetDebugHideWorldLayer(hideWorld);
+                if (!snapshot.openGameplayMenus.empty() && ImGui::TreeNode(TR("Other open Scaleform menus")))
+                {
+                    for (const auto& name : snapshot.openGameplayMenus)
+                    {
+                        if (TheosRenderPipeline::WorldAttachedUI::IsBtpsMenu(name) ||
+                            TheosRenderPipeline::WorldAttachedUI::IsFloatingDamageMenu(name))
+                        {
+                            continue;
+                        }
+                        bool extra = worldUI.IsExtraMenuEnabled(name);
+                        if (ImGui::Checkbox(name.c_str(), &extra))
+                            worldUI.SetExtraMenuEnabled(name, extra);
+                    }
+                    ImGui::TreePop();
+                }
+                std::string routed;
+                for (std::size_t i = 0; i < snapshot.lastRoutedMenus.size(); ++i)
+                {
+                    if (i) routed += ", ";
+                    routed += snapshot.lastRoutedMenus[i];
+                }
+                ImGui::TextWrapped(TR("World UI: %llu frame(s) captured (HUD split %llu, synced %llu, MV stamped %llu [%u tracked], menus %llu) | last: %s"),
+                    static_cast<unsigned long long>(snapshot.capturedFrames),
+                    static_cast<unsigned long long>(snapshot.hudSplitFrames),
+                    static_cast<unsigned long long>(snapshot.hudSyncedFrames),
+                    static_cast<unsigned long long>(snapshot.motionStampedFrames),
+                    snapshot.lastMotionEntries,
+                    static_cast<unsigned long long>(snapshot.menuRedirectFrames),
+                    routed.empty() ? TR("none") : routed.c_str());
+            }
+            ImGui::TreePop();
+        }
+        DrawSettingsHelp(TR("Session-only per-source and isolation diagnostics for the saved World icons setting."));
     }
     auto& repair = TheosRenderPipeline::FGMotionRepair::Get();
     bool repairMotion = repair.Enabled();

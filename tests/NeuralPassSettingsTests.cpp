@@ -18,6 +18,13 @@ int main()
     {
         CSimpleIniA saved;
         Preferences values;
+        Require(values.worldAttachedUI, "world-attached UI preference defaults on");
+        Require(LoadPreferences(saved).worldAttachedUI, "missing WorldAttachedUI key defaults on");
+        values.worldAttachedUI = false;
+        StorePreferences(saved, values);
+        Require(!LoadPreferences(saved).worldAttachedUI && !saved.GetBoolValue("FrameGeneration", "WorldAttachedUI", true),
+            "WorldAttachedUI=false round trips through INI");
+        values.worldAttachedUI = true;
         Require(!values.neuralObjectMasks.passes[0].Active() && !values.neuralObjectMasks.passes[1].Active(), "object rules default off");
         Require(!NeuralRendering::ObjectsInUse(values.neuralObjectMasks, 2), "no object capture by default");
         for(unsigned pass=0;pass<2;++pass)for(unsigned group=0;group<4;++group){

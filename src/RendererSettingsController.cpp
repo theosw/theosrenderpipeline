@@ -178,6 +178,7 @@ RendererSettingsResult RendererSettingsController::Apply(const RendererSettingsD
     performanceSettings.directDLSSOutput = settingsDraft.directDLSSOutput;
     performance_.ApplySettings(performanceSettings);
     frameGen_.settings.sourceDLSSG = TheosRenderPipeline::SourceDLSSG::SanitizePreferences(settingsDraft.sourceDLSSG);
+    TheosRenderPipeline::WorldAttachedUI::Controller::Get().SetEnabled(frameGen_.settings.sourceDLSSG.worldAttachedUI);
 #if !defined(TRP_NO_NEURAL_RENDERING)
     // A changed runtime takes effect through NR's options below: the pass
     // recreates its feature on the new file at the next evaluation.

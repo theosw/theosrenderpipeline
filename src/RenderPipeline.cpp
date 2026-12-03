@@ -41,6 +41,7 @@ void RenderPipeline::LoadINI()
 	const auto loadResult = TheosRenderPipeline::UserSettings::Load(ini);
 	{
 		const auto prefs = TheosRenderPipeline::SourceDLSSG::LoadPreferences(ini);
+		TheosRenderPipeline::WorldAttachedUI::Controller::Get().SetEnabled(prefs.worldAttachedUI);
 		TheosRenderPipeline::ANR::HostConfig anr{};
 		anr.dll = TheosRenderPipeline::PluginPaths::FromUtf8(ini.GetValue("ANR", "RuntimePath", ""));
 		anr.multiplier = static_cast<long>(prefs.generation.generatedFrames + 1);

@@ -289,6 +289,28 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                 if (changed) { preset = index == 2 ? SD::DlssgPreset::C : index == 1 ? SD::DlssgPreset::B : SD::DlssgPreset::A; }
                 return changed;
             });
+            {
+                const bool recomposeActive = editANR || SD::UsesUIRecomposition(draft.preset);
+                const char* worldIconsReason = view.communityShaders
+                    ? TR("Not used with Community Shaders.")
+                    : !recomposeActive
+                    ? TR("Only used with HUD Recompose.")
+                    : nullptr;
+                SettingRow(TR("World icons"), nullptr, false, worldIconsReason != nullptr, [&] {
+                    const bool changed = ImGui::Checkbox("##worldAttachedUI", &draft.worldAttachedUI);
+                    DrawSettingsHelp(worldIconsReason ? worldIconsReason
+                        : TR("Routes floating world-space icons (quest and status markers, BTPS, moreHUD 3D info, "
+                             "Floating Damage) into the HUD-less scene with per-icon motion vectors so frame generation "
+                             "moves them smoothly with the world while keeping static HUD crisp. Apply changes live; "
+                             "Save as default keeps it."));
+                    ImGui::SameLine();
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextDisabled("%s", worldIconsReason
+                        ? (view.communityShaders ? TR("non-CS only") : TR("needs HUD Recompose"))
+                        : TR("interpolate floating icons"));
+                    return changed;
+                });
+            }
             SettingRow(TR("Latency"), nullptr, false, editIntel || editANR, [&] {
                 if (editANR)
                 {

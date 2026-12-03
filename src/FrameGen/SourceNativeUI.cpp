@@ -5,6 +5,7 @@
 #include "RenderPipeline.h"
 #include "SourceDLSSGBackend.h"
 #include "PerformanceTuning.h"
+#include "WorldAttachedUIPolicy.h"
 #include <utility>
 
 namespace
@@ -29,7 +30,9 @@ bool NvidiaHost::CaptureAndComposeDedicatedNativeUI()
     // The direct compositor binds graphics state. Keep our routing hooks from
     // treating its fullscreen draw as another native-UI producer.
     InternalOperation internal(sourceUIInternal_);
-    return nativeUI_.Compose(context_.Get(), presentation_.Texture());
+    const bool composeWorld = worldUIDrawnThisFrame_ &&
+        !TheosRenderPipeline::WorldAttachedUI::Controller::Get().DebugHideWorldLayer();
+    return nativeUI_.ComposeWithWorldUI(context_.Get(), presentation_.Texture(), composeWorld);
 }
 
 void NvidiaHost::RegisterSourceGameContext(ID3D11DeviceContext* context)
@@ -278,6 +281,8 @@ void NvidiaHost::OnBackgroundReady(TheosRenderPipeline::BackgroundBoundary bound
     if (boundary == TheosRenderPipeline::BackgroundBoundary::World) {
         startupWorldFrame_ = presentCount_;
         sourceRenderThread_ = GetCurrentThreadId();
+        worldUIPassActive_ = false;
+        worldUIDrawnThisFrame_ = false;
     }
     SourceFrameOperations operations{*this};
     auto* ui = RE::UI::GetSingleton();
@@ -292,6 +297,10 @@ void NvidiaHost::OnBackgroundReady(TheosRenderPipeline::BackgroundBoundary bound
 bool NvidiaHost::PrepareSourceFrameForPresent(IDXGISwapChain* swapChain)
 {
     if (FAILED(FailureResult()) || !StartupConfigured() || swapChain != outerSwapChain_ || !context_) { return false; }
+    if (worldUIPassActive_) {
+        logger::warn("[WorldUI] pass still open at Present; restoring native UI target");
+        EndWorldUIPass(context_.Get());
+    }
     if (startupOverlay_.Active()) {
         logger::warn("[StartupOverlay] producer crossed into Present; restoring its target state");
         EndStartupOverlay();
@@ -329,8 +338,14 @@ void NvidiaHost::LogInterfaceRoute()
 bool NvidiaHost::FinishSourceFrameForPresent()
 {
     const bool ready = NativePresentReady();
+    const bool worldUIThisFrame = ready && worldUIDrawnThisFrame_ && nativeUI_.WorldUIAvailable() &&
+        !TheosRenderPipeline::WorldAttachedUI::Controller::Get().DebugHideWorldLayer();
     SourceFrameOperations operations{*this};
     const bool finished = sourceFrameCoordinator_.FinishForPresent(operations);
+    TheosRenderPipeline::SourceDLSSG::Backend::Get().SetFrameWorldUI(
+        finished && worldUIThisFrame ? nativeUI_.WorldUITexture() : nullptr);
+    worldUIPassActive_ = false;
+    worldUIDrawnThisFrame_ = false;
     if (finished && ready && startupOverlay_.Drawn(presentCount_)) {
         ScopedD3D11PerformanceStage timer{context_.Get(), PerformanceTuning::D3D11Stage::kStartupOverlayComposition};
         InternalOperation internal(sourceUIInternal_);
@@ -394,4 +409,55 @@ bool NvidiaHost::BeginStartupOverlay()
 void NvidiaHost::EndStartupOverlay()
 {
     if (!startupOverlay_.End()) { logger::error("[StartupOverlay] unmatched or cross-thread end rejected"); }
+}
+
+bool NvidiaHost::BeginWorldUIPass(ID3D11DeviceContext* context)
+{
+    if (!context) { context = context_.Get(); }
+    if (!StartupConfigured() || !proxyActive_ || !UpscalerReady() || !nativeUIPass_.Active() ||
+        !nativeUI_.WorldUIAvailable() || worldUIPassActive_ || !context || !SourceContext(context)) {
+        return false;
+    }
+    ID3D11RenderTargetView* views[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+    context->OMGetRenderTargets(static_cast<UINT>(worldUISavedRTVs_.size()), views, worldUISavedDSV_.ReleaseAndGetAddressOf());
+    for (std::size_t i = 0; i < worldUISavedRTVs_.size(); ++i) { worldUISavedRTVs_[i].Attach(views[i]); }
+    worldUISavedTargetBound_ = nativeUIPass_.TargetBound();
+    if (!worldUIDrawnThisFrame_) {
+        InternalOperation internal(sourceUIInternal_);
+        if (!nativeUI_.ClearWorldUI(context)) {
+            for (auto& view : worldUISavedRTVs_) { view.Reset(); }
+            worldUISavedDSV_.Reset();
+            return false;
+        }
+        worldUIDrawnThisFrame_ = true;
+    }
+    worldUIPassActive_ = true;
+    ID3D11RenderTargetView* worldRTV = nativeUI_.WorldUIRTV();
+    ID3D11DepthStencilView* dsv = worldUISavedDSV_ ? worldUISavedDSV_.Get() : NativeUIDepthDSV();
+    nativeUIPass_.BindRenderTargetsInternal(context, 1, &worldRTV, dsv, true);
+    return true;
+}
+
+void NvidiaHost::EndWorldUIPass(ID3D11DeviceContext* context)
+{
+    if (!worldUIPassActive_) { return; }
+    if (!context) { context = context_.Get(); }
+    worldUIPassActive_ = false;
+    if (context && SourceContext(context)) {
+        ID3D11RenderTargetView* targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+        UINT count = 0;
+        for (UINT i = 0; i < worldUISavedRTVs_.size(); ++i) {
+            targets[i] = worldUISavedRTVs_[i].Get();
+            if (targets[i]) { count = i + 1; }
+        }
+        if (count == 0 && nativeUI_.Dedicated() && nativeUI_.RenderRTV()) {
+            targets[0] = nativeUI_.RenderRTV();
+            count = 1;
+        }
+        nativeUIPass_.BindRenderTargetsInternal(context, count, targets,
+            worldUISavedDSV_ ? worldUISavedDSV_.Get() : NativeUIDepthDSV(), worldUISavedTargetBound_);
+    }
+    for (auto& view : worldUISavedRTVs_) { view.Reset(); }
+    worldUISavedDSV_.Reset();
+    worldUISavedTargetBound_ = false;
 }

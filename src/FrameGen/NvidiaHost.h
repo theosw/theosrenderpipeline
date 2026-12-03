@@ -55,6 +55,11 @@ class NvidiaHost
     bool QueryStartupOverlay() const;
     bool BeginStartupOverlay();
     void EndStartupOverlay();
+    bool BeginWorldUIPass(ID3D11DeviceContext* context = nullptr);
+    void EndWorldUIPass(ID3D11DeviceContext* context = nullptr);
+    bool WorldUIAvailable() const { return nativeUI_.WorldUIAvailable(); }
+    bool WorldUIPassActive() const { return worldUIPassActive_; }
+    bool WorldUIDrawnThisFrame() const { return worldUIDrawnThisFrame_; }
     TheosRenderPipeline::StartupOverlayPass& StartupOverlay() { return startupOverlay_; }
     TheosRenderPipeline::InventoryPreviewDraw& PreviewDraw() { return previewDraw_; }
     bool NativePresentReady() const { return StartupConfigured() && nativeUIPass_.Frame().PresentPrepared() && nativeUIPass_.HasEarlyEvaluation(); }
@@ -100,13 +105,13 @@ class NvidiaHost
     ID3D11Texture2D* GameFacingTexture() const { return gameTargets_.GameFacing(); }
     ID3D11Texture2D* NativePresentationTexture() const { return presentation_.Texture(); }
     ID3D11RenderTargetView* NativePresentationRTV() const { return presentation_.RTV(); }
-    ID3D11Texture2D* NativeUIRenderTexture() const { return nativeUI_.Dedicated() ? nativeUI_.RenderTexture() : presentation_.Texture(); }
-    ID3D11RenderTargetView* NativeUIRenderRTV() const { return nativeUI_.Dedicated() ? nativeUI_.RenderRTV() : presentation_.RTV(); }
+    ID3D11Texture2D* NativeUIRenderTexture() const { return worldUIPassActive_ && nativeUI_.WorldUIAvailable() ? nativeUI_.WorldUITexture() : (nativeUI_.Dedicated() ? nativeUI_.RenderTexture() : presentation_.Texture()); }
+    ID3D11RenderTargetView* NativeUIRenderRTV() const { return worldUIPassActive_ && nativeUI_.WorldUIAvailable() ? nativeUI_.WorldUIRTV() : (nativeUI_.Dedicated() ? nativeUI_.RenderRTV() : presentation_.RTV()); }
     ID3D11DepthStencilView* NativeUIDepthDSV() const { return presentation_.DepthDSV(); }
     bool DedicatedUITextureMode() const { return nativeUI_.Dedicated(); }
     // The transparent UI layer whose alpha is composed as coverage; null when UI
     // draws straight onto the presentation image.
-    ID3D11RenderTargetView* CoverageUITarget() const { return nativeUI_.Dedicated() ? nativeUI_.RenderRTV() : nullptr; }
+    ID3D11RenderTargetView* CoverageUITarget() const { return nativeUI_.Dedicated() ? (worldUIPassActive_ && nativeUI_.WorldUIAvailable() ? nativeUI_.WorldUIRTV() : nativeUI_.RenderRTV()) : nullptr; }
     TheosRenderPipeline::NativeUIBlendCoverage& UIBlendCoverage() { return uiBlendCoverage_; }
     bool NativeUIPassActive() const { return nativeUIPass_.Active(); }
     bool NativeUIPassInternalBind() const { return nativeUIPass_.InternalBind(); }
@@ -186,6 +191,11 @@ class NvidiaHost
     DWORD sourceRenderThread_{};
     TheosRenderPipeline::NativeUIAttachments nativeUIAttachments_;
     bool sourceUIInternal_{};
+    bool worldUIPassActive_{};
+    bool worldUIDrawnThisFrame_{};
+    std::array<Microsoft::WRL::ComPtr<ID3D11RenderTargetView>, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> worldUISavedRTVs_;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilView> worldUISavedDSV_;
+    bool worldUISavedTargetBound_{};
     std::uint32_t sourceUIBufferIndex_{};
     IDXGISwapChain* innerSwapChain_{nullptr};
     IDXGISwapChain* outerSwapChain_{nullptr};

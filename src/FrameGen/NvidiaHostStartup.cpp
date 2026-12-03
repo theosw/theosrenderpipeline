@@ -110,6 +110,7 @@ HRESULT NvidiaHost::CreateSwapChain(IDXGIFactory* a_factory, ID3D11Device* a_dev
     backend.ConfigureXeFGTensor(settings.sourceDLSSG.xefgTensorCores);
     backend.ConfigureXeFGVSyncCadence(settings.sourceDLSSG.xefgEvenPacing);
     backend.ConfigureCommunityLens(settings.sourceDLSSG.communityLens);
+    TheosRenderPipeline::WorldAttachedUI::Controller::Get().SetEnabled(settings.sourceDLSSG.worldAttachedUI);
     if (settings.sourceDLSSG.fsrWatermark) {
         // AMD reads this when its runtime initializes; set before the loader is opened.
         SetEnvironmentVariableW(L"MLSR-WATERMARK", L"1"); _putenv_s("MLSR-WATERMARK", "1");
