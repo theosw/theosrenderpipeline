@@ -18,6 +18,11 @@ namespace TheosRenderPipeline
             ID3D11Texture2D* a_scene, const D3D11_TEXTURE2D_DESC& a_outputDesc, bool dedicated);
         bool Extract(ID3D11DeviceContext* a_context, ID3D11Texture2D* a_presentation);
         bool Compose(ID3D11DeviceContext* a_context, ID3D11Texture2D* a_presentation);
+        // Composes world-attached UI onto presentation first (when drawn), then
+        // copies and composes static native UI over it without placing worldUI
+        // into the static tagged UI texture.
+        bool ComposeWithWorldUI(ID3D11DeviceContext* a_context, ID3D11Texture2D* a_presentation, bool worldUIDrawn);
+        bool ClearWorldUI(ID3D11DeviceContext* a_context);
         // Compose an independent native foreground without changing the stable
         // game UI texture tagged for frame generation.
         bool ComposeOverlay(ID3D11DeviceContext* context, ID3D11Texture2D* presentation,
@@ -29,9 +34,13 @@ namespace TheosRenderPipeline
         void Invalidate() { nativeUIExtractionAvailable_ = nativeUITextureMode_ = false; }
         bool Available() const { return nativeUIExtractionAvailable_; }
         bool Dedicated() const { return nativeUITextureMode_; }
+        bool WorldUIAvailable() const { return nativeUITextureMode_ && nativeUIExtractionAvailable_ && worldUIRenderTexture_ && worldUIRenderRTV_ && worldUIRenderSRV_; }
         ID3D11Texture2D* TaggedTexture() const { return nativeUIColorAndAlpha_.Get(); }
         ID3D11Texture2D* RenderTexture() const { return nativeUIRenderTexture_.Get(); }
         ID3D11RenderTargetView* RenderRTV() const { return nativeUIRenderRTV_.Get(); }
+        ID3D11Texture2D* WorldUITexture() const { return worldUIRenderTexture_.Get(); }
+        ID3D11RenderTargetView* WorldUIRTV() const { return worldUIRenderRTV_.Get(); }
+        ID3D11ShaderResourceView* WorldUISRV() const { return worldUIRenderSRV_.Get(); }
     private:
         bool ComposeLayer(ID3D11DeviceContext* context, ID3D11Texture2D* presentation,
             ID3D11ShaderResourceView* layer);
@@ -50,6 +59,9 @@ namespace TheosRenderPipeline
 	Microsoft::WRL::ComPtr<ID3D11ComputeShader> nativeUIExtractionShader_;
 	Microsoft::WRL::ComPtr<ID3D11Texture2D> nativeUIRenderTexture_;
 	Microsoft::WRL::ComPtr<ID3D11RenderTargetView> nativeUIRenderRTV_;
+	Microsoft::WRL::ComPtr<ID3D11Texture2D> worldUIRenderTexture_;
+	Microsoft::WRL::ComPtr<ID3D11RenderTargetView> worldUIRenderRTV_;
+	Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> worldUIRenderSRV_;
 	Microsoft::WRL::ComPtr<ID3D11Texture2D> nativeUICompositionTexture_;
 	Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> nativeUICompositionUAV_;
 	Microsoft::WRL::ComPtr<ID3D11ComputeShader> nativeUICompositionShader_;

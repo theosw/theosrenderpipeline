@@ -2,6 +2,7 @@
 // (https://github.com/PureDark/Skyrim-Upscaler).
 
 #include "UpscalerHooks.h"
+#include "WorldAttachedUIHooks.h"
 #include "UpscalerTextureHook.h"
 #include "UpscalerDeviceHooks.h"
 #include "UpscalerSamplerHooks.h"
@@ -979,7 +980,10 @@ struct UpscalerHooks
                 menuDrawProbe = {}; menuDrawProbe.active = true;
                 host->LogNativeUIState("menu-interface-begin", false);
             }
-            func(a1);
+            {
+                TheosRenderPipeline::WorldAttachedUI::ScopedInterfaceDraw worldUIScope;
+                func(a1);
+            }
             if (sample) {
                 menuDrawProbe.active = false;
                 logger::info("[MenuDraw] frame={} stats={} magic={} draws={} indexed={} onLayer={} rejectedContext={} passActive={} targetBound={}",

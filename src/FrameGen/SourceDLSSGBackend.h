@@ -22,6 +22,7 @@
 #endif
 #include "SourceDLSSGHDR.h"
 #include "SourceDLSSGHDROutput.h"
+#include "WorldUIComposePass.h"
 #include "FinalFrameCapture.h"
 #include "../EngineScreenshot.h"
 #include "SourceDLSSGMFG.h"
@@ -161,6 +162,8 @@ namespace TheosRenderPipeline::SourceDLSSG
 		bool Prepare(const sl::Constants& a_constants, ID3D11Texture2D* a_motion,
 			ID3D11Texture2D* a_depth, ID3D11Texture2D* a_ui, ID3D11Texture2D* a_hudless,
 			FrameExtent a_renderExtent, UINT a_displayWidth, UINT a_displayHeight, bool a_neuralEligible = true);
+		void SetFrameWorldUI(ID3D11Texture2D* a_worldUI) { worldUISource_ = a_worldUI; }
+		void SetFrameWorldUIMotion(std::vector<WorldAttachedUI::MotionEntry> a_entries) { worldUIMotion_ = std::move(a_entries); }
 		void ConfigureNeuralRendering(NeuralOptions a_options, const char* origin = "Apply");
 		void RequestNeuralRetry(); // Apply only; consumed at the next render boundary.
 		// Freeze NR settings before DLSS, optionally replace its D3D11 input, and
@@ -493,7 +496,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		// Same-provider XeFG rebuilds keep the actual HWND owner, independent of
 		// the retired Intel proxy. Also supplies a native fallback on SDK refusal.
 		Microsoft::WRL::ComPtr<IDXGISwapChain> replacementNative_;
-		SharedTexture motion_, depth_, ui_, hudless_, earlyNeuralColor_, objectMask_;
+		SharedTexture motion_, depth_, ui_, hudless_, earlyNeuralColor_, objectMask_, worldUI_;
         bool objectMaskCurrent_{};
         bool objectMaskRefused_{}; // Its shared texture could not be created; normal NR for the session.
         bool CopyObjectMask(FrameExtent extent);
@@ -520,6 +523,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		// so nothing was recorded and NR moves to the next runtime instead of failing.
 #endif
 		std::unique_ptr<HDRPass> hdrPass_;
+		std::unique_ptr<WorldUIComposePass> worldUIComposePass_;
 		// Renderer-owned HDR output (render thread except the guarded settings/state).
 		mutable std::mutex hdrMutex_;
 		HDROutput::Settings hdrSettings_;
@@ -558,6 +562,8 @@ namespace TheosRenderPipeline::SourceDLSSG
 		bool frameNeuralModelChanged_{};
 		bool neuralFrameBegun_{}, neuralEvaluatedEarly_{};
 		Microsoft::WRL::ComPtr<ID3D11Texture2D> uiSource_;
+		Microsoft::WRL::ComPtr<ID3D11Texture2D> worldUISource_;
+		std::vector<WorldAttachedUI::MotionEntry> worldUIMotion_;
 		D3D11FrameCopy::Depth depthCopy_;
 		std::filesystem::path directory_;
 		static constexpr std::uint32_t TransitionWarmupPresents = 3;

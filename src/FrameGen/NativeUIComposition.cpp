@@ -76,11 +76,29 @@ bool NativeUIComposition::Initialize(ID3D11Device* a_device, ID3D11DeviceContext
 				nativeUICompositionTexture_.Get(), nullptr, &nativeUICompositionUAV_))) {
 			nativeUIRenderTexture_.Reset();
 			nativeUIRenderRTV_.Reset();
+			worldUIRenderTexture_.Reset();
+			worldUIRenderRTV_.Reset();
+			worldUIRenderSRV_.Reset();
 			nativeUICompositionTexture_.Reset();
 			nativeUICompositionUAV_.Reset();
 			nativeUITextureMode_ = false;
 			spdlog::warn(
 				"[NativeUI] dedicated UI texture allocation failed; using Hudless Detection");
+		} else {
+			// Optional sibling layer for world-attached UI routed into HUD-less.
+			D3D11_TEXTURE2D_DESC worldUIDesc = snapshotDesc;
+			worldUIDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+			if (FAILED(a_device->CreateTexture2D(&worldUIDesc, nullptr, &worldUIRenderTexture_)) ||
+				FAILED(a_device->CreateRenderTargetView(worldUIRenderTexture_.Get(), nullptr, &worldUIRenderRTV_)) ||
+				FAILED(a_device->CreateShaderResourceView(worldUIRenderTexture_.Get(), nullptr, &worldUIRenderSRV_))) {
+				worldUIRenderTexture_.Reset();
+				worldUIRenderRTV_.Reset();
+				worldUIRenderSRV_.Reset();
+				spdlog::warn("[NativeUI] world-attached UI target unavailable; continuing with standard dedicated UI");
+			} else {
+				constexpr float transparent[4]{};
+				a_context->ClearRenderTargetView(worldUIRenderRTV_.Get(), transparent);
+			}
 		}
 	}
 
@@ -179,6 +197,9 @@ void main(uint3 id : SV_DispatchThreadID)
 				errors ? static_cast<const char*>(errors->GetBufferPointer()) : "none");
 			nativeUIRenderTexture_.Reset();
 			nativeUIRenderRTV_.Reset();
+			worldUIRenderTexture_.Reset();
+			worldUIRenderRTV_.Reset();
+			worldUIRenderSRV_.Reset();
 			nativeUICompositionTexture_.Reset();
 			nativeUICompositionUAV_.Reset();
 			nativeUICompositionShader_.Reset();
@@ -269,6 +290,22 @@ bool NativeUIComposition::Compose(ID3D11DeviceContext* a_context, ID3D11Texture2
 	return ComposeLayer(a_context, a_presentation, nativeUIColorAndAlphaSRV_.Get());
 }
 
+bool NativeUIComposition::ComposeWithWorldUI(ID3D11DeviceContext* a_context, ID3D11Texture2D* a_presentation, bool worldUIDrawn)
+{
+	if (worldUIDrawn && WorldUIAvailable()) {
+		if (!ComposeLayer(a_context, a_presentation, worldUIRenderSRV_.Get())) { return false; }
+	}
+	return Compose(a_context, a_presentation);
+}
+
+bool NativeUIComposition::ClearWorldUI(ID3D11DeviceContext* a_context)
+{
+	if (!WorldUIAvailable() || !a_context) { return false; }
+	constexpr float transparent[4]{};
+	a_context->ClearRenderTargetView(worldUIRenderRTV_.Get(), transparent);
+	return true;
+}
+
 bool NativeUIComposition::ClearTagged(ID3D11DeviceContext* a_context)
 {
 	if (!nativeUITextureMode_ || !nativeUIExtractionAvailable_ || !a_context || !nativeUIColorAndAlphaRTV_) { return false; }
@@ -356,6 +393,9 @@ void NativeUIComposition::ResetAfterRetirement()
 	nativeUICompositionTexture_.Reset();
 	nativeUIRenderRTV_.Reset();
 	nativeUIRenderTexture_.Reset();
+	worldUIRenderSRV_.Reset();
+	worldUIRenderRTV_.Reset();
+	worldUIRenderTexture_.Reset();
 	nativeUIExtractionShader_.Reset();
 	nativeUIColorAndAlphaUAV_.Reset();
 	nativeUIColorAndAlphaRTV_.Reset();

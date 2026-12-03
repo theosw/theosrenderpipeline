@@ -103,6 +103,11 @@ set(ARP_BASELINE_SOURCES
     src/FrameGen/NativeUIContexts.h
     src/FrameGen/SourceNativeUI.cpp
     src/FrameGen/NativeUIComposition.cpp
+    src/FrameGen/WorldAttachedUIPolicy.h
+    src/FrameGen/WorldUIComposePass.h
+    src/FrameGen/WorldUIComposePass.cpp
+    src/WorldAttachedUIHooks.h
+    src/WorldAttachedUIHooks.cpp
     src/DRS.cpp
     src/DRS.h
     src/MenuRenderState.h

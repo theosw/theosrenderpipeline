@@ -40,6 +40,7 @@ public:
     void ObserveGameHotkeys(const std::vector<UINT>& pressedKeys) { hotkeys.ObserveGameKeys(pressedKeys); }
     // Wheel notches from Skyrim's input thread; PollInput drains them on Present.
     void ObserveGameWheel(int notches) { pendingWheel += notches; }
+    bool IsVisible() const { return visible; }
 
     // The renderer state the menu draws from (OverlayFrameView.h).
     struct FrameView;

@@ -543,8 +543,8 @@ namespace TheosRenderPipeline::SourceDLSSG
 	}
 	void Backend::ReleaseGuides()
 	{
-		motion_ = {}; depth_ = {}; ui_ = {}; hudless_ = {}; earlyNeuralColor_ = {}; objectMask_ = {}; objectMaskCurrent_ = false;
-		uiSource_.Reset(); depthCopy_.ResetViews();
+		motion_ = {}; depth_ = {}; ui_ = {}; hudless_ = {}; earlyNeuralColor_ = {}; objectMask_ = {}; objectMaskCurrent_ = false; worldUI_ = {};
+		uiSource_.Reset(); worldUISource_.Reset(); worldUIMotion_.clear(); depthCopy_.ResetViews();
 		// New guide textures follow (a resize, a new presenter): try the copies once more.
 		if (GuidesRefused()) {
 			logger::info("[SourceDLSSG] guide textures released; frame generation and NR may resume with the new ones");
@@ -668,6 +668,8 @@ namespace TheosRenderPipeline::SourceDLSSG
 			a_hudless, hudless_.texture11.Get(), {hudless_.desc.Width, hudless_.desc.Height}, nullptr))) { return false; }
 		if (a_ui && !EnsureGuide(a_ui, ui_)) { return false; }
 		uiSource_ = a_ui;
+		worldUISource_.Reset();
+		worldUIMotion_.clear();
 		frameConstants_ = a_constants;
 		cameraAvailable_ = true;
 		// NR before upscaling consumes only the world frame. Its early evaluation
@@ -908,9 +910,56 @@ namespace TheosRenderPipeline::SourceDLSSG
 		anr_.SetOutputFrameLimitUs(frameLimitUs);
 		const bool prepared = nativePresenterFallback_ || UsesANR() ? fallbackPrepared_ : provider_ == FrameGenerationProvider::XeFG ? xefg_.Snapshot().prepared :
 			session_.Snapshot().stage == SessionStage::Rendering;
+		bool worldUIReady = false;
+		bool worldUIStampReady = false;
+		std::vector<WorldAttachedUI::MotionEntry> frameWorldUIMotion;
 		if (prepared) {
 			if (uiSource_ && !Check(interop_.CopyInput(uiSource_.Get(), ui_), "late UI copy")) { return fault_; }
+			if (worldUISource_ && hudless_.texture12) {
+				if (EnsureGuide(worldUISource_.Get(), worldUI_, DXGI_FORMAT_UNKNOWN, {}, true) &&
+					SUCCEEDED(interop_.CopyInput(worldUISource_.Get(), worldUI_))) {
+					if (!worldUIComposePass_) { worldUIComposePass_ = std::make_unique<WorldUIComposePass>(); }
+					const auto hdesc = hudless_.texture12->GetDesc();
+					const auto w = static_cast<UINT>(hdesc.Width);
+					if (!worldUIComposePass_->TargetsMatch(w, hdesc.Height, hdesc.Format)) {
+						if (worldUIComposePass_->HasTargets()) {
+							if (Check(interop_.SignalD3D11(Work::FrameGeneration), "retire world UI compose targets") &&
+								Check(interop_.Drain(), "drain world UI compose targets")) {
+								worldUIComposePass_->ResetAfterRetirement();
+							}
+						}
+						if (SUCCEEDED(worldUIComposePass_->EnsureTargets(device12_.Get(), w, hdesc.Height, hdesc.Format))) {
+							worldUIReady = true;
+						}
+					} else {
+						worldUIReady = true;
+					}
+					if (worldUIReady && !worldUIMotion_.empty() && motion_.texture12 && depth_.texture12) {
+						const auto mdesc = motion_.texture12->GetDesc();
+						const auto ddesc = depth_.texture12->GetDesc();
+						const auto mw = static_cast<UINT>(mdesc.Width);
+						if (!worldUIComposePass_->GuideTargetsMatch(mw, mdesc.Height, mdesc.Format, ddesc.Format)) {
+							if (worldUIComposePass_->HasGuideTargets()) {
+								if (Check(interop_.SignalD3D11(Work::FrameGeneration), "retire world UI guide targets") &&
+									Check(interop_.Drain(), "drain world UI guide targets")) {
+									worldUIComposePass_->ResetAfterRetirement();
+									worldUIReady = SUCCEEDED(worldUIComposePass_->EnsureTargets(device12_.Get(), w, hdesc.Height, hdesc.Format));
+								}
+							}
+							if (worldUIReady &&
+								SUCCEEDED(worldUIComposePass_->EnsureGuideTargets(device12_.Get(), mw, mdesc.Height, mdesc.Format, ddesc.Format))) {
+								worldUIStampReady = true;
+							}
+						} else {
+							worldUIStampReady = true;
+						}
+						if (worldUIStampReady) { frameWorldUIMotion = std::move(worldUIMotion_); }
+					}
+				}
+			}
 		}
+		worldUISource_.Reset();
+		worldUIMotion_.clear();
 #if !defined(TRP_NO_NEURAL_RENDERING)
 		if (!neuralFrameBegun_) { ApplyNeuralRetry(NeuralConfiguration()); }
 		const auto options = prepared ? frameNeuralOptions_ : NeuralConfiguration();
@@ -926,6 +975,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		if (!Check(interop_.SignalD3D11(Work::SwapChain), "native D3D11 output ready") ||
 			!Check(interop_.Begin(Work::SwapChain, &list), "begin native output copy")) { return fault_; }
 		auto* realSource = a_source;
+		bool lateNRComposed = false;
 #if !defined(TRP_NO_NEURAL_RENDERING)
 		if (lateActive) {
             bool recorded{};
@@ -950,9 +1000,58 @@ namespace TheosRenderPipeline::SourceDLSSG
                 unavailable = "NR disabled for this session";
 			} else {
 				realSource = neuralPass_->Composed();
+				lateNRComposed = true;
 			}
 		}
 #endif
+		if (worldUIReady) {
+			ID3D12Resource* recomposed = nullptr;
+			const HRESULT worldUIHr = worldUIComposePass_->Record(
+				device12_.Get(), list, interop_.CurrentSlot(Work::SwapChain),
+				hudless_.texture12.Get(), worldUI_.texture12.Get(),
+				lateNRComposed ? ui_.texture12.Get() : nullptr,
+				lateNRComposed ? &recomposed : nullptr);
+			if (SUCCEEDED(worldUIHr)) {
+				if (lateNRComposed && recomposed) { realSource = recomposed; }
+				static bool loggedWorldUIActive = false;
+				if (!loggedWorldUIActive) {
+					loggedWorldUIActive = true;
+					const auto hdesc = hudless_.texture12->GetDesc();
+					logger::info("[WorldUI] D3D12 HUD-less composition active: {}x{} format={} lateNR={}",
+						static_cast<UINT>(hdesc.Width), hdesc.Height, static_cast<unsigned>(hdesc.Format), lateNRComposed);
+				}
+				if (worldUIStampReady && !frameWorldUIMotion.empty()) {
+					const HRESULT stampHr = worldUIComposePass_->RecordStampGuides(
+						device12_.Get(), list, interop_.CurrentSlot(Work::SwapChain),
+						worldUI_.texture12.Get(), motion_.texture12.Get(), depth_.texture12.Get(),
+						frameConstants_.depthInverted == sl::eTrue, frameWorldUIMotion);
+					if (SUCCEEDED(stampHr)) {
+						WorldAttachedUI::Controller::Get().RecordMotionStamped();
+						static bool loggedStampActive = false;
+						if (!loggedStampActive) {
+							loggedStampActive = true;
+							const auto mdesc = motion_.texture12->GetDesc();
+							logger::info("[WorldUI] D3D12 motion/depth stamping active: {}x{} entries={} depthInverted={}",
+								static_cast<UINT>(mdesc.Width), mdesc.Height, frameWorldUIMotion.size(),
+								frameConstants_.depthInverted == sl::eTrue);
+						}
+					} else {
+						static bool loggedStampFail = false;
+						if (!loggedStampFail) {
+							loggedStampFail = true;
+							logger::warn("[WorldUI] D3D12 motion/depth stamp skipped (0x{:08X})", static_cast<std::uint32_t>(stampHr));
+						}
+					}
+				}
+			} else {
+				static bool loggedWorldUIFail = false;
+				if (!loggedWorldUIFail) {
+					loggedWorldUIFail = true;
+					logger::warn("[WorldUI] D3D12 world-UI composition skipped (0x{:08X}); HUD-less kept unchanged",
+						static_cast<std::uint32_t>(worldUIHr));
+				}
+			}
+		}
 		const auto marks = interop_.Marks(Work::SwapChain);
 		HRESULT outputResult;
 		DXGI_COLOR_SPACE_TYPE outputColorSpace = a_colorSpace;
@@ -1411,6 +1510,7 @@ namespace TheosRenderPipeline::SourceDLSSG
         ReleaseGuides();
 		hdrPass_.reset();
 		hdrOutputPass_.reset();
+		worldUIComposePass_.reset();
 		}, [&] {
 		hdrFrameTagged_ = false;
 		neuralHistory_.Invalidate();

@@ -691,6 +691,18 @@ if(TRP_BUILD_COMPATIBILITY_TESTS)
     target_include_directories(TRPFGMotionRepairTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(TRPFGMotionRepairTests PRIVATE d3d11 d3dcompiler)
     add_test(NAME FGMotionRepair COMMAND TRPFGMotionRepairTests)
+    add_executable(TRPWorldAttachedUITests
+        tests/WorldAttachedUITests.cpp
+        src/FrameGen/NativeUIComposition.cpp
+        src/FrameGen/WorldUIComposePass.cpp
+        src/FrameGen/SourceDLSSGInterop.cpp
+        src/FrameGen/D3D12StageTimer.cpp
+    )
+    target_compile_features(TRPWorldAttachedUITests PRIVATE cxx_std_23)
+    target_compile_definitions(TRPWorldAttachedUITests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_include_directories(TRPWorldAttachedUITests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(TRPWorldAttachedUITests PRIVATE d3d11 d3d12 dxgi d3dcompiler spdlog::spdlog)
+    add_test(NAME WorldAttachedUI COMMAND TRPWorldAttachedUITests)
     add_executable(TRPXeFGLayerSelectionTests tests/XeFGLayerSelectionTests.cpp)
     target_compile_features(TRPXeFGLayerSelectionTests PRIVATE cxx_std_23)
     target_include_directories(TRPXeFGLayerSelectionTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")

@@ -200,7 +200,15 @@ bool NvidiaHost::CreateNativeUIExtractionResources(const D3D11_TEXTURE2D_DESC& d
 
 bool NvidiaHost::ExtractNativeUIColorAndAlpha() { return nativeUI_.Extract(context_.Get(), presentation_.Texture()); }
 
-void NvidiaHost::EndNativeUIPass() { nativeUIPass_.End(context_.Get()); }
+void NvidiaHost::EndNativeUIPass()
+{
+    worldUIPassActive_ = false;
+    worldUIDrawnThisFrame_ = false;
+    for (auto& view : worldUISavedRTVs_) { view.Reset(); }
+    worldUISavedDSV_.Reset();
+    worldUISavedTargetBound_ = false;
+    nativeUIPass_.End(context_.Get());
+}
 
 bool NvidiaHost::FinishNativeUIPassForPresent()
 {
