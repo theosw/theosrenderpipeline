@@ -1,3 +1,31 @@
+# 0.7.7
+
+- World-attached HUD icon interpolation under frame generation (enabled by
+  default via `[FrameGeneration] WorldAttachedUI=true`, toggleable under
+  **Frame generation > World icons** when HUD Recompose is active on the native
+  UI path):
+  - Routes world-space Scaleform menus (`BTPS Menu`, `BTPS Overlay Menu`,
+    `Floating Damage V2`) and world-attached `HUD Menu` clips
+    (`FloatingQuestMarkerInstance`, `FloatingQuestMarker_mc`, Status Indicator
+    Framework `sif_*`, and BTPS-positioned moreHUD `AHZWidgetContainer`) into a
+    dedicated world-UI layer composited onto `HUDLess` after Neural Rendering so
+    frame generation moves them smoothly with the 3D scene while static HUD
+    stays crisp.
+  - Refreshes `FloatingQuestMarker::Update()` every frame inside
+    `HUDMenu::PostDisplay` to bypass 24 FPS `hudmenu.swf` advance rates and
+    eliminate 1-frame camera lag.
+  - Tracks per-icon screen-space motion vectors and stamps them (with
+    foreground depth) into frame generation's motion/depth guides post-NR.
+  - Adds per-source toggles, debug isolation check, extra open menu picker, and
+    live counters under **Lab > World icons diagnostics**.
+- AMD HIP/ZLUDA Neural Rendering now works with TRP's FSR 3.1 and FSR 4
+  upscaling (lifting the previous XeSS-only gate; Radeon FSR+HIP hardware
+  testing welcome).
+- Vulkan NR capability probe now logs the full arithmetic probe JSON
+  (`probe.json`) via `[Vulkan NR] probe diagnostics:` and includes the specific
+  failing counter(s) in the driver refusal message (preserving NaN errors and
+  recording the first hex mismatch for rounding checks).
+
 # 0.7.6
 
 - Compatibility with Community Shaders Video Fix (`CSVideoFix.dll`) and other

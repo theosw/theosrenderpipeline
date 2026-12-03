@@ -1,4 +1,11 @@
-# Theo's Render Pipeline — Universal, 0.7.6
+# Theo's Render Pipeline — Universal, 0.7.7
+
+Version 0.7.7 adds world-attached HUD icon interpolation under frame generation
+(BTPS, Floating Damage, FloatingQuestMarker / Status Indicator Framework, and
+BTPS-positioned moreHUD widgets routed into HUD-less post-NR with per-icon
+motion vectors and every-frame marker sync; `[FrameGeneration] WorldAttachedUI=true`),
+enables HIP/ZLUDA NR with TRP's FSR 3.1 and FSR 4 upscaling, and logs full
+Vulkan NR arithmetic probe diagnostics on refusal. See CHANGELOG.md.
 
 Version 0.7.6 adds Native AA (`100% | Native`, `QualityLevel=5`) for XeSS,
 FSR 3.1, and FSR 4, and fixes compatibility with Community Shaders Video Fix
@@ -189,7 +196,7 @@ This package includes the full renderer, configuration and sharpening shader.
 It requires no other Theo's Render Pipeline package. NVIDIA DLLs are supplied
 separately: download the SR/FG files below, and the NR runtime if you want NR.
 Alternatively, install Standard first and Universal after it in MO2; Standard
-0.7.6 supplies the complete NVIDIA and Intel runtime bundles, including the
+0.7.7 supplies the complete NVIDIA and Intel runtime bundles, including the
 original NR 310.9.16 and the retained older NR runtime. Universal adds the
 compatibility pack and legacy INT8 alternative. In that setup,
 skip the runtime downloads below.
@@ -447,7 +454,7 @@ an RTX 4080 SUPER: ordinary 6.8.0.2158 and full add-on 6.8.0.2155, with
 early NR and x4. Sky Reflection Fix's ReShade registration was excluded;
 Rumble passed a separate initial test. Combined third-party add-ons,
 Standard gameplay and CS with ReShade remain unverified. These were earlier
-development builds; the exact 0.7.6 package has not been tested with ReShade.
+development builds; the exact 0.7.7 package has not been tested with ReShade.
 
 MartysMods ReGrade+ (ReShade 6.6 or newer) used to crash the game while TRP
 started ReShade: it prepares itself only in a device event that ReShade does not
