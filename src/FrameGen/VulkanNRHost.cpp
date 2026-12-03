@@ -165,7 +165,7 @@ namespace TheosRenderPipeline::NeuralRendering
 								} else {
 									const auto queried = g_api.query(held.Get(), Directory().c_str(), &pending->result,
 										[](const char* json) {
-											logger::info("[Vulkan NR] probe device capabilities: {}", json);
+											logger::info("[Vulkan NR] probe diagnostics: {}", json);
 										});
 									if (queried != vknr::Result::Ok) { pending->result.available = false; }
 									if (!pending->result.available && !pending->result.reason[0]) {

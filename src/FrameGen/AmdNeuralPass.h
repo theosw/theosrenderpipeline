@@ -41,7 +41,7 @@ namespace TheosRenderPipeline::SourceDLSSG {
         static const char* Availability(bool amdAdapter);
         static const char* PrerequisiteReason();
         static bool IsAMD(ID3D12Device* device);
-        static const char* AdmissionReason(const NeuralOptions& options, bool xeSSReady);
+        static const char* AdmissionReason(const NeuralOptions& options, bool upscalerReady);
         bool RecoverySafe() const { return !pending_ && !unsafeRecording_; }
         static dlss5nr_settings Settings(const NeuralOptions& options);
         bool Record(ID3D12Device* device, ID3D12GraphicsCommandList* list,

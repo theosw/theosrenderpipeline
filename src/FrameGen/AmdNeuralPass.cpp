@@ -93,9 +93,9 @@ namespace TheosRenderPipeline::SourceDLSSG {
         }();
         return missing.empty() ? nullptr : missing.c_str();
     }
-    const char* AmdNeuralPass::AdmissionReason(const NeuralOptions& options, bool xeSSReady) {
-        if (!xeSSReady) return "HIP/ZLUDA NR requires TRP XeSS. FSR has not been validated for this backend; select XeSS and Apply.";
-        if (!options.beforeUpscaling || options.passes != 1) return "AMD NR requires one world pass before XeSS.";
+    const char* AmdNeuralPass::AdmissionReason(const NeuralOptions& options, bool upscalerReady) {
+        if (!upscalerReady) return NeuralRendering::kHIPUpscalerReason;
+        if (!options.beforeUpscaling || options.passes != 1) return "AMD NR requires one world pass before upscaling.";
         if (options.reconstruction.peripheralCompression || options.reconstruction.fusedPreparation ||
             options.reconstruction.modelRate != NeuralRendering::ModelRate::EveryFrame)
             return "AMD NR requires Every frame model rate, with peripheral compression and fused preparation off.";
@@ -434,7 +434,7 @@ namespace TheosRenderPipeline::SourceDLSSG {
             !m.Width || !m.Height || m.Width > UINT_MAX || m.DepthOrArraySize != 1 || z.DepthOrArraySize != 1 ||
             m.MipLevels != 1 || z.MipLevels != 1 || m.SampleDesc.Count != 1 || z.SampleDesc.Count != 1 ||
             m.Width != z.Width || m.Height != z.Height) {
-            message_ = "HIP/ZLUDA NR requires one world pass before XeSS with supported colour/guides"; return false;
+            message_ = "HIP/ZLUDA NR requires one world pass before upscaling with supported colour/guides"; return false;
         }
         const bool supportedColor = d.Format == DXGI_FORMAT_R8G8B8A8_UNORM || d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
         if (output_ && NeedsRecreation(options, static_cast<UINT>(m.Width), m.Height, color)) {
@@ -447,7 +447,7 @@ namespace TheosRenderPipeline::SourceDLSSG {
             reconstruction_ = options.reconstruction;
         }
         if (!supportedColor) {
-            failed_ = true; message_ = "AMD NR colour format is unsupported; preserving the original image and XeSS";
+            failed_ = true; message_ = "AMD NR colour format is unsupported; preserving the original image and upscaler";
             CopyOriginal(list, color); return true;
         }
         if (failed_ || !Initialize(device)) {

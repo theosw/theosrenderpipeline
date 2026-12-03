@@ -48,7 +48,12 @@ DeviceOwner make_device(ID3D12Device* d3d, const std::filesystem::path& root, bo
         nrtest::ProbeResult probe;
         try { probe=nrtest::run_probes(c,root/"shaders"); }
         catch(...) { result.release();throw; } // uncertain probe work retains its device
-        if (!probe.portable) throw std::runtime_error("Vulkan portable arithmetic probe refused this driver");
+        if (diagnostics) diagnostics(probe.json.c_str());
+        if (!probe.portable) {
+            throw std::runtime_error(probe.failure_summary.empty()
+                ? "Vulkan portable arithmetic probe refused this driver"
+                : "Vulkan portable arithmetic probe refused this driver (" + probe.failure_summary + ")");
+        }
         caps.rdna3=probe.rdna3_layout && c.workgroup_layout.workgroupMemoryExplicitLayout &&
             c.workgroup_layout.workgroupMemoryExplicitLayout8BitAccess && c.workgroup_layout.workgroupMemoryExplicitLayout16BitAccess;
         if(caps.rdna3) { caps.path=Path::RDNA3; strcpy_s(caps.pathReason,"RDNA 3 fragment probe passed; Radeon game execution unvalidated"); }

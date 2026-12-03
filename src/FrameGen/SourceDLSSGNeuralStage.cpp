@@ -109,8 +109,9 @@ namespace TheosRenderPipeline::SourceDLSSG
 	{
 		if (options.backend == NeuralRendering::Backend::HIP) {
 			if (const auto* unavailable = AmdNeuralPass::Availability(AmdAdapter())) { return unavailable; }
-			if (!options.worldOnly && !xess_.Ready()) { return NeuralRendering::kHIPUpscalerReason; }
-			if (const auto* refused = AmdNeuralPass::AdmissionReason(VendorNeutralOptions(options), options.worldOnly || xess_.Ready())) {
+			const bool upscalerReady = xess_.Ready() || fsr_.Ready();
+			if (!options.worldOnly && !upscalerReady) { return NeuralRendering::kHIPUpscalerReason; }
+			if (const auto* refused = AmdNeuralPass::AdmissionReason(VendorNeutralOptions(options), options.worldOnly || upscalerReady)) {
 				return refused;
 			}
 			return {};

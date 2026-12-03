@@ -577,9 +577,9 @@ On a Radeon the NR runtime list offers:
   runtime. Universal supplies the NR runtime, native kernels and ZLUDA
   translation cache; don't mix them with files from older test builds. Tested on
   an RX 7900 GRE. The kernels target RX 7000/9000 and include RX 6000
-  translation coverage, but RX 6000 and RX 9000 are untested. HIP/ZLUDA needs
-  TRP's XeSS upscaling or Community Shaders; TRP's FSR is greyed out for it
-  until that combination is tested.
+  translation coverage, but RX 6000 and RX 9000 are untested. It works with
+  TRP's XeSS or FSR upscaling (FSR 3.1/4 with HIP is unvalidated on Radeon
+  hardware yet) or with Community Shaders.
 - **Vulkan (experimental).** TRP's own engine, built from source. Needs a driver
   with Vulkan cooperative matrices (RX 7000/9000, Intel Arc, RTX); RX 6000 and
   older can't run it. The menu checks the GPU when you select Vulkan and explains
