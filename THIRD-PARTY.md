@@ -54,7 +54,9 @@ runtimes retain the license files accompanying their downloads.
   `7539ae8b6568ad29ed78a753404351daf3b5cca7`, are in `extern/fidelityfx-api`.
   Standard includes the official, unmodified and AMD-signed
   `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_upscaler_dx12.dll`
-  (upscaling only). Both packages carry AMD's MIT notice as `AMD/FSR-LICENSE.txt`,
+  (upscaling). The experimental FSR frame generation (`XeFGUseAMD`) compiles the
+  SDK's frame-generation headers from the same commit and loads AMD's signed
+  `amd_fidelityfx_framegeneration_dx12.dll`, which is not included. Both packages carry AMD's MIT notice as `AMD/FSR-LICENSE.txt`,
   since both renderers compile the headers.
   See [version, hashes and acquisition](extern/fidelityfx-api/README.md).
   https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0

@@ -1,6 +1,6 @@
 # AMD FSR API / FSR SDK 2.4.0
 
-The four headers under `Kits/FidelityFX` are unmodified files from AMD's
+The seven headers under `Kits/FidelityFX` (API, upscaling and frame generation) are unmodified files from AMD's
 [FSR SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/tag/v2.4.0),
 tag commit `7539ae8b6568ad29ed78a753404351daf3b5cca7`, kept in AMD's folder layout so
 their relative includes work unchanged. Their MIT text is in [LICENSE.txt](LICENSE.txt)
@@ -18,8 +18,13 @@ the INT8 provider/model RTTI, then writes five bytes in memory (RVA 0x99B5) so
 AMD's hardware-family check is skipped while its Shader Model 6.6 check stays.
 Files on disk are never modified; any mismatch refuses with a reason. The menu
 says "INT8 (forced)" only after AMD's context shows the INT8 model was built.
-AMD's licence (SDK-LICENSE.md) lists both DLLs under MIT. No FSR frame
-generation, replacement swapchain, denoiser or radiance cache is used.
+AMD's licence (SDK-LICENSE.md) lists both DLLs under MIT. No denoiser or
+radiance cache is used. FSR frame generation and its replacement swapchain are
+used only with `XeFGUseAMD=true` (see the main README), from a third signed DLL
+of the same tag:
+
+- `amd_fidelityfx_framegeneration_dx12.dll` SHA-256: `e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6`
+  (file version 4.0.2.4555)
 
 Acquire only the signed files from the official tag (`Kits/FidelityFX/signedbin`):
 
