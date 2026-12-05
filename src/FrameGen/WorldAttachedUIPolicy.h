@@ -119,7 +119,10 @@ namespace TheosRenderPipeline::WorldAttachedUI
     {
         bool enabled{true};
         bool hudMarkers{true};
-        bool syncHudMarkersEveryFrame{true};
+        // Off by default: calling FloatingQuestMarker::Update() from HUDMenu::PostDisplay
+        // can hide or misplace floating quest markers (reproduced on LoreRim 1.6.1170 + ENB).
+        // Remains available as an opt-in Lab diagnostic toggle.
+        bool syncHudMarkersEveryFrame{false};
         bool stampMotionAndDepth{true};
         bool btps{true};
         bool floatingDamage{true};
