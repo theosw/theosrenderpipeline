@@ -240,7 +240,7 @@ namespace TheosRenderPipeline::WorldAttachedUI
         {
             auto* movie = self ? self->uiMovie.get() : nullptr;
             auto* host = NvidiaHost::GetSingleton();
-            if (!movie || !host || !host->NativeUIPassActive() || !host->WorldUIAvailable()) {
+            if (!movie || !host || !host->NativeUIPassActive() || !host->WorldUIAvailable() || host->WorldUIPassActive()) {
                 original(self);
                 return;
             }
@@ -408,6 +408,10 @@ namespace TheosRenderPipeline::WorldAttachedUI
                 frame.captured = true;
                 frame.hudSplit = true;
                 frame.routedNames.push_back(std::format("HUD Menu ({} clip{})", totalWorldClips, totalWorldClips == 1 ? "" : "s"));
+            } else {
+                // Pass 1 already hid the world clips; draw only those clips onto the
+                // active native UI target so they are never dropped for this frame.
+                original(self);
             }
         }
 

@@ -53,6 +53,7 @@ namespace
 
         Settings s{};
         Check(s.enabled, "world-attached UI defaults on");
+        Check(!s.syncHudMarkersEveryFrame, "per-frame HUD marker sync defaults off");
         s.enabled = false;
         Check(ClassifyMenu("BTPS Menu", s) == MenuRoute::None, "disabled policy routes nothing");
         Check(ClassifyMenu("HUD Menu", s) == MenuRoute::None, "disabled policy does not split HUD Menu");
