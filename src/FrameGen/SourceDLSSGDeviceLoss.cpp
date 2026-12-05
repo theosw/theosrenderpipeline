@@ -30,10 +30,18 @@ namespace TheosRenderPipeline::SourceDLSSG
 			return text + "...";
 		}
 
+		// D3D11 fence/interop calls can surface legacy D3D9-facility removal codes
+		// (FACILITY_D3D = 0x876) when WDDM resets the GPU.
+		constexpr HRESULT kD3DErrDeviceLost = static_cast<HRESULT>(0x88760868L);
+		constexpr HRESULT kD3DErrDeviceRemoved = static_cast<HRESULT>(0x88760870L);
+		constexpr HRESULT kD3DErrDeviceHung = static_cast<HRESULT>(0x88760874L);
+
 		bool IsDeviceLoss(HRESULT a_result)
 		{
 			return a_result == DXGI_ERROR_DEVICE_REMOVED || a_result == DXGI_ERROR_DEVICE_HUNG ||
-				a_result == DXGI_ERROR_DEVICE_RESET || a_result == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+				a_result == DXGI_ERROR_DEVICE_RESET || a_result == DXGI_ERROR_DRIVER_INTERNAL_ERROR ||
+				a_result == kD3DErrDeviceLost || a_result == kD3DErrDeviceRemoved ||
+				a_result == kD3DErrDeviceHung;
 		}
 
 		const char* Reason(HRESULT a_result)
@@ -45,6 +53,9 @@ namespace TheosRenderPipeline::SourceDLSSG
 			case DXGI_ERROR_DEVICE_RESET: return "DEVICE_RESET";
 			case DXGI_ERROR_DRIVER_INTERNAL_ERROR: return "DRIVER_INTERNAL_ERROR";
 			case DXGI_ERROR_INVALID_CALL: return "INVALID_CALL";
+			case kD3DErrDeviceLost: return "D3DERR_DEVICELOST";
+			case kD3DErrDeviceRemoved: return "D3DERR_DEVICEREMOVED";
+			case kD3DErrDeviceHung: return "D3DERR_DEVICEHUNG";
 			default: return "other";
 			}
 		}
