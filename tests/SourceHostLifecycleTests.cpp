@@ -1,6 +1,7 @@
 #include "FrameGen/SourceHostLifecycle.h"
 #include "FrameGen/SourceDLSSGSettings.h"
 #include "FrameGen/SlowPresentGate.h"
+#include "FrameGen/FocusResumeGuard.h"
 #include "FrameGen/XeFGSettleGate.h"
 #include <SimpleIni.h>
 #include <cstdio>
@@ -144,5 +145,82 @@ int main()
         for (unsigned i = 0; i + 1 < XeFGSettleGate::kRequired; ++i) gate.Observe(30.0);
         Require(!gate.Observe(0.0) && !gate.Observe(150.0), "an unknown or slow interval restarts the count");
     }
-    std::puts("PASS host failure retention, resize/destruction ordering, saved provider startup, slow Present reporting and XeFG settling");
+    {
+        FocusResumeGuard guard;
+        // Normal focused startup and steady cadence allow generation with no drain.
+        auto d = guard.Observe(true, 0.0);
+        Require(d.allowGeneration && !d.drainRequested && !d.logGapDiagnostics && !d.stateChanged,
+            "focused startup allows generation without drain or gap log");
+        d = guard.Observe(true, 16.6);
+        Require(d.allowGeneration && !d.drainRequested && !d.logGapDiagnostics && !d.stateChanged,
+            "normal frame cadence stays allowed");
+        // Sub-second cell-load hitch does not drop generation mid-play.
+        d = guard.Observe(true, 800.0);
+        Require(d.allowGeneration && !d.drainRequested && !d.logGapDiagnostics,
+            "sub-second hitch keeps generation running");
+
+        // Focus loss suspends immediately; repeated unfocused frames do not re-trigger state change.
+        d = guard.Observe(false, 16.6);
+        Require(!d.allowGeneration && d.suspendedForFocus && d.stateChanged && !d.drainRequested,
+            "focus loss suspends generation once");
+        d = guard.Observe(false, 2500.0);
+        Require(!d.allowGeneration && d.suspendedForFocus && !d.stateChanged && !d.drainRequested && d.logGapDiagnostics,
+            "staying unfocused logs a long gap without draining until focus returns");
+
+        // Focus regain drains once and holds generation for kWarmupPresents S_OK presents.
+        d = guard.Observe(true, 16.6);
+        Require(!d.allowGeneration && d.resumedFromFocus && d.drainRequested && d.stateChanged,
+            "focus regain requests one-shot drain and begins warm-up");
+        for (std::uint32_t i = 1; i < FocusResumeGuard::kWarmupPresents; ++i) {
+            Require(!guard.CountRealPresent(), "earlier warm-up presents keep waiting");
+            d = guard.Observe(true, 16.6);
+            Require(!d.allowGeneration && !d.drainRequested && !d.stateChanged,
+                "remaining warm-up frames stay held without extra drains");
+        }
+        Require(guard.CountRealPresent(), "final warm-up present completes warm-up");
+        d = guard.Observe(true, 16.6);
+        Require(d.allowGeneration && !d.drainRequested && !d.stateChanged,
+            "generation resumes on the frame after warm-up");
+
+        // Losing focus mid-warmup cancels warm-up until focus returns again.
+        d = guard.Observe(true, 393410.0);
+        Require(!d.allowGeneration && d.suspendedForGap && d.drainRequested && d.logGapDiagnostics && d.stateChanged,
+            "long Present gap while focused logs diagnostics, drains once, and starts warm-up");
+        Require(!guard.CountRealPresent(), "one warm-up present after gap");
+        d = guard.Observe(false, 16.6);
+        Require(!d.allowGeneration && d.suspendedForFocus && d.stateChanged && guard.WarmupRemaining() == 0,
+            "losing focus mid-warmup clears partial warm-up");
+        d = guard.Observe(true, 16.6);
+        Require(!d.allowGeneration && d.resumedFromFocus && d.drainRequested && guard.WarmupRemaining() == FocusResumeGuard::kWarmupPresents,
+            "regaining focus restarts full warm-up");
+        for (std::uint32_t i = 0; i < FocusResumeGuard::kWarmupPresents; ++i) {
+            const bool done = guard.CountRealPresent();
+            Require(done == (i + 1 == FocusResumeGuard::kWarmupPresents), "full warm-up completes on last present");
+        }
+        Require(guard.Observe(true, 16.6).allowGeneration, "generation active again after second warm-up");
+
+        // Swapchain occlusion suspends without per-frame spam, then drains once and warms up after S_OK returns.
+        Require(guard.OnOccluded(), "first occluded Present transitions to suspended");
+        Require(!guard.OnOccluded(), "repeated occluded Present does not re-trigger transition");
+        d = guard.Observe(true, 16.6);
+        Require(!d.allowGeneration && d.suspendedForOcclusion && !d.drainRequested && !d.stateChanged,
+            "occluded frames stay held without draining");
+        Require(!guard.CountRealPresent(), "first S_OK after occlusion exits occlusion into pending resume");
+        d = guard.Observe(true, 16.6);
+        Require(!d.allowGeneration && d.resumedFromOcclusion && d.drainRequested && d.stateChanged,
+            "first frame after occlusion exit drains once and starts warm-up");
+        for (std::uint32_t i = 0; i < FocusResumeGuard::kWarmupPresents; ++i) {
+            const bool done = guard.CountRealPresent();
+            Require(done == (i + 1 == FocusResumeGuard::kWarmupPresents), "occlusion warm-up counts down");
+        }
+        Require(guard.Observe(true, 16.6).allowGeneration, "generation resumes after occlusion warm-up");
+
+        // Reset clears gap/occlusion/warmup state cleanly (e.g. after resize quiesce).
+        (void)guard.OnOccluded();
+        guard.Reset();
+        d = guard.Observe(true, 5000.0);
+        Require(d.allowGeneration && !d.drainRequested && !d.logGapDiagnostics,
+            "first frame after Reset treats elapsed resize time as a fresh baseline");
+    }
+    std::puts("PASS host failure retention, resize/destruction ordering, saved provider startup, slow Present reporting, focus/gap guard and XeFG settling");
 }

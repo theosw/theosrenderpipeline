@@ -34,6 +34,7 @@
 #include "XeSSUpscaler.h"
 #include "FSRUpscaler.h"
 #include "SlowPresentGate.h"
+#include "FocusResumeGuard.h"
 #include "PipelineCache.h"
 #include "XeFGSettleGate.h"
 #include "AnrHost.h"
@@ -367,6 +368,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		void ResetPresentationFeedback();
 		void RecordScreenshot(ID3D12GraphicsCommandList* a_list, ID3D12Resource* a_output, DXGI_COLOR_SPACE_TYPE a_colorSpace) noexcept;
 		void FinishScreenshot() noexcept;
+		void LogPresentGapFences(double a_gapMs, bool a_focused) const;
 		static void StreamlineLogCallback(sl::LogType a_type, const char* a_message);
 		void PollDisplayHDR(bool a_force);
 		// PQ is signalled: RGB10A2 native buffers, HDR output on and Windows HDR on.
@@ -456,6 +458,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		PipelineCache xefgPipelines_, xefgTensorPipelines_, xessPipelines_;
 		PipelineCache& XeFGPipelineCache() { return xefg_.TensorWanted() ? xefgTensorPipelines_ : xefgPipelines_; }
 		XeFGSettleGate xefgSettle_;
+		FocusResumeGuard focusResumeGuard_;
 		std::chrono::steady_clock::time_point lastHostFrame_{};
 		UINT adapterDevice_{};
 		LARGE_INTEGER adapterDriver_{};
