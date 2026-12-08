@@ -1,3 +1,29 @@
+# 0.7.8
+
+- Fixed floating quest markers disappearing or lagging by 1 frame under
+  `WorldAttachedUI` when per-frame HUD marker sync is enabled:
+  - Leaves `FloatingQuestMarker::Update()` running inside
+    `HUDMenu::AdvanceMovie` while capturing each active marker's 3D world
+    position from `NiCamera::WorldPtToScreenPt3` (hooked at single-threaded
+    startup on the non-CS route).
+  - Reprojects active floating markers in `HUDMenu::PostDisplay` using the
+    current frame's `g_worldToCamMatrix` and `g_viewPort` before icon motion
+    tracking and world-UI drawing, then restores Scaleform coordinates on scope
+    exit. Removes the 1-frame camera lag and `BSTaskPool` double-jump/freeze
+    beats without hiding markers.
+  - Temporarily hides a marker clip for one frame if a fast camera flick moves
+    it behind the near plane, deduplicates the `FloatingQuestMarker_mc` alias
+    clip in motion collection, and preserves ENB UI-handoff motion entries
+    through `PrepareFrame()`.
+- Hardened alt-tab, focus loss, and window occlusion handling under frame
+  generation:
+  - Suspends frame generation across focus loss, `DXGI_STATUS_OCCLUDED`, and
+    long `Present` gaps (`>= 1 s`), draining host queues and waiting 6 real
+    `S_OK` presents on resume before re-enabling generation.
+  - Logs `[PresentGap]` lane fence diagnostics after `>= 1 s` stalls and maps
+    legacy D3D9 device-loss HRESULTs (`D3DERR_DEVICELOST`,
+    `D3DERR_DEVICEREMOVED`, `D3DERR_DEVICEHUNG`) to device-loss recovery.
+
 # 0.7.7
 
 - World-attached HUD icon interpolation under frame generation (enabled by
