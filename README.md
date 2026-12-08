@@ -27,6 +27,8 @@ DLSS-G still require RTX hardware; use XeSS and optionally XeFG on Pascal.
 - Frame generation and multi-frame generation (MFG).
 - Experimental Intel XeSS upscaling and XeFG frame generation, including on AMD
   GPUs. See [XeSS and XeFG](#xess-and-xefg-experimental).
+- Experimental AMD FSR frame generation in the XeFG slot. See
+  [AMD FSR frame generation](#amd-fsr-frame-generation-in-the-xefg-slot-experimental).
 - NR before or after DLSS/DLAA, one to five independently configured passes,
   input scaling and tuning, in both editions. NR defaults off.
 - Optional peripheral compression, combined NR preparation and an every-other-frame
@@ -231,6 +233,46 @@ Evidence is one volunteer RX 7900 XT run at 2560x1440 with XeSS and XeFG x2
 (88 rendered, 176 output FPS) on an earlier development build. x3-x6 have run
 in game only on one RTX 4080 SUPER. Intel Arc GPUs and physical frame cadence
 are untested.
+
+## AMD FSR frame generation in the XeFG slot (experimental)
+
+`[FrameGeneration] XeFGUseAMD=true` runs the XeFG provider slot on AMD's FSR
+frame generation (FSR SDK 2.4 frame-generation swapchain, FSR FG 3.1.6) instead
+of Intel XeFG. Select **Frame generation > Provider > Intel XeFG** as usual; the
+backend is chosen at startup, so changing the key needs a restart. x2 only; XeLL
+is not loaded, and there is no latency reduction in this mode. FSR frame
+generation uses the HUD-less image, depth, motion vectors and the camera that
+XeFG receives, and needs no tensor or ML hardware.
+
+It needs AMD's signed `amd_fidelityfx_framegeneration_dx12.dll` (file version
+4.0.2.4555, SHA-256 `e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6`)
+from the same official FSR SDK 2.4.0 `signedbin` beside the loader in
+`SKSE/Plugins/TheosRenderPipeline/AMD/`. Without it the presenter reports the
+missing file and frame generation stays off. If FSR upscaling is also selected,
+both share the one loader.
+
+Tuning keys, all under `[FrameGeneration]`, read at startup. The defaults are the
+values that measured best on one RX 9070 XT under Proton:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `XeFGAMDAsync` | `true` | Generate on AMD's async compute queue (`allowAsyncWorkloads`) |
+| `XeFGAMDHybridSpin` | `true` | Pacing: spin the last part of the wait instead of sleeping |
+| `XeFGAMDWaitOnFence` | `true` | Pacing: wait on the GPU fence instead of polling |
+| `XeFGAMDSafetyMarginMs` | `0.5` | Pacing safety margin, 0 to 5 ms |
+| `XeFGAMDVarianceFactor` | `0.1` | Pacing frame-time variance factor, 0 to 1 |
+| `XeFGAMDDiagnostics` | `false` | Log stage timings, hitch dumps and a summary every 600 presents |
+
+Without diagnostics the log keeps the provider and version, the tuning
+result, the swapchain and GPU memory lines, AMD's own warnings and errors, and
+a summary on destroy.
+
+Evidence is one RX 9070 XT at 2560x1440 (Skyrim SE 1.5.97, ENB, FSR 4 upscaling,
+Proton with vkd3d-proton), about 50 rendered FPS, with MangoHud short-route
+captures: 100 output FPS average, 1% low 66, 0.1% low 25. Intel XeFG on the same
+machine measured 104 / 78 / 57 on a different route. Remaining hitches came
+from the game's own frame times. Native Windows, HDR, other GPUs and Community
+Shaders are untested.
 
 ## ANR frame generation (experimental, bring your own runtime)
 

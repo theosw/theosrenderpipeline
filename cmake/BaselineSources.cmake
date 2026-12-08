@@ -147,6 +147,7 @@ set(ARP_BASELINE_SOURCES
     src/FrameGen/DlssgLiteBlending.cpp
     src/FrameGen/PipelineCache.cpp
     src/FrameGen/XeFGPresenter.cpp
+    src/FrameGen/XeFGPresenterAMD.cpp
     src/FrameGen/XeSSUpscaler.cpp
     src/FrameGen/XeSSUpscaler.h
     src/FrameGen/FSRUpscaler.cpp
