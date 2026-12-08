@@ -3,11 +3,12 @@
 Rendering integration for Skyrim: NVIDIA DLSS/DLAA and frame generation,
 experimental Intel XeSS upscaling and XeFG frame generation, optional Neural
 Rendering (NR), and native-resolution menus and HUD. Current version:
-**0.7.7**, adding world-attached HUD icon interpolation under frame generation
-(with per-icon motion vectors and every-frame HUD marker sync), enabling
-HIP/ZLUDA NR with TRP's FSR 3.1/4, and logging full Vulkan NR arithmetic probe
-diagnostics on top of 0.7.6's Native AA (`100% | Native`) for XeSS and FSR
-3.1/4 and `CSVideoFix.dll` DXGI hook compatibility.
+**0.7.8**, fixing floating quest marker visibility and 1-frame camera lag under
+`WorldAttachedUI` (via 3D current-camera reprojection in `HUDMenu::PostDisplay`)
+and suspending frame generation cleanly across alt-tab, focus loss, window
+occlusion, and long `Present` gaps on top of 0.7.7's world-attached HUD icon
+interpolation, AMD HIP/ZLUDA NR with FSR 3.1/4, and full Vulkan NR arithmetic
+probe diagnostics.
 See [CHANGELOG.md](CHANGELOG.md) for release changes.
 
 Universal adds experimental Neural Rendering on GTX 10 (Pascal, sm_61), using

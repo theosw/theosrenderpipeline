@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.21)
 
 project(
 	TheosRenderPipeline
-	VERSION 0.7.7
+	VERSION 0.7.8
 	LANGUAGES C CXX
 )
 

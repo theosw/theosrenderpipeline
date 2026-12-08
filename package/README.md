@@ -1,4 +1,10 @@
-# Theo's Render Pipeline — Universal, 0.7.7
+# Theo's Render Pipeline — Universal, 0.7.8
+
+Version 0.7.8 fixes floating quest marker visibility and 1-frame camera lag
+under `WorldAttachedUI` by reprojecting captured 3D marker positions to the
+current frame's camera in `HUDMenu::PostDisplay`, and suspends frame generation
+across alt-tab, focus loss, window occlusion, and long `Present` gaps with a
+host queue drain and 6-present warm-up on resume. See CHANGELOG.md.
 
 Version 0.7.7 adds world-attached HUD icon interpolation under frame generation
 (BTPS, Floating Damage, FloatingQuestMarker / Status Indicator Framework, and
@@ -196,7 +202,7 @@ This package includes the full renderer, configuration and sharpening shader.
 It requires no other Theo's Render Pipeline package. NVIDIA DLLs are supplied
 separately: download the SR/FG files below, and the NR runtime if you want NR.
 Alternatively, install Standard first and Universal after it in MO2; Standard
-0.7.7 supplies the complete NVIDIA and Intel runtime bundles, including the
+0.7.8 supplies the complete NVIDIA and Intel runtime bundles, including the
 original NR 310.9.16 and the retained older NR runtime. Universal adds the
 compatibility pack and legacy INT8 alternative. In that setup,
 skip the runtime downloads below.
@@ -454,7 +460,7 @@ an RTX 4080 SUPER: ordinary 6.8.0.2158 and full add-on 6.8.0.2155, with
 early NR and x4. Sky Reflection Fix's ReShade registration was excluded;
 Rumble passed a separate initial test. Combined third-party add-ons,
 Standard gameplay and CS with ReShade remain unverified. These were earlier
-development builds; the exact 0.7.7 package has not been tested with ReShade.
+development builds; the exact 0.7.8 package has not been tested with ReShade.
 
 MartysMods ReGrade+ (ReShade 6.6 or newer) used to crash the game while TRP
 started ReShade: it prepares itself only in a device event that ReShade does not
