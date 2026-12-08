@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <span>
 #include <string>
 #include <vector>
@@ -108,21 +109,31 @@ namespace TheosRenderPipeline::WorldAttachedUI
         return bestIdx;
     }
 
-    inline bool ComputeReprojectedLocalPosition(const CapturedTarget& target,
-        const StageTransform& xform, float sxCur, float syCur, float szCur,
+    enum class ReprojectResult : std::uint8_t
+    {
+        Unchanged = 0,
+        Repositioned,
+        BehindCamera,
+    };
+
+    inline ReprojectResult EvaluateReprojectedLocalPosition(const CapturedTarget& target,
+        const StageTransform& xform, bool projectOk, float sxCur, float syCur, float szCur,
         double& outLocalX, double& outLocalY)
     {
-        if (!xform.Valid() ||
-            !std::isfinite(sxCur) || !std::isfinite(syCur) || !std::isfinite(szCur) ||
-            szCur <= 0.0f || szCur >= 1.0f) {
-            return false;
+        if (!xform.Valid()) { return ReprojectResult::Unchanged; }
+        if ((!projectOk && (!std::isfinite(szCur) || szCur <= 0.0f)) ||
+            (std::isfinite(szCur) && szCur <= 0.0f)) {
+            return ReprojectResult::BehindCamera;
+        }
+        if (!std::isfinite(sxCur) || !std::isfinite(syCur) || !std::isfinite(szCur) || szCur >= 1.0f) {
+            return ReprojectResult::Unchanged;
         }
         const double deltaU = static_cast<double>(sxCur) - static_cast<double>(target.sxAdv);
         const double deltaV = -(static_cast<double>(syCur) - static_cast<double>(target.syAdv));
         // Reject discontinuous teleports (e.g. cell transition or camera cut).
         if (!std::isfinite(deltaU) || !std::isfinite(deltaV) ||
             std::abs(deltaU) > 0.45 || std::abs(deltaV) > 0.45) {
-            return false;
+            return ReprojectResult::Unchanged;
         }
         const double curStageX = xform.originX + target.localXAdv * xform.scaleX;
         const double curStageY = xform.originY + target.localYAdv * xform.scaleY;
@@ -134,9 +145,17 @@ namespace TheosRenderPipeline::WorldAttachedUI
             xform.rectTop + marginY, xform.rectTop + xform.stageH - marginY);
         const double localX = (newStageX - xform.originX) / xform.scaleX;
         const double localY = (newStageY - xform.originY) / xform.scaleY;
-        if (!std::isfinite(localX) || !std::isfinite(localY)) { return false; }
+        if (!std::isfinite(localX) || !std::isfinite(localY)) { return ReprojectResult::Unchanged; }
         outLocalX = localX;
         outLocalY = localY;
-        return true;
+        return ReprojectResult::Repositioned;
+    }
+
+    inline bool ComputeReprojectedLocalPosition(const CapturedTarget& target,
+        const StageTransform& xform, float sxCur, float syCur, float szCur,
+        double& outLocalX, double& outLocalY)
+    {
+        return EvaluateReprojectedLocalPosition(target, xform, true, sxCur, syCur, szCur,
+            outLocalX, outLocalY) == ReprojectResult::Repositioned;
     }
 }

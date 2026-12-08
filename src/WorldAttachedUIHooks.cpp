@@ -429,7 +429,6 @@ namespace TheosRenderPipeline::WorldAttachedUI
                 if (vtableAddr == kFloatingVtable || vtable[kFloatingUpdateVtableSlot] == kFloatingUpdateAddr ||
                     FindOriginalFloatingUpdate(vtable) != nullptr) {
                     EnsureFloatingUpdateHook(obj);
-                    EnsureWorldPtToScreenPt3Hook();
                     return;
                 }
             }
@@ -442,25 +441,53 @@ namespace TheosRenderPipeline::WorldAttachedUI
                 RE::GFxValue clip;
                 double origX{};
                 double origY{};
+                double appliedX{};
+                double appliedY{};
+                bool moved{};
+                bool hid{};
             };
             std::vector<SavedClip> saved;
 
-            void Apply(RE::GFxValue clip, double origX, double origY, double newX, double newY)
+            void ApplyMove(RE::GFxValue clip, double origX, double origY, double newX, double newY)
             {
                 RE::GFxValue::DisplayInfo info;
                 info.SetX(newX);
                 info.SetY(newY);
                 clip.SetDisplayInfo(info);
-                saved.push_back(SavedClip{std::move(clip), origX, origY});
+                saved.push_back(SavedClip{std::move(clip), origX, origY, newX, newY, true, false});
+            }
+
+            void ApplyHide(RE::GFxValue clip)
+            {
+                RE::GFxValue::DisplayInfo info;
+                info.SetVisible(false);
+                clip.SetDisplayInfo(info);
+                saved.push_back(SavedClip{std::move(clip), 0.0, 0.0, 0.0, 0.0, false, true});
             }
 
             ~ReprojectGuard()
             {
                 for (auto& entry : saved) {
-                    RE::GFxValue::DisplayInfo info;
-                    info.SetX(entry.origX);
-                    info.SetY(entry.origY);
-                    entry.clip.SetDisplayInfo(info);
+                    RE::GFxValue::DisplayInfo current;
+                    const bool haveCurrent = entry.clip.GetDisplayInfo(&current);
+                    RE::GFxValue::DisplayInfo restore;
+                    bool needRestore = false;
+                    // Tolerance accounts for Scaleform's 0.05-unit twip quantization while
+                    // avoiding clobbering if another update moved the clip concurrently.
+                    if (entry.moved && (!haveCurrent ||
+                        (std::abs(current.GetX() - entry.appliedX) <= 0.1 &&
+                         std::abs(current.GetY() - entry.appliedY) <= 0.1))) {
+                        restore.SetX(entry.origX);
+                        restore.SetY(entry.origY);
+                        needRestore = true;
+                    }
+                    if (entry.hid && (!haveCurrent || !current.GetVisible())) {
+                        restore.SetVisible(true);
+                        needRestore = true;
+                    }
+                    if (needRestore) {
+                        entry.clip.SetDisplayInfo(restore);
+                    }
                 }
             }
         };
@@ -507,13 +534,17 @@ namespace TheosRenderPipeline::WorldAttachedUI
                 }
                 const RE::NiPoint3 pt{target.worldPos.x, target.worldPos.y, target.worldPos.z};
                 float sxCur = 0.0f, syCur = 0.0f, szCur = 0.0f;
-                if (!projectFn(*g_w2c, *g_vp, pt, sxCur, syCur, szCur, 1e-5f)) { continue; }
+                const bool projectOk = projectFn(*g_w2c, *g_vp, pt, sxCur, syCur, szCur, 1e-5f);
                 double newX = curX, newY = curY;
-                if (!ComputeReprojectedLocalPosition(target, xform, sxCur, syCur, szCur, newX, newY)) {
-                    continue;
+                const auto result = EvaluateReprojectedLocalPosition(target, xform, projectOk,
+                    sxCur, syCur, szCur, newX, newY);
+                if (result == ReprojectResult::Repositioned) {
+                    guard.ApplyMove(std::move(clip), curX, curY, newX, newY);
+                    updatedAny = true;
+                } else if (result == ReprojectResult::BehindCamera) {
+                    guard.ApplyHide(std::move(clip));
+                    updatedAny = true;
                 }
-                guard.Apply(std::move(clip), curX, curY, newX, newY);
-                updatedAny = true;
             }
             if (updatedAny) {
                 static bool loggedActive = false;
@@ -580,16 +611,17 @@ namespace TheosRenderPipeline::WorldAttachedUI
                     worldClipNames.emplace_back(name);
                     if (EqualsIgnoreCase(name, "FloatingQuestMarkerInstance")) {
                         sawFloatingInstance = true;
-                        namedWorldClips.emplace_back(name, val);
-                    } else if (EqualsIgnoreCase(name, "FloatingQuestMarker_mc")) {
-                        if (!sawFloatingInstance) { namedWorldClips.emplace_back(name, val); }
-                    } else {
-                        namedWorldClips.emplace_back(name, val);
                     }
+                    namedWorldClips.emplace_back(name, val);
                 } else {
                     staticClips.push_back(val);
                 }
             });
+            if (sawFloatingInstance) {
+                std::erase_if(namedWorldClips, [](const auto& entry) {
+                    return EqualsIgnoreCase(entry.first, "FloatingQuestMarker_mc");
+                });
+            }
 
             std::vector<RE::GFxValue> worldRootClips;
             std::vector<RE::GFxValue> staticRootClips;
@@ -781,6 +813,11 @@ namespace TheosRenderPipeline::WorldAttachedUI
         {
             return !ui || ui->IsMenuOpen(RE::MainMenu::MENU_NAME) || ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME);
         }
+    }
+
+    void InstallStartupHooks()
+    {
+        EnsureWorldPtToScreenPt3Hook();
     }
 
     ScopedInterfaceDraw::ScopedInterfaceDraw()

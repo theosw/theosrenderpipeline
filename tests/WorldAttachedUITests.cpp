@@ -521,10 +521,18 @@ namespace
         Check(std::abs(newX - (-28.10)) < 1e-2, "X delta shifts left by 5.70 stage px");
         Check(std::abs(newY - (-318.15)) < 1e-2, "Y delta respects NiCamera bottom-up -> Scaleform top-down flip");
 
-        // Behind camera rejected.
+        // Behind camera returns BehindCamera (so PostDisplay temporarily hides the clip instead of leaving it stale).
         Check(!ComputeReprojectedLocalPosition(target, xform, 0.5f, 0.5f, -0.1f, newX, newY), "rejects behind-camera sz <= 0");
-        // Discontinuous teleport rejected.
-        Check(!ComputeReprojectedLocalPosition(target, xform, 0.99f, 0.5f, 0.95f, newX, newY), "rejects wild single-frame teleport");
+        Check(EvaluateReprojectedLocalPosition(target, xform, true, 0.5f, 0.5f, -0.1f, newX, newY) == ReprojectResult::BehindCamera,
+            "negative sz classifies as BehindCamera");
+        Check(EvaluateReprojectedLocalPosition(target, xform, false, 0.0f, 0.0f, 0.0f, newX, newY) == ReprojectResult::BehindCamera,
+            "failed projection with zero sz classifies as BehindCamera");
+        // Failed projection with valid positive sz (slightly off-screen) clamps instead of hiding.
+        Check(EvaluateReprojectedLocalPosition(target, xform, false, target.sxAdv - 0.01f, target.syAdv, 0.95f, newX, newY) == ReprojectResult::Repositioned,
+            "off-screen positive sz still repositions and clamps");
+        // Discontinuous teleport rejected as Unchanged.
+        Check(EvaluateReprojectedLocalPosition(target, xform, true, 0.99f, 0.5f, 0.95f, newX, newY) == ReprojectResult::Unchanged,
+            "rejects wild single-frame teleport as Unchanged");
 
         // Safe-rect clamping preserves margin.
         CapturedTarget nearEdge = target;
