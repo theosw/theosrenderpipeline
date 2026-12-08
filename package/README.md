@@ -1,7 +1,8 @@
 # Theo's Render Pipeline — Universal, 0.7.8
 
 Version 0.7.8 fixes floating quest marker visibility and 1-frame camera lag
-under `WorldAttachedUI` by reprojecting captured 3D marker positions to the
+under `WorldAttachedUI` (now opt-in by default via `[FrameGeneration]
+WorldAttachedUI=false`) by reprojecting captured 3D marker positions to the
 current frame's camera in `HUDMenu::PostDisplay`, and suspends frame generation
 across alt-tab, focus loss, window occlusion, and long `Present` gaps with a
 host queue drain and 6-present warm-up on resume. See CHANGELOG.md.

@@ -117,7 +117,7 @@ namespace TheosRenderPipeline::WorldAttachedUI
 
     struct Settings
     {
-        bool enabled{true};
+        bool enabled{false};
         bool hudMarkers{true};
         bool syncHudMarkersEveryFrame{true};
         bool stampMotionAndDepth{true};

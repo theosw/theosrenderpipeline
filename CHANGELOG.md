@@ -1,7 +1,9 @@
 # 0.7.8
 
 - Fixed floating quest markers disappearing or lagging by 1 frame under
-  `WorldAttachedUI` when per-frame HUD marker sync is enabled:
+  `WorldAttachedUI` when enabled, and changed `[FrameGeneration]
+  WorldAttachedUI` to `false` (opt-in under **Frame generation > World icons**)
+  by default while compatibility matures across custom HUD overhauls:
   - Leaves `FloatingQuestMarker::Update()` running inside
     `HUDMenu::AdvanceMovie` while capturing each active marker's 3D world
     position from `NiCamera::WorldPtToScreenPt3` (hooked at single-threaded
