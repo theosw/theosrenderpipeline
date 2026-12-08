@@ -1172,6 +1172,7 @@ struct UpscalerHooks
 		stl::detour_thunk<Inventory3DManagerRender>(REL::RelocationID(50882, 51755));
 		TheosRenderPipeline::LoadingArtwork::Install();
 		TheosRenderPipeline::EngineScreenshot::Install();
+		TheosRenderPipeline::WorldAttachedUI::InstallStartupHooks();
 
 
 			logger::info("[NvidiaHost] source NVIDIA runtime selected");

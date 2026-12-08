@@ -35,20 +35,30 @@ namespace TheosRenderPipeline::HookSafety
         while (at < 5) {
             if (at >= size) { return 0; }
             std::size_t i = at;
+            const bool ssePrefix = code[i] == 0xF3 || code[i] == 0xF2 || code[i] == 0x66;
+            if (ssePrefix) { ++i; }
+            if (i >= size) { return 0; }
             if ((code[i] & 0xF0) == 0x40) { ++i; }  // REX
             if (i >= size) { return 0; }
             const std::uint8_t op = code[i];
             std::size_t length = 0;
-            if (op >= 0x50 && op <= 0x57) { length = 1; }  // push r
-            else if (op == 0x89 || op == 0x8B || op == 0x8D || op == 0x31 || op == 0x33 || op == 0x85 ||
-                     op == 0x01 || op == 0x03 || op == 0x29 || op == 0x2B) {
+            if (!ssePrefix && op >= 0x50 && op <= 0x57) { length = 1; }  // push r
+            else if (!ssePrefix && (op == 0x89 || op == 0x8B || op == 0x8D || op == 0x31 || op == 0x33 || op == 0x85 ||
+                     op == 0x01 || op == 0x03 || op == 0x29 || op == 0x2B)) {
                 const auto operand = modrm(i + 1);
                 if (!operand) { return 0; }
                 length = 1 + operand;
-            } else if (op == 0x83 || op == 0x81) {  // add/sub/and r/m, imm
+            } else if (!ssePrefix && (op == 0x83 || op == 0x81)) {  // add/sub/and r/m, imm
                 const auto operand = modrm(i + 1);
                 if (!operand) { return 0; }
                 length = 1 + operand + (op == 0x83 ? 1 : 4);
+            } else if (op == 0x0F && i + 1 < size &&
+                       (code[i + 1] == 0x10 || code[i + 1] == 0x11 || code[i + 1] == 0x28 || code[i + 1] == 0x29)) {
+                // SSE scalar/packed load/store (movss/movsd/movups/movupd/movaps/movapd);
+                // modrm() still refuses RIP-relative operands.
+                const auto operand = modrm(i + 2);
+                if (!operand) { return 0; }
+                length = 2 + operand;
             } else { return 0; }
             at = i + length;
         }

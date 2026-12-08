@@ -1,10 +1,15 @@
 #include <PCH.h>
 #include "WorldAttachedUIHooks.h"
+#include "FrameGen/FloatingMarkerReprojector.h"
 #include "FrameGen/WorldAttachedUIPolicy.h"
 #include "FrameGen/NvidiaHost.h"
 #include "FrameGen/SourceDLSSGBackend.h"
+#include "HookDetour.h"
 #include "OverlayUI.h"
 
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <mutex>
 #include <string>
@@ -17,10 +22,35 @@ namespace TheosRenderPipeline::WorldAttachedUI
     namespace
     {
         using PostDisplayFn = void (*)(RE::IMenu*);
+        using FloatingUpdateFn = void (*)(RE::HUDObject*, std::uintptr_t, std::uintptr_t, std::uintptr_t);
+        using WorldPtToScreenPt3Fn = bool (*)(const float[4][4], const RE::NiRect<float>&, const RE::NiPoint3&,
+            float&, float&, float&, float);
+        constexpr std::size_t kFloatingUpdateVtableSlot = 1;
         constexpr std::size_t kPostDisplayVtableSlot = 6;
+        constexpr std::size_t kMaxCapturedProjections = 32;
 
         std::mutex g_vtableMutex;
         std::unordered_map<std::uintptr_t*, PostDisplayFn> g_originalPostDisplay;
+        std::unordered_map<std::uintptr_t*, FloatingUpdateFn> g_originalFloatingUpdate;
+
+        std::mutex g_worldPtHookMutex;
+        std::atomic<WorldPtToScreenPt3Fn> g_originalWorldPtToScreenPt3{nullptr};
+        bool g_worldPtHookAttempted = false;
+
+        thread_local bool t_inFloatingUpdate = false;
+        thread_local std::vector<ScreenProjection> t_capturedProjections;
+
+        struct CapturedSnapshot
+        {
+            std::string containerPath;
+            std::vector<CapturedTarget> targets;
+            std::chrono::steady_clock::time_point capturedAt{};
+        };
+
+        std::mutex g_capturedMutex;
+        CapturedSnapshot g_capturedSnapshot;
+
+        bool MainOrLoadingOpen(RE::UI* ui);
 
         struct RoutedEntry
         {
@@ -200,47 +230,338 @@ namespace TheosRenderPipeline::WorldAttachedUI
             }
         }
 
-        bool RefreshFloatingQuestMarkers(RE::IMenu* self)
+        FloatingUpdateFn FindOriginalFloatingUpdate(std::uintptr_t* vtable)
+        {
+            std::scoped_lock lock(g_vtableMutex);
+            const auto it = g_originalFloatingUpdate.find(vtable);
+            return it != g_originalFloatingUpdate.end() ? it->second : nullptr;
+        }
+
+        bool WorldPtToScreenPt3Thunk(const float a_matrix[4][4], const RE::NiRect<float>& a_port,
+            const RE::NiPoint3& a_point, float& a_xOut, float& a_yOut, float& a_zOut, float a_zeroTolerance)
+        {
+            const auto orig = g_originalWorldPtToScreenPt3.load(std::memory_order_acquire);
+            if (!orig) { return false; }
+            const bool ok = orig(a_matrix, a_port, a_point, a_xOut, a_yOut, a_zOut, a_zeroTolerance);
+            if (t_inFloatingUpdate && t_capturedProjections.size() < kMaxCapturedProjections) {
+                t_capturedProjections.push_back(ScreenProjection{
+                    Vec3{a_point.x, a_point.y, a_point.z},
+                    a_xOut, a_yOut, a_zOut, ok
+                });
+            }
+            return ok;
+        }
+
+        bool EnsureWorldPtToScreenPt3Hook()
+        {
+            if (g_originalWorldPtToScreenPt3.load(std::memory_order_acquire)) { return true; }
+            std::scoped_lock lock(g_worldPtHookMutex);
+            if (g_originalWorldPtToScreenPt3.load(std::memory_order_acquire)) { return true; }
+            if (g_worldPtHookAttempted) { return false; }
+            g_worldPtHookAttempted = true;
+
+            const auto site = REL::RelocationID(69270, 70640).address();
+            std::array<std::uint8_t, 16> entry{};
+            if (!site || !HookSafety::Read(site, entry.data(), entry.size())) {
+                logger::warn("[WorldUI] NiCamera::WorldPtToScreenPt3 is unreadable; per-frame marker reprojection disabled");
+                return false;
+            }
+            const bool chained = entry[0] == 0xE9 || (entry[0] == 0xFF && entry[1] == 0x25);
+            if (!chained && !HookSafety::SafePrologueLength(entry.data(), entry.size())) {
+                std::string bytes;
+                for (const auto byte : entry) { bytes += std::format("{:02X} ", byte); }
+                logger::warn("[WorldUI] NiCamera::WorldPtToScreenPt3 prologue is not safely hookable ({}); per-frame marker reprojection disabled", bytes);
+                return false;
+            }
+            const auto origAddr = HookSafety::InstallEntryDetour(site, reinterpret_cast<std::uintptr_t>(&WorldPtToScreenPt3Thunk));
+            if (!origAddr) {
+                logger::warn("[WorldUI] could not hook NiCamera::WorldPtToScreenPt3 (0x{:X}); per-frame marker reprojection disabled", site);
+                return false;
+            }
+            g_originalWorldPtToScreenPt3.store(reinterpret_cast<WorldPtToScreenPt3Fn>(origAddr), std::memory_order_release);
+            logger::info("[WorldUI] hooked NiCamera::WorldPtToScreenPt3 at 0x{:X}{} for 0-lag floating marker reprojection",
+                site, chained ? " behind another plugin" : "");
+            return true;
+        }
+
+        bool BuildFloatingContainerTransform(RE::GFxMovieView* movie, const RE::GFxValue& hudBase,
+            const RE::GFxValue& container, StageTransform& out)
+        {
+            if (!movie) { return false; }
+            const auto rect = movie->GetVisibleFrameRect();
+            out.rectLeft = static_cast<double>(rect.left);
+            out.rectTop = static_cast<double>(rect.top);
+            out.stageW = static_cast<double>(rect.right) - static_cast<double>(rect.left);
+            out.stageH = static_cast<double>(rect.bottom) - static_cast<double>(rect.top);
+
+            RE::GFxValue::DisplayInfo baseInfo;
+            double baseX = 0.0, baseY = 0.0, baseSX = 1.0, baseSY = 1.0;
+            if (hudBase.GetDisplayInfo(&baseInfo)) {
+                baseX = baseInfo.GetX();
+                baseY = baseInfo.GetY();
+                baseSX = SafeScale(baseInfo.GetXScale());
+                baseSY = SafeScale(baseInfo.GetYScale());
+            }
+
+            RE::GFxValue::DisplayInfo contInfo;
+            double contX = 0.0, contY = 0.0, contSX = 1.0, contSY = 1.0;
+            if (container.GetDisplayInfo(&contInfo)) {
+                contX = contInfo.GetX();
+                contY = contInfo.GetY();
+                contSX = SafeScale(contInfo.GetXScale());
+                contSY = SafeScale(contInfo.GetYScale());
+            }
+
+            out.originX = baseX + contX * baseSX;
+            out.originY = baseY + contY * baseSY;
+            out.scaleX = baseSX * contSX;
+            out.scaleY = baseSY * contSY;
+            return out.Valid();
+        }
+
+        bool FindFloatingContainer(RE::GFxMovieView* movie, RE::GFxValue& outHudBase,
+            RE::GFxValue& outContainer, std::string& outPath)
+        {
+            if (!movie) { return false; }
+            if (!movie->GetVariable(&outHudBase, "_level0.HUDMovieBaseInstance") || !outHudBase.IsDisplayObject()) {
+                return false;
+            }
+            static constexpr const char* kCandidatePaths[] = {
+                "_level0.HUDMovieBaseInstance.FloatingQuestMarkerInstance",
+                "_level0.HUDMovieBaseInstance.FloatingQuestMarkers",
+            };
+            for (const char* path : kCandidatePaths) {
+                if (movie->GetVariable(&outContainer, path) && outContainer.IsDisplayObject()) {
+                    outPath = path;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void FloatingUpdateThunk(RE::HUDObject* self, std::uintptr_t a2, std::uintptr_t a3, std::uintptr_t a4)
+        {
+            if (!self) { return; }
+            auto* vtable = *reinterpret_cast<std::uintptr_t**>(self);
+            const auto original = FindOriginalFloatingUpdate(vtable);
+            if (!original) { return; }
+
+            const auto settings = Controller::Get().GetSettings();
+            const bool wantCapture = settings.enabled && settings.hudMarkers && settings.syncHudMarkersEveryFrame &&
+                g_originalWorldPtToScreenPt3.load(std::memory_order_acquire) != nullptr;
+            if (!wantCapture) {
+                original(self, a2, a3, a4);
+                return;
+            }
+
+            t_capturedProjections.clear();
+            struct CaptureScope
+            {
+                CaptureScope() { t_inFloatingUpdate = true; }
+                ~CaptureScope() { t_inFloatingUpdate = false; }
+            } captureScope;
+
+            original(self, a2, a3, a4);
+            t_inFloatingUpdate = false;
+
+            auto* movie = self->view.get();
+            CapturedSnapshot snap;
+            snap.capturedAt = std::chrono::steady_clock::now();
+
+            RE::GFxValue hudBase, container;
+            StageTransform xform;
+            if (movie && !t_capturedProjections.empty() &&
+                FindFloatingContainer(movie, hudBase, container, snap.containerPath) &&
+                BuildFloatingContainerTransform(movie, hudBase, container, xform)) {
+                std::vector<bool> used(t_capturedProjections.size(), false);
+                container.VisitMembers([&](const char* childName, const RE::GFxValue& childVal) {
+                    if (!childName || !childVal.IsDisplayObject()) { return; }
+                    RE::GFxValue::DisplayInfo info;
+                    if (!childVal.GetDisplayInfo(&info) || !info.GetVisible() || info.GetAlpha() <= 1.0) { return; }
+                    const double lx = info.GetX();
+                    const double ly = info.GetY();
+                    double u = 0.0, v = 0.0;
+                    if (!StageLocalToUV(lx, ly, xform, u, v)) { return; }
+                    const int idx = MatchProjectionForTarget(u, v, t_capturedProjections, used);
+                    if (idx < 0) { return; }
+                    const auto& proj = t_capturedProjections[static_cast<std::size_t>(idx)];
+                    snap.targets.push_back(CapturedTarget{
+                        childName, proj.worldPos, proj.sx, proj.sy, proj.sz, lx, ly
+                    });
+                });
+            }
+
+            std::scoped_lock lock(g_capturedMutex);
+            g_capturedSnapshot = std::move(snap);
+        }
+
+        bool EnsureFloatingUpdateHook(RE::HUDObject* obj)
+        {
+            if (!obj) { return false; }
+            auto* vtable = *reinterpret_cast<std::uintptr_t**>(obj);
+            if (!vtable) { return false; }
+            std::scoped_lock lock(g_vtableMutex);
+            if (g_originalFloatingUpdate.contains(vtable)) { return true; }
+            const auto current = reinterpret_cast<FloatingUpdateFn>(vtable[kFloatingUpdateVtableSlot]);
+            if (!current || current == &FloatingUpdateThunk) { return true; }
+            g_originalFloatingUpdate.emplace(vtable, current);
+            REL::safe_write(reinterpret_cast<std::uintptr_t>(vtable + kFloatingUpdateVtableSlot),
+                reinterpret_cast<std::uintptr_t>(&FloatingUpdateThunk));
+            logger::info("[WorldUI] hooked FloatingQuestMarker::Update vtable=0x{:X} original=0x{:X}",
+                reinterpret_cast<std::uintptr_t>(vtable), reinterpret_cast<std::uintptr_t>(current));
+            return true;
+        }
+
+        void EnsureFloatingMarkerHooks(RE::IMenu* self)
         {
             auto* hudMenu = static_cast<RE::HUDMenu*>(self);
             auto& objects = hudMenu->GetRuntimeData().objects;
-            if (objects.empty()) { return false; }
+            if (objects.empty()) { return; }
 
             static const std::uintptr_t kFloatingVtable = RE::VTABLE_FloatingQuestMarker[0].address();
             static const std::uintptr_t kFloatingUpdateAddr = REL::RelocationID(50781, 51676).address();
 
-            bool refreshed = false;
             for (auto* obj : objects) {
                 if (!obj) { continue; }
                 auto* vtable = *reinterpret_cast<std::uintptr_t**>(obj);
                 if (!vtable) { continue; }
                 const auto vtableAddr = reinterpret_cast<std::uintptr_t>(vtable);
-                if (vtableAddr == kFloatingVtable || vtable[1] == kFloatingUpdateAddr) {
-                    obj->Update();
-                    refreshed = true;
-                    static bool loggedRefresh = false;
-                    if (!loggedRefresh) {
-                        loggedRefresh = true;
-                        logger::info("[WorldUI] syncing FloatingQuestMarker every frame in HUDMenu::PostDisplay (obj=0x{:X} vtable=0x{:X})",
-                            reinterpret_cast<std::uintptr_t>(obj), vtableAddr);
+                if (vtableAddr == kFloatingVtable || vtable[kFloatingUpdateVtableSlot] == kFloatingUpdateAddr ||
+                    FindOriginalFloatingUpdate(vtable) != nullptr) {
+                    EnsureFloatingUpdateHook(obj);
+                    return;
+                }
+            }
+        }
+
+        struct ReprojectGuard
+        {
+            struct SavedClip
+            {
+                RE::GFxValue clip;
+                double origX{};
+                double origY{};
+                double appliedX{};
+                double appliedY{};
+                bool moved{};
+                bool hid{};
+            };
+            std::vector<SavedClip> saved;
+
+            void ApplyMove(RE::GFxValue clip, double origX, double origY, double newX, double newY)
+            {
+                RE::GFxValue::DisplayInfo info;
+                info.SetX(newX);
+                info.SetY(newY);
+                clip.SetDisplayInfo(info);
+                saved.push_back(SavedClip{std::move(clip), origX, origY, newX, newY, true, false});
+            }
+
+            void ApplyHide(RE::GFxValue clip)
+            {
+                RE::GFxValue::DisplayInfo info;
+                info.SetVisible(false);
+                clip.SetDisplayInfo(info);
+                saved.push_back(SavedClip{std::move(clip), 0.0, 0.0, 0.0, 0.0, false, true});
+            }
+
+            ~ReprojectGuard()
+            {
+                for (auto& entry : saved) {
+                    RE::GFxValue::DisplayInfo current;
+                    const bool haveCurrent = entry.clip.GetDisplayInfo(&current);
+                    RE::GFxValue::DisplayInfo restore;
+                    bool needRestore = false;
+                    // Tolerance accounts for Scaleform's 0.05-unit twip quantization while
+                    // avoiding clobbering if another update moved the clip concurrently.
+                    if (entry.moved && (!haveCurrent ||
+                        (std::abs(current.GetX() - entry.appliedX) <= 0.1 &&
+                         std::abs(current.GetY() - entry.appliedY) <= 0.1))) {
+                        restore.SetX(entry.origX);
+                        restore.SetY(entry.origY);
+                        needRestore = true;
+                    }
+                    if (entry.hid && (!haveCurrent || !current.GetVisible())) {
+                        restore.SetVisible(true);
+                        needRestore = true;
+                    }
+                    if (needRestore) {
+                        entry.clip.SetDisplayInfo(restore);
                     }
                 }
             }
-            if (!refreshed) {
-                static bool loggedMissing = false;
-                if (!loggedMissing) {
-                    loggedMissing = true;
-                    logger::warn("[WorldUI] FloatingQuestMarker HUDObject not found among {} HUDMenu objects", objects.size());
+        };
+
+        bool ReprojectFloatingQuestMarkers(RE::GFxMovieView* movie, const RE::GFxValue& hudBase,
+            ReprojectGuard& guard)
+        {
+            const auto projectFn = g_originalWorldPtToScreenPt3.load(std::memory_order_acquire);
+            if (!movie || !projectFn) { return false; }
+
+            CapturedSnapshot snap;
+            {
+                std::scoped_lock lock(g_capturedMutex);
+                snap = g_capturedSnapshot;
+            }
+            if (snap.targets.empty() || snap.containerPath.empty()) { return false; }
+            const auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - snap.capturedAt).count();
+            if (ageMs < 0 || ageMs > 500) { return false; }
+
+            RE::GFxValue container;
+            if (!movie->GetVariable(&container, snap.containerPath.c_str()) || !container.IsDisplayObject()) {
+                return false;
+            }
+            StageTransform xform;
+            if (!BuildFloatingContainerTransform(movie, hudBase, container, xform)) {
+                return false;
+            }
+
+            static REL::Relocation<float(*)[4][4]> g_w2c{ REL::RelocationID(519579, 406126) };
+            static REL::Relocation<RE::NiRect<float>*> g_vp{ REL::RelocationID(519618, 406160) };
+
+            bool updatedAny = false;
+            for (const auto& target : snap.targets) {
+                RE::GFxValue clip;
+                if (!container.GetMember(target.name.c_str(), &clip) || !clip.IsDisplayObject()) { continue; }
+                RE::GFxValue::DisplayInfo info;
+                if (!clip.GetDisplayInfo(&info) || !info.GetVisible() || info.GetAlpha() <= 1.0) { continue; }
+                const double curX = info.GetX();
+                const double curY = info.GetY();
+                // Skip if another system moved this clip since FloatingQuestMarker::Update() captured it.
+                if (std::abs(curX - target.localXAdv) > 2.0 || std::abs(curY - target.localYAdv) > 2.0) {
+                    continue;
+                }
+                const RE::NiPoint3 pt{target.worldPos.x, target.worldPos.y, target.worldPos.z};
+                float sxCur = 0.0f, syCur = 0.0f, szCur = 0.0f;
+                const bool projectOk = projectFn(*g_w2c, *g_vp, pt, sxCur, syCur, szCur, 1e-5f);
+                double newX = curX, newY = curY;
+                const auto result = EvaluateReprojectedLocalPosition(target, xform, projectOk,
+                    sxCur, syCur, szCur, newX, newY);
+                if (result == ReprojectResult::Repositioned) {
+                    guard.ApplyMove(std::move(clip), curX, curY, newX, newY);
+                    updatedAny = true;
+                } else if (result == ReprojectResult::BehindCamera) {
+                    guard.ApplyHide(std::move(clip));
+                    updatedAny = true;
                 }
             }
-            return refreshed;
+            if (updatedAny) {
+                static bool loggedActive = false;
+                if (!loggedActive) {
+                    loggedActive = true;
+                    logger::info("[WorldUI] 0-lag floating marker reprojection active ({} target{})",
+                        guard.saved.size(), guard.saved.size() == 1 ? "" : "s");
+                }
+            }
+            return updatedAny;
         }
 
         void DrawSplitHudMenu(RE::IMenu* self, PostDisplayFn original, FrameContext& frame)
         {
             auto* movie = self ? self->uiMovie.get() : nullptr;
             auto* host = NvidiaHost::GetSingleton();
-            if (!movie || !host || !host->NativeUIPassActive() || !host->WorldUIAvailable()) {
+            if (!movie || !host || !host->NativeUIPassActive() || !host->WorldUIAvailable() || host->WorldUIPassActive()) {
                 original(self);
                 return;
             }
@@ -248,11 +569,8 @@ namespace TheosRenderPipeline::WorldAttachedUI
             const bool wantHudMarkers = frame.hudMarkers;
             const bool wantBtpsCompanion = frame.btps && frame.btpsOpen;
 
-            // Re-run FloatingQuestMarker::Update() (and hooks like Status Indicator
-            // Framework) here after Main::Draw updated g_worldToCamMatrix, bypassing
-            // hudmenu.swf's 24 FPS advance cadence and eliminating 1-frame camera lag.
             if (wantHudMarkers && frame.syncHudMarkers) {
-                frame.hudSynced = RefreshFloatingQuestMarkers(self);
+                EnsureFloatingMarkerHooks(self);
             }
 
             RE::GFxValue hudBase;
@@ -266,6 +584,14 @@ namespace TheosRenderPipeline::WorldAttachedUI
                 return;
             }
 
+            // Reproject active floating quest markers from their captured 3D world positions
+            // using this frame's fresh g_worldToCamMatrix so markers lock 1:1 with the 3D scene
+            // (eliminating the 1-frame AdvanceMovie lag and BSTaskPool cadence beats).
+            ReprojectGuard reprojectGuard;
+            if (wantHudMarkers && frame.syncHudMarkers) {
+                frame.hudSynced = ReprojectFloatingQuestMarkers(movie, hudBase, reprojectGuard);
+            }
+
             const auto matchesWorldClip = [&](std::string_view name) {
                 return (wantHudMarkers && IsWorldAttachedHudClipName(name)) ||
                     (wantBtpsCompanion && IsBtpsCompanionHudClipName(name));
@@ -275,18 +601,27 @@ namespace TheosRenderPipeline::WorldAttachedUI
             std::vector<RE::GFxValue> staticClips;
             std::vector<std::pair<std::string, RE::GFxValue>> namedWorldClips;
             std::vector<std::string> worldClipNames;
+            bool sawFloatingInstance = false;
             hudBase.VisitMembers([&](const char* name, const RE::GFxValue& val) {
                 if (!name || !val.IsDisplayObject()) { return; }
                 RE::GFxValue::DisplayInfo info;
                 if (!val.GetDisplayInfo(&info) || !info.GetVisible()) { return; }
                 if (matchesWorldClip(name)) {
                     worldClips.push_back(val);
-                    namedWorldClips.emplace_back(name, val);
                     worldClipNames.emplace_back(name);
+                    if (EqualsIgnoreCase(name, "FloatingQuestMarkerInstance")) {
+                        sawFloatingInstance = true;
+                    }
+                    namedWorldClips.emplace_back(name, val);
                 } else {
                     staticClips.push_back(val);
                 }
             });
+            if (sawFloatingInstance) {
+                std::erase_if(namedWorldClips, [](const auto& entry) {
+                    return EqualsIgnoreCase(entry.first, "FloatingQuestMarker_mc");
+                });
+            }
 
             std::vector<RE::GFxValue> worldRootClips;
             std::vector<RE::GFxValue> staticRootClips;
@@ -408,6 +743,10 @@ namespace TheosRenderPipeline::WorldAttachedUI
                 frame.captured = true;
                 frame.hudSplit = true;
                 frame.routedNames.push_back(std::format("HUD Menu ({} clip{})", totalWorldClips, totalWorldClips == 1 ? "" : "s"));
+            } else {
+                // Pass 1 already hid the world clips; draw only those clips onto the
+                // active native UI target so they are never dropped for this frame.
+                original(self);
             }
         }
 
@@ -474,6 +813,11 @@ namespace TheosRenderPipeline::WorldAttachedUI
         {
             return !ui || ui->IsMenuOpen(RE::MainMenu::MENU_NAME) || ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME);
         }
+    }
+
+    void InstallStartupHooks()
+    {
+        EnsureWorldPtToScreenPt3Hook();
     }
 
     ScopedInterfaceDraw::ScopedInterfaceDraw()

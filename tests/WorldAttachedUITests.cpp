@@ -1,3 +1,4 @@
+#include "FrameGen/FloatingMarkerReprojector.h"
 #include "FrameGen/WorldAttachedUIPolicy.h"
 #include "FrameGen/NativeUIComposition.h"
 #include "FrameGen/WorldUIComposePass.h"
@@ -53,6 +54,7 @@ namespace
 
         Settings s{};
         Check(s.enabled, "world-attached UI defaults on");
+        Check(s.syncHudMarkersEveryFrame, "per-frame HUD marker sync defaults on");
         s.enabled = false;
         Check(ClassifyMenu("BTPS Menu", s) == MenuRoute::None, "disabled policy routes nothing");
         Check(ClassifyMenu("HUD Menu", s) == MenuRoute::None, "disabled policy does not split HUD Menu");
@@ -471,11 +473,83 @@ namespace
         Check(!pass.HasTargets() && !pass.HasGuideTargets(), "ResetAfterRetirement releases D3D12 targets");
         CloseHandle(event);
     }
+
+    void TestFloatingMarkerReprojection()
+    {
+        using namespace WorldAttachedUI;
+
+        // 32:9 ultrawide stage rect (-640, 0, 1920, 720) with HUDMovieBaseInstance offset.
+        StageTransform xform{};
+        xform.rectLeft = -640.0;
+        xform.rectTop = 0.0;
+        xform.stageW = 2560.0;
+        xform.stageH = 720.0;
+        xform.originX = 640.0;
+        xform.originY = 479.0;
+        xform.scaleX = 1.0;
+        xform.scaleY = 1.0;
+
+        // Marker at local (-22.4, -321.75) -> stage (617.6, 157.25) -> UV (0.49125, 0.21840)
+        // NiCamera yOut = 1 - v = 0.78160
+        double u = 0.0, v = 0.0;
+        Check(StageLocalToUV(-22.4, -321.75, xform, u, v), "StageLocalToUV succeeds");
+        Check(std::abs(u - 0.49125) < 1e-4 && std::abs(v - (157.25 / 720.0)) < 1e-4, "StageLocalToUV matches ultrawide stage");
+
+        std::vector<ScreenProjection> projections = {
+            ScreenProjection{Vec3{10.0f, 20.0f, 30.0f}, 0.01f, 0.50f, 0.90f, true}, // edge-clamped, should be ignored
+            ScreenProjection{Vec3{100.0f, 200.0f, 300.0f}, 0.49125f, 0.78160f, 0.95f, true}, // matching interior marker
+            ScreenProjection{Vec3{400.0f, 500.0f, 600.0f}, 0.50f, 0.50f, -0.2f, true}, // behind camera, should be ignored
+        };
+        std::vector<bool> used(projections.size(), false);
+        const int idx = MatchProjectionForTarget(u, v, projections, used);
+        Check(idx == 1, "matches interior projection and ignores edge/behind-camera entries");
+        Check(MatchProjectionForTarget(u, v, projections, used) == -1, "already-used projection is not double-matched");
+
+        CapturedTarget target{};
+        target.name = "target0";
+        target.worldPos = projections[1].worldPos;
+        target.sxAdv = projections[1].sx;
+        target.syAdv = projections[1].sy;
+        target.szAdv = projections[1].sz;
+        target.localXAdv = -22.4;
+        target.localYAdv = -321.75;
+
+        // Camera pans right: projected x decreases by -0.0022266 (-5.70 stage px), y decreases by 0.005 (+3.60 stage px in flipped Y).
+        double newX = 0.0, newY = 0.0;
+        Check(ComputeReprojectedLocalPosition(target, xform, target.sxAdv - 0.0022265625f, target.syAdv - 0.005f, 0.95f, newX, newY),
+            "reprojects delta accurately");
+        Check(std::abs(newX - (-28.10)) < 1e-2, "X delta shifts left by 5.70 stage px");
+        Check(std::abs(newY - (-318.15)) < 1e-2, "Y delta respects NiCamera bottom-up -> Scaleform top-down flip");
+
+        // Behind camera returns BehindCamera (so PostDisplay temporarily hides the clip instead of leaving it stale).
+        Check(!ComputeReprojectedLocalPosition(target, xform, 0.5f, 0.5f, -0.1f, newX, newY), "rejects behind-camera sz <= 0");
+        Check(EvaluateReprojectedLocalPosition(target, xform, true, 0.5f, 0.5f, -0.1f, newX, newY) == ReprojectResult::BehindCamera,
+            "negative sz classifies as BehindCamera");
+        Check(EvaluateReprojectedLocalPosition(target, xform, false, 0.0f, 0.0f, 0.0f, newX, newY) == ReprojectResult::BehindCamera,
+            "failed projection with zero sz classifies as BehindCamera");
+        // Failed projection with valid positive sz (slightly off-screen) clamps instead of hiding.
+        Check(EvaluateReprojectedLocalPosition(target, xform, false, target.sxAdv - 0.01f, target.syAdv, 0.95f, newX, newY) == ReprojectResult::Repositioned,
+            "off-screen positive sz still repositions and clamps");
+        // Discontinuous teleport rejected as Unchanged.
+        Check(EvaluateReprojectedLocalPosition(target, xform, true, 0.99f, 0.5f, 0.95f, newX, newY) == ReprojectResult::Unchanged,
+            "rejects wild single-frame teleport as Unchanged");
+
+        // Safe-rect clamping preserves margin.
+        CapturedTarget nearEdge = target;
+        nearEdge.sxAdv = 0.95f;
+        nearEdge.localXAdv = (xform.rectLeft + 0.95 * xform.stageW) - xform.originX;
+        Check(ComputeReprojectedLocalPosition(nearEdge, xform, 1.05f, nearEdge.syAdv, 0.95f, newX, newY),
+            "clamps marker moving past right border");
+        const double clampedStageX = xform.originX + newX * xform.scaleX;
+        Check(std::abs(clampedStageX - (xform.rectLeft + xform.stageW - 35.0)) < 1e-4,
+            "right border clamped to safe margin 35 px");
+    }
 }
 
 int main()
 {
     TestPolicyClassification();
+    TestFloatingMarkerReprojection();
     TestD3D11NativeUICompositionWithWorldUI();
     TestD3D12WorldUIComposePass();
     if (g_failures == 0) {

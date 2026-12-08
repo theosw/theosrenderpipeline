@@ -186,7 +186,7 @@ void OverlayUI::DrawLabGenerationControls(const FrameView& view)
                 {
                     ImGui::Indent(16.0f);
                     bool syncEveryFrame = snapshot.settings.syncHudMarkersEveryFrame;
-                    if (ImGui::Checkbox(TR("Sync HUD markers every frame (bypass 24 FPS HUD / 1-frame lag)"), &syncEveryFrame))
+                    if (ImGui::Checkbox(TR("Sync HUD markers every frame (reproject to current camera)"), &syncEveryFrame))
                         worldUI.SetSyncHudMarkersEveryFrame(syncEveryFrame);
                     ImGui::Unindent(16.0f);
                 }

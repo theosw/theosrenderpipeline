@@ -669,7 +669,9 @@ namespace TheosRenderPipeline::SourceDLSSG
 		if (a_ui && !EnsureGuide(a_ui, ui_)) { return false; }
 		uiSource_ = a_ui;
 		worldUISource_.Reset();
-		worldUIMotion_.clear();
+		// Do not clear worldUIMotion_ here: on ENB UI-handoff frames PrepareFrame()
+		// runs at Present after ScopedInterfaceDraw already recorded this frame's
+		// icon motion entries. Present() and Reset() own clearing it after use.
 		frameConstants_ = a_constants;
 		cameraAvailable_ = true;
 		// NR before upscaling consumes only the world frame. Its early evaluation
