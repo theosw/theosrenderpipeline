@@ -553,6 +553,24 @@ namespace TheosRenderPipeline::SourceDLSSG
 		return index < work_.size() ? work_[index].slot : kCommandSlots;
 	}
 
+	LaneFenceSnapshot Interop::SnapshotLane(Work a_work) const
+	{
+		LaneFenceSnapshot snapshot;
+		snapshot.work = a_work;
+		const auto index = static_cast<std::size_t>(a_work);
+		if (index >= work_.size()) { return snapshot; }
+		const auto& work = work_[index];
+		snapshot.slot = work.slot;
+		snapshot.value = work.value;
+		snapshot.submitted = work.submitted;
+		snapshot.recording = work.recording;
+		if (work.fence12) {
+			snapshot.completed = work.fence12->GetCompletedValue();
+			snapshot.available = true;
+		}
+		return snapshot;
+	}
+
 	HRESULT Interop::RecordCopy(ID3D12GraphicsCommandList* a_list,
 		ID3D12Resource* a_source, ID3D12Resource* a_destination)
 	{

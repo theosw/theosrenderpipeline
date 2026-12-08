@@ -25,6 +25,7 @@
 #include "../StartupHints.h"
 #include <d3dcompiler.h>
 #include <chrono>
+#include <limits>
 #include <thread>
 #if !defined(TRP_NO_NEURAL_RENDERING)
 #include "NeuralRenderingFeatureSession.h"
@@ -42,6 +43,16 @@ namespace TheosRenderPipeline::SourceDLSSG
 			L"nvngx_dlssg.dll", L"sl.common.dll", L"sl.dlss_g.dll",
 			L"sl.interposer.dll", L"sl.pcl.dll", L"sl.reflex.dll"
 		};
+
+		bool IsWindowFocused(HWND a_window)
+		{
+			if (!a_window || !::IsWindow(a_window)) { return true; }
+			if (::IsIconic(a_window)) { return false; }
+			const HWND foreground = ::GetForegroundWindow();
+			if (!foreground) { return false; }
+			return foreground == a_window || ::IsChild(a_window, foreground) ||
+				::GetWindow(foreground, GW_OWNER) == a_window;
+		}
 	}
 	using Microsoft::WRL::ComPtr;
 	void Backend::ConfigurePreset(DlssgPreset a_preset)
@@ -876,10 +887,71 @@ namespace TheosRenderPipeline::SourceDLSSG
 				submission.autoMetering, submission.autoRequiredOff, static_cast<unsigned>(result));
 		}
 	}
+	void Backend::LogPresentGapFences(double a_gapMs, bool a_focused) const
+	{
+		auto formatCompleted = [](bool available, std::uint64_t completed) -> std::string {
+			if (!available) { return "unavailable"; }
+			if (completed == (std::numeric_limits<std::uint64_t>::max)()) { return "removed"; }
+			return std::to_string(completed);
+		};
+		auto formatLane = [&](Work work) {
+			const auto s = interop_.SnapshotLane(work);
+			return std::format("val={} completed={} slot={} sub=[{},{},{}] rec={}",
+				s.value, formatCompleted(s.available, s.completed), s.slot,
+				s.submitted[0], s.submitted[1], s.submitted[2], s.recording);
+		};
+		bool inputFenceAvailable = false;
+		std::uint64_t inputFenceTarget = 0;
+		std::uint64_t inputFenceCompleted = 0;
+		if (!startupTransport_ && !nativePresenterFallback_ && provider_ == FrameGenerationProvider::NVIDIA &&
+			nvidiaSessionStarted_ && !nvidiaNeedsPresent_) {
+			const auto& snap = session_.Snapshot();
+			if (snap.stage != SessionStage::Stopped && snap.stage != SessionStage::Faulted &&
+				snap.state.inputsProcessingCompletionFence) {
+				inputFenceAvailable = true;
+				inputFenceTarget = snap.state.lastPresentInputsProcessingCompletionFenceValue;
+				inputFenceCompleted = static_cast<ID3D12Fence*>(snap.state.inputsProcessingCompletionFence)->GetCompletedValue();
+			}
+		}
+		logger::info("[PresentGap] gapMs={:.1f} focused={} provider={} generationActive={} multiplier={} upscaling={{{}}} frameGen={{{}}} swapchain={{{}}} inputFence={{available={} target={} completed={}}}",
+			a_gapMs, a_focused, ProviderName(provider_), GenerationActive(), EffectiveMultiplier(),
+			formatLane(Work::Upscaling), formatLane(Work::FrameGeneration), formatLane(Work::SwapChain),
+			inputFenceAvailable, inputFenceTarget, formatCompleted(inputFenceAvailable, inputFenceCompleted));
+	}
 	HRESULT Backend::BeforePresent(ID3D12Resource* a_source, ID3D12Resource* a_destination, DXGI_COLOR_SPACE_TYPE a_colorSpace)
 	{
 		if (!Ready()) { return FAILED(fault_) ? fault_ : E_UNEXPECTED; }
 		FinishScreenshot();
+		const auto frameStart = std::chrono::steady_clock::now();
+		const double frameInterval = lastHostFrame_ == std::chrono::steady_clock::time_point{} ? 0.0 :
+			std::chrono::duration<double, std::milli>(frameStart - lastHostFrame_).count();
+		lastHostFrame_ = frameStart;
+		const bool windowFocused = IsWindowFocused(window_);
+		const auto focusDecision = focusResumeGuard_.Observe(windowFocused, frameInterval);
+		if (focusDecision.logGapDiagnostics) {
+			LogPresentGapFences(frameInterval, windowFocused);
+		}
+		if (focusDecision.drainRequested || (focusDecision.stateChanged && focusDecision.suspendedForFocus)) {
+			anr_.AdvanceTransitionEpoch();
+		}
+		if (focusDecision.drainRequested) {
+			if (!Check(interop_.SignalD3D11(Work::SwapChain), "D3D11 flush before focus/gap resume") ||
+				!Check(interop_.Drain(), "drain host queues on focus/gap resume")) { return fault_; }
+		}
+		if (focusDecision.stateChanged) {
+			if (focusDecision.suspendedForFocus) {
+				logger::info("[SourceDLSSG] window unfocused; generated presentation suspended");
+			} else if (focusDecision.resumedFromFocus) {
+				logger::info("[SourceDLSSG] window focus regained; host queues drained and waiting for {} real presents before generation resumes",
+					FocusResumeGuard::kWarmupPresents);
+			} else if (focusDecision.resumedFromOcclusion) {
+				logger::info("[SourceDLSSG] swapchain occlusion ended; host queues drained and waiting for {} real presents before generation resumes",
+					FocusResumeGuard::kWarmupPresents);
+			} else if (focusDecision.suspendedForGap) {
+				logger::info("[SourceDLSSG] Present gap of {:.2f}s; host queues drained and waiting for {} real presents before generation resumes",
+					frameInterval / 1000.0, FocusResumeGuard::kWarmupPresents);
+			}
+		}
 		auto& timer = interop_.Timer();
 		timer.SetEnabled(PerformanceTuning::GetSingleton()->TimingEnabled());
 		if (!timerReported_ && timer.Availability() != S_FALSE) {
@@ -1083,19 +1155,17 @@ namespace TheosRenderPipeline::SourceDLSSG
 		}
 		const bool transitionBlocked = TransitionBlocked();
 		const auto transitionWarmup = transitionWarmupPresents_.load(std::memory_order_acquire);
+		const bool focusResumeAllowed = focusDecision.allowGeneration;
 		// XeFG starts generating only once frames have settled after a new
-		// presenter or transition; see XeFGSettleGate.
-		const auto frameStart = std::chrono::steady_clock::now();
-		const double frameInterval = lastHostFrame_ == std::chrono::steady_clock::time_point{} ? 0.0 :
-			std::chrono::duration<double, std::milli>(frameStart - lastHostFrame_).count();
-		lastHostFrame_ = frameStart;
-		if (transitionBlocked || transitionWarmup != 0) { xefgSettle_.Reset(); }
+		// presenter, menu transition, or focus/gap resume; see XeFGSettleGate.
+		if (transitionBlocked || transitionWarmup != 0 || !focusResumeAllowed) { xefgSettle_.Reset(); }
 		bool xefgSettled = true;
-		if (provider_ == FrameGenerationProvider::XeFG && !transitionBlocked && transitionWarmup == 0 && !xefgSettle_.Settled()) {
+		if (provider_ == FrameGenerationProvider::XeFG && !transitionBlocked && transitionWarmup == 0 && focusResumeAllowed && !xefgSettle_.Settled()) {
 			xefgSettled = xefgSettle_.Observe(frameInterval);
 			if (xefgSettled) { logger::info("[XeFG] frames settled after {} warm-up frames; generation may start", xefgSettle_.Held()); }
 		}
-		const bool generationAllowed = !nativePresenterFallback_ && enabled_ && !transitionBlocked && transitionWarmup == 0 && xefgSettled;
+		const bool generationAllowed = !nativePresenterFallback_ && enabled_ && !transitionBlocked &&
+			transitionWarmup == 0 && focusResumeAllowed && xefgSettled;
 		if (!nativePresenterFallback_ && provider_ == FrameGenerationProvider::XeFG) {
 			// The same premultiplied UI layer DLSS-G recomposes. The HDR targets are
 			// current only when HDR output composed this prepared frame; otherwise
@@ -1339,7 +1409,17 @@ namespace TheosRenderPipeline::SourceDLSSG
 		// Between frames: the next Prepare and BeforePresent both see any new
 		// display state, and the colour space changes before that frame's Present.
 		if (SUCCEEDED(a_result)) { PollDisplayHDR(false); }
-		if (a_result == S_OK) { CountRealPresentForTransition(); }
+		if (a_result == S_OK) {
+			CountRealPresentForTransition();
+			if (focusResumeGuard_.CountRealPresent()) {
+				logger::info("[SourceDLSSG] focus/gap warm-up complete; generation may resume on the next frame");
+			}
+		} else if (a_result == DXGI_STATUS_OCCLUDED) {
+			if (focusResumeGuard_.OnOccluded()) {
+				anr_.AdvanceTransitionEpoch();
+				logger::info("[SourceDLSSG] swapchain occluded; generated presentation suspended");
+			}
+		}
 		const auto& state = session_.Snapshot();
 		{
 			// Frame generation's cost depends on these. A change restarts the
@@ -1477,6 +1557,8 @@ namespace TheosRenderPipeline::SourceDLSSG
 	bool Backend::Quiesce(RetirementPurpose purpose)
 	{
 		xefgModelBeat_.Reset(); xefgBeatPaced_ = false;
+		lastHostFrame_ = {};
+		focusResumeGuard_.Reset();
 		enabled_ = false;
 		ResetPresentationFeedback();
 		if (FAILED(fault_)) { return false; } // Never destroy a failed, unsubmitted NR recording.

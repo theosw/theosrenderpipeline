@@ -68,6 +68,17 @@ namespace TheosRenderPipeline::SourceDLSSG
 		const void* inputFenceOwner{};
 	};
 
+	struct LaneFenceSnapshot
+	{
+		Work work{ Work::Count };
+		std::size_t slot{};
+		std::uint64_t value{};
+		std::uint64_t completed{};
+		std::array<std::uint64_t, kCommandSlots> submitted{};
+		bool available{};
+		bool recording{};
+	};
+
 	// Snapshot of the interop operation that produced the first fault. The wait
 	// is the retirement wait's own record, not a second measurement of it.
 	struct InteropFailureDiagnostics
@@ -147,6 +158,8 @@ namespace TheosRenderPipeline::SourceDLSSG
 			return index < work_.size() ? work_[index].fence12.Get() : nullptr;
 		}
 		std::size_t CurrentSlot(Work a_work) const;
+		// Read-only fence snapshot for gap diagnostics; never mutates fault state.
+		LaneFenceSnapshot SnapshotLane(Work a_work) const;
 		// Every list from Begin to Submit is timed when the timer is enabled.
 		D3D12StageTimer& Timer() { return timer_; }
 		// Pass marks for the list a_work is recording; inert when not timed.

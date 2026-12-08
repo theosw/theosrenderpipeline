@@ -297,6 +297,15 @@ int main(int argc, char** argv)
         Check(split.Begin(Work::Upscaling,&list,nullptr,true), "reuse retired split slot");
         Check(split.Submit(Work::Upscaling), "submit a model-skipped frame without split");
         Check(split.Drain(), "retire model-skipped frame");
+        const auto snap = split.SnapshotLane(Work::Upscaling);
+        Require(snap.available && snap.work == Work::Upscaling && !snap.recording &&
+            snap.value == split.LastValue(Work::Upscaling) && snap.completed == snap.value &&
+            snap.slot == split.CurrentSlot(Work::Upscaling),
+            "SnapshotLane reports exact retired lane fence state");
+        const auto invalid = split.SnapshotLane(Work::Count);
+        Require(!invalid.available && invalid.value == 0, "SnapshotLane handles out-of-range work cleanly");
+        Interop uninitialized;
+        Require(!uninitialized.SnapshotLane(Work::SwapChain).available, "uninitialized Interop reports unavailable snapshot");
     }
     std::puts("PASS: input fences, retirement, deferred bridge overlap; nonblocking split, external retirement and consumer discard");
     return 0;

@@ -61,6 +61,17 @@ static void Contracts(std::ostringstream& log)
     Require(Contains(log, "reason11Available=false") && Contains(log, "reason12Available=false"), "missing devices are unavailable");
     Require(Contains(log, "retainedInteropFailure=false") && !Contains(log, "retirement wait"), "unobserved interop failure is explicit");
     Require(Contains(log, "DRED not queried: device12Available=false removalObserved=true"), "DRED needs a device");
+    for (const auto& [code, name] : std::vector<std::pair<HRESULT, const char*>>{
+             {static_cast<HRESULT>(0x88760868L), "D3DERR_DEVICELOST"},
+             {static_cast<HRESULT>(0x88760870L), "D3DERR_DEVICEREMOVED"},
+             {static_cast<HRESULT>(0x88760874L), "D3DERR_DEVICEHUNG"}}) {
+        const auto start = log.str().size();
+        Require(diagnostic.Report(code, "legacy D3D11 fence signal", 15255, nullptr, nullptr, {}),
+            "legacy D3D9-facility device-loss HRESULT reports");
+        const auto entry = log.str().substr(start);
+        Require(entry.find(name) != std::string::npos && entry.find("(other)") == std::string::npos,
+            "legacy D3D9-facility device-loss HRESULT names its reason instead of (other)");
+    }
 
     // A stalled retirement is not a removal, but the interop retained it.
     InteropFailureDiagnostics stalled;
@@ -179,6 +190,10 @@ static void Routing(std::ostringstream& log)
         "a wait or readiness failure of a copy that waits on the GPU stays a fault");
     Require(RouteGuideCopy(removed, S_OK, true) == Fault && RouteGuideCopy(hung, S_OK, false) == Fault,
         "a device-loss result stays a fault");
+    Require(RouteGuideCopy(static_cast<HRESULT>(0x88760868L), S_OK, true) == Fault &&
+        RouteGuideCopy(static_cast<HRESULT>(0x88760870L), S_OK, true) == Fault &&
+        RouteGuideCopy(static_cast<HRESULT>(0x88760874L), S_OK, true) == Fault,
+        "legacy D3D9-facility device-loss HRESULTs stay faults");
     Require(RouteGuideCopy(E_INVALIDARG, removed, true) == Fault && RouteGuideCopy(E_INVALIDARG, hung, false) == Fault,
         "a refusal on a removed device stays a fault");
     Require(RouteGuideCopy(S_OK, removed, true) == Copied, "a copy that succeeded is not re-judged here");
