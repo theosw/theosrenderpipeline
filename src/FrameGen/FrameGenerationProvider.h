@@ -23,11 +23,11 @@ namespace TheosRenderPipeline
     }
     // The packaged NVIDIA default (0), including old user INIs, must continue
     // to select XeFG on GTX 10. Only the new saved choice opts into direct NGX.
-    constexpr FrameGenerationProvider ConfiguredPresenter(FrameGenerationProvider preference, bool pascal)
+    constexpr FrameGenerationProvider ConfiguredPresenter(FrameGenerationProvider preference, bool pascalAvailable)
     {
         using P = FrameGenerationProvider;
-        if (preference == P::Pascal) { return pascal ? P::NVIDIA : P::XeFG; }
-        if (pascal && preference == P::NVIDIA) { return P::XeFG; }
+        if (preference == P::Pascal) { return pascalAvailable ? P::NVIDIA : P::XeFG; }
+        if (pascalAvailable && preference == P::NVIDIA) { return P::XeFG; }
         return preference;
     }
     struct ProviderStartup {
