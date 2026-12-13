@@ -25,8 +25,8 @@ Completion does not establish image correctness against the native SM89 referenc
 The Universal renderer uses the package locations and digests in
 [the asset manifest](../../package/DLSSG-CompatibilityAssets.json).
 Stage the private inputs with `stage_pack.py --edition Universal --pack <c15.trpk>
---provider <310.9.1-dll> --output <new-directory>`. Include its two files and
-the NVIDIA notices in the Universal archive. Distribute player packages through Nexus.
+--provider <310.9.1-dll> --notice <NVIDIA-LICENSES.txt> --output <new-directory>`.
+Include all three files in the Universal archive. Distribute player packages through Nexus.
 
 The game only starts the evaluator for an explicit GTX 10 DLSS-G provider
 choice. To collect detailed qualification logs, enable `Trace=1` under
