@@ -60,11 +60,11 @@ RendererSettingsDraft RendererSettingsController::Capture([[maybe_unused]] bool 
             // Present the session choice without changing the loaded/saved defaults.
             settingsDraft.sourceDLSSG.provider = NormalizeProviderRequest(settingsDraft.sourceDLSSG.provider, false);
         }
-    }
-    if (host_.StartupConfigured() && SourceDLSSG::Backend::Get().PascalSwitchSupport()) {
-        const auto requested = SourceDLSSG::Backend::Get().RequestedProvider();
-        settingsDraft.sourceDLSSG.provider = requested == FrameGenerationProvider::NVIDIA ?
-            FrameGenerationProvider::Pascal : requested;
+        if (backend.PascalSwitchSupport() || settingsDraft.sourceDLSSG.provider == FrameGenerationProvider::Pascal) {
+            const auto requested = backend.RequestedProvider();
+            settingsDraft.sourceDLSSG.provider = backend.PascalSwitchSupport() && requested == FrameGenerationProvider::NVIDIA ?
+                FrameGenerationProvider::Pascal : requested;
+        }
     }
     settingsDraft.appearance = Appearance::Runtime::Get().Configuration();
     // An NR request whose runtime is missing stays as saved: the switch can still

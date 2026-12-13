@@ -397,6 +397,9 @@ namespace TheosRenderPipeline::SourceDLSSG
             neuralCapability_.architecture, adapterDesc.DeviceId);
         if (pascalSwitchSupport_) {
             pascalAdmissionReason_ = DlssgPascal::AdmissionReason(adapterDesc.AdapterLuid);
+            if (pascalAdmissionReason_ && RequestedProvider() == FrameGenerationProvider::Pascal) {
+                logger::warn("[DLSSG Pascal] using XeFG: {}", pascalAdmissionReason_);
+            }
         }
 #endif
 		adapterDevice_ = adapterDesc.DeviceId;
@@ -1393,7 +1396,11 @@ namespace TheosRenderPipeline::SourceDLSSG
 #if defined(TRP_DLSSG_PASCAL)
         if (PascalSwitchSupport() && DlssgPascal::TraceEnabled()) {
             unsigned multiplier{};
-            const int requested = DlssgPascal::PollProviderRequest(multiplier);
+            const int preference = DlssgPascal::PollProviderRequest(multiplier);
+            // The original test driver uses presenter IDs. Accept the saved GTX 10
+            // choice too, but never send a settings-only ID to the swapchain.
+            const int requested = preference == static_cast<int>(FrameGenerationProvider::Pascal) ?
+                static_cast<int>(FrameGenerationProvider::NVIDIA) : preference;
             if (multiplier && requested == static_cast<int>(FrameGenerationProvider::NVIDIA)) {
                 auto generation = GenerationConfiguration();
                 generation.generatedFrames = multiplier - 1;
