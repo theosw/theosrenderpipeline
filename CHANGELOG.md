@@ -1,3 +1,10 @@
+# Unreleased
+
+- Universal adds experimental DLSS-G x2, x3 and x4 for GTX 10. XeFG remains
+  the default. Select **DLSS-G (GTX 10, experimental)** under **Frame generation**
+  and apply. Requires 8-bit SDR at 1920×1080 or 2560×1440, HAGS, NVIDIA R580
+  driver 582.78 or newer, and CUDA driver API 12.9 or newer.
+
 # 0.7.8
 
 - Fixed floating quest markers disappearing or lagging by 1 frame under

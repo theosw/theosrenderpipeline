@@ -17,8 +17,10 @@ other GTX 10 cards are untested, please report your results. Use driver 582.78 o
 a newer compatible Pascal (R580) driver. NR stays off by default: select Runtime
 Automatic, enable NR and Apply. Start with one pass before upscaling. There is no
 fixed VRAM minimum, but a live memory check may refuse NR on smaller cards and
-explain why. Standard shows the reason to install Universal. DLSS, DLAA and
-DLSS-G still require RTX hardware; use XeSS and optionally XeFG on Pascal.
+explain why. Standard shows the reason to install Universal. DLSS and DLAA require RTX hardware.
+GTX 10 defaults to XeFG. Universal also offers experimental DLSS-G x2, x3 and
+x4 in 8-bit SDR. Select it under **Frame generation > Provider**, then **Apply**.
+[Requirements and tested limits](package/README.md#gtx-10-dlss-g-experimental).
 
 ## Features
 
@@ -203,8 +205,8 @@ settings. While XeFG is active, Intel XeLL handles latency instead of Reflex.
 On a GPU other than NVIDIA, TRP starts XeFG directly without loading NVIDIA's
 runtimes, with XeSS or with Community Shaders' upscaling (FSR on AMD). There,
 a saved DLSS mode runs as XeSS at the same quality and DLAA as XeSS Native AA
-(`100% | Native`); **Save as default** then stores XeSS. DLSS, DLAA and DLSS-G require NVIDIA RTX hardware. Universal also offers
-experimental sm_61 NR; on NVIDIA, NR works with XeSS.
+(`100% | Native`); **Save as default** then stores XeSS. DLSS and DLAA require NVIDIA RTX hardware. Universal also offers
+experimental sm_61 NR and DLSS-G; on NVIDIA, NR works with XeSS.
 
 XeFG uses Intel's official x2 by default. With the Universal edition the
 multiplier list also offers x3-x6, marked experimental, which patch
