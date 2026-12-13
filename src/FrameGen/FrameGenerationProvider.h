@@ -26,7 +26,10 @@ namespace TheosRenderPipeline
     constexpr FrameGenerationProvider ConfiguredPresenter(FrameGenerationProvider preference, bool pascalAvailable)
     {
         using P = FrameGenerationProvider;
-        if (preference == P::Pascal) { return pascalAvailable ? P::NVIDIA : P::XeFG; }
+        // A GTX 10 choice carried to another card is NVIDIA DLSS-G there, as in
+        // releases that reset the unknown value. Startup and live requests still
+        // select XeFG wherever NVIDIA frame generation is unavailable.
+        if (preference == P::Pascal) { return P::NVIDIA; }
         if (pascalAvailable && preference == P::NVIDIA) { return P::XeFG; }
         return preference;
     }

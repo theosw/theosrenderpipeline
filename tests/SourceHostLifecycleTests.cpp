@@ -121,8 +121,23 @@ int main()
             const auto saved = SourceDLSSG::LoadPreferences(ini);
             Require(saved.provider == P::Pascal && saved.generation.generatedFrames == count &&
                 ConfiguredPresenter(saved.provider, true) == P::NVIDIA &&
-                ConfiguredPresenter(saved.provider, false) == P::XeFG, "explicit GTX 10 choice and multiplier round trip");
+                ConfiguredPresenter(saved.provider, false) == P::NVIDIA, "explicit GTX 10 choice and multiplier round trip");
         }
+        // An INI saved on GTX 10 must behave like the NVIDIA default elsewhere.
+        for (const bool directStartup : {false, true}) {
+            const auto carried = ConfiguredPresenter(P::Pascal, false);
+            const auto rtx = SelectProviderStartup(directStartup, true, carried);
+            const auto ordinary = SelectProviderStartup(directStartup, true, P::NVIDIA);
+            Require(rtx.requested == P::NVIDIA && rtx.presenter == P::NVIDIA &&
+                rtx.requested == ordinary.requested && rtx.presenter == ordinary.presenter,
+                "a GTX 10 choice on an RTX card starts and stays on NVIDIA DLSS-G");
+            const auto unavailable = SelectProviderStartup(directStartup, false, carried);
+            Require(unavailable.requested == P::XeFG && unavailable.presenter == P::XeFG,
+                "a GTX 10 choice without NVIDIA frame generation uses XeFG");
+        }
+        const auto refused = SelectProviderStartup(true, false, ConfiguredPresenter(P::Pascal, true));
+        Require(refused.requested == P::XeFG && refused.presenter == P::XeFG,
+            "a refused GTX 10 admission still starts XeFG");
         Require(ConfiguredPresenter(P::ANR, true) == P::ANR && ConfiguredPresenter(P::XeFG, true) == P::XeFG &&
             ConfiguredPresenter(P::NVIDIA, false) == P::NVIDIA, "existing provider choices keep their presenter");
     }
