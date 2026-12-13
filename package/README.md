@@ -201,8 +201,10 @@ Ultra Quality fix is retained. Universal includes the RTX 40 MFG unlock.
 
 DLSS/DLAA, frame generation, Neural Rendering and native-resolution UI for Skyrim.
 This package includes the full renderer, configuration and sharpening shader.
-It requires no other Theo's Render Pipeline package. NVIDIA DLLs are supplied
-separately: download the SR/FG files below, and the NR runtime if you want NR.
+It requires no other Theo's Render Pipeline package. Universal includes the
+GTX 10 DLSS-G provider, its compatibility pack and NVIDIA-LICENSES.txt.
+For the other NVIDIA runtimes, download the SR/FG files below and the NR
+runtime if you want NR.
 Alternatively, install Standard first and Universal after it in MO2; Standard
 0.7.8 supplies the complete NVIDIA and Intel runtime bundles, including the
 original NR 310.9.16 and the retained older NR runtime. Universal adds the
@@ -214,11 +216,12 @@ skip the runtime downloads below.
 GTX 10 defaults to XeFG. In **Frame generation > Provider**, select **DLSS-G
 (GTX 10, experimental)**, choose x2, x3 or x4, then **Apply**. Use **Save as
 default** to keep the selection. The provider and multiplier can change while
-playing. HDR output uses real frames. Use 8-bit SDR at 1920×1080 or 2560×1440.
+playing. GTX 10 DLSS-G is unavailable with HDR output. Use 8-bit SDR at
+1920×1080 or 2560×1440.
 x3 and x4 require RGBA8. Enable hardware-accelerated GPU scheduling (HAGS) in
 Windows and restart after enabling it. Requires a physical sm_61 GPU, NVIDIA
 R580 driver 582.78 or newer, CUDA driver API 12.9 or newer and the matching
-Universal runtime files. Research testing used a GTX 1070 Ti. Latency and
+Universal runtime files. Tested on a GTX 1070 Ti. Latency and
 physical display cadence are unmeasured. VSync Off may tear.
 
 ## Install

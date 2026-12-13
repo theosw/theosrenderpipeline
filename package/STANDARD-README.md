@@ -50,8 +50,9 @@ other GTX 10 cards are untested, please report your results. Use driver 582.78 o
 a newer compatible Pascal (R580) driver. NR stays off by default: select Runtime
 Automatic, enable NR and Apply. Start with one pass before upscaling. There is no
 fixed VRAM minimum, but a live memory check may refuse NR on smaller cards and
-explain why. Standard shows the reason to install Universal. DLSS, DLAA and
-DLSS-G still require RTX hardware; use XeSS and optionally XeFG on Pascal.
+explain why. In Standard, DLSS, DLAA and DLSS-G require RTX hardware.
+GTX 10 defaults to XeFG. Universal also offers experimental DLSS-G x2,
+x3 and x4 on GTX 10 with 8-bit SDR output.
 
 Version 0.5.7 adds an experimental option, `ReShadeGameDevice`, that runs
 ReShade on the game's own device, so add-ons work the way they do without TRP

@@ -261,9 +261,9 @@ are supplied separately; this repository contains source, not the NVIDIA runtime
 DLLs. Follow the [Standard installation guide](package/STANDARD-README.md) or
 [Universal installation guide](package/README.md).
 
-Standard includes the SR/FG and NR runtime bundle. Universal adds the compatibility
-paths and can use Standard's runtimes when installed after it in MO2, or separately
-supplied matching runtimes. Both editions retain NR. Enable only one winning
+Standard includes the SR/FG and NR runtime bundle. Universal includes the GTX 10
+DLSS-G provider and compatibility pack. For the remaining runtimes, install
+Universal after Standard in MO2 or supply matching runtimes separately. Both editions retain NR. Enable only one winning
 renderer DLL. NVIDIA modes initialize the NVIDIA host even when interpolation
 is off; XeSS uses the Intel startup path. Standard includes Intel's XeSS, XeFG
 and XeLL runtimes in `Data/SKSE/Plugins/TheosRenderPipeline/Intel`, with Intel's
