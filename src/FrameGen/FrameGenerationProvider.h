@@ -3,15 +3,32 @@
 
 namespace TheosRenderPipeline
 {
-    enum class FrameGenerationProvider : int { NVIDIA = 0, XeFG = 1, ANR = 2 };
+    enum class FrameGenerationProvider : int { NVIDIA = 0, XeFG = 1, ANR = 2, Pascal = 3 };
     constexpr bool ValidProvider(int value)
     {
-        return value == 0 || value == 1 || value == 2;
+        return value >= 0 && value <= static_cast<int>(FrameGenerationProvider::Pascal);
     }
     constexpr const char* ProviderName(FrameGenerationProvider provider)
     {
+        if (provider == FrameGenerationProvider::Pascal) { return "DLSS-G (GTX 10, experimental)"; }
         if (provider == FrameGenerationProvider::ANR) { return "ANR"; }
         return provider == FrameGenerationProvider::XeFG ? "XeFG" : "DLSS-G";
+    }
+    constexpr bool PascalDisplayAdapter(bool nvidia, int architecture, unsigned deviceId)
+    {
+        // PCI IDs only identify the menu row when CUDA cannot query the SM.
+        // Runtime admission always requires the actual rendering LUID and SM.
+        return nvidia && (architecture == 61 || (architecture == 0 &&
+            deviceId >= 0x1B00 && deviceId <= 0x1D16));
+    }
+    // The packaged NVIDIA default (0), including old user INIs, must continue
+    // to select XeFG on GTX 10. Only the new saved choice opts into direct NGX.
+    constexpr FrameGenerationProvider ConfiguredPresenter(FrameGenerationProvider preference, bool pascal)
+    {
+        using P = FrameGenerationProvider;
+        if (preference == P::Pascal) { return pascal ? P::NVIDIA : P::XeFG; }
+        if (pascal && preference == P::NVIDIA) { return P::XeFG; }
+        return preference;
     }
     struct ProviderStartup {
         FrameGenerationProvider requested;

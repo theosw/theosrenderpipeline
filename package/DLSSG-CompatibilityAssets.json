@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "edition": "Universal",
+  "architecture": 61,
+  "sourceManifestSha256": "E4FD4CA51C991C71081807EC8B5CE25410A69C08127F3C46C7E0E4302CCE6702",
+  "path": "SKSE/Plugins/TheosRenderPipeline/NVIDIA/nvngx_dlssg_310.9.1_pascal_c15.trpk",
+  "size": 819260,
+  "sha256": "621DA600DE2421BA6A23C7F5365346768599A8D37992105E78A2CDD8741506F3",
+  "requires": {
+    "path": "SKSE/Plugins/TheosRenderPipeline/NVIDIA/Streamline-RTX20-30/nvngx_dlssg.dll",
+    "size": 7460976,
+    "version": "310.9.1",
+    "sha256": "FF6E90EB78B827927DFF5B4ECC6B1C870C2E9BCA29ED9F48C7D348CC9E170B82"
+  }
+}

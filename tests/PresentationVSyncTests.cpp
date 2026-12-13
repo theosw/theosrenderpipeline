@@ -64,16 +64,19 @@ int main(int argc, char** argv) {
         Require(!XeFGPacing::CanMeter(ready & ~UINT(missing)), "Auto needs every pacing prerequisite");
     std::printf("PASS %u presentation policy cases, probe preservation, live/provider changes\n",cases);
     if (argc==1) return 0;
-    Require(argc==2 && std::strcmp(argv[1],"--gpu")==0,"explicit GPU option");
+    const bool warp = argc == 2 && std::strcmp(argv[1],"--warp")==0;
+    Require(warp || (argc==2 && std::strcmp(argv[1],"--gpu")==0),"explicit GPU or WARP option");
     auto window=CreateWindowExW(0,L"STATIC",L"TRP presentation policy fixture",WS_OVERLAPPEDWINDOW,0,0,400,240,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
     Require(window!=nullptr,"fixture window");ShowWindow(window,SW_SHOWNOACTIVATE);
     ComPtr<IDXGIFactory5> factory;Check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"factory");
     BOOL tearing{};Check(factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,&tearing,sizeof(tearing)),"tearing capability");
-    ComPtr<ID3D12Device> device;Check(D3D12CreateDevice(nullptr,D3D_FEATURE_LEVEL_11_0,IID_PPV_ARGS(&device)),"hardware device");
+    ComPtr<IDXGIAdapter> adapter;
+    if (warp) Check(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)),"WARP adapter");
+    ComPtr<ID3D12Device> device;Check(D3D12CreateDevice(adapter.Get(),D3D_FEATURE_LEVEL_11_0,IID_PPV_ARGS(&device)),"fixture device");
     ComPtr<ID3D12CommandQueue> queue;D3D12_COMMAND_QUEUE_DESC q{};Check(device->CreateCommandQueue(&q,IID_PPV_ARGS(&queue)),"queue");
     DXGI_SWAP_CHAIN_DESC1 desc{};desc.Width=400;desc.Height=240;desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;desc.SampleDesc.Count=1;
     desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;desc.BufferCount=2;desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    desc.Flags=tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+    desc.Flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | (tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
     ComPtr<IDXGISwapChain1> chain;Check(factory->CreateSwapChainForHwnd(queue.Get(),window,&desc,nullptr,nullptr,&chain),"native flip chain");
     for (bool present1 : {false,true}) for (auto mode : {VSyncMode::Auto,VSyncMode::On,VSyncMode::Off,VSyncMode::Auto}) {
         BOOL fullscreen=TRUE;Check(chain->GetFullscreenState(&fullscreen,nullptr),"fullscreen query");
@@ -92,6 +95,10 @@ int main(int argc, char** argv) {
     auto mismatch = desc; ++mismatch.Width;
     Require(observed->CreateSwapChainForHwnd(queue.Get(),window,&mismatch,nullptr,nullptr,&reused) == E_INVALIDARG && !reused,
         "a different allocation cannot reuse a native HWND owner");
+    mismatch = desc;
+    mismatch.Flags ^= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    Require(observed->CreateSwapChainForHwnd(queue.Get(),window,&mismatch,nullptr,nullptr,&reused)==E_INVALIDARG &&
+        !reused,"incompatible waitable object must be rejected before rebind");
     desc.BufferCount = 3;
     Check(observed->CreateSwapChainForHwnd(queue.Get(),window,&desc,nullptr,nullptr,&reused), "reuse retired native chain on presenting queue");
     ComPtr<IUnknown> oldIdentity, newIdentity;
@@ -100,7 +107,7 @@ int main(int argc, char** argv) {
     oldIdentity.Reset(); newIdentity.Reset(); reused.Reset();
     Check(PresenterFactory::NativeFallbackAfterRetirement(chain.Get(),queue.Get()), "native fallback restores host queue and two buffers");
     DXGI_SWAP_CHAIN_DESC fallbackDesc{}; Check(chain->GetDesc(&fallbackDesc), "fallback description");
-    Require(fallbackDesc.BufferCount == 2, "native fallback preserves facade buffer contract");
+    Require(fallbackDesc.BufferCount == 2 && fallbackDesc.Flags == desc.Flags, "native fallback preserves facade buffer contract");
     Check(chain->Present(0,0), "rebound native fallback presents");
     Check(queue->Signal(fence.Get(),2), "retire rebound fixture");
     event=CreateEventW(nullptr,FALSE,FALSE,nullptr);

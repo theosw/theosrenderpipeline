@@ -105,6 +105,27 @@ int main()
     Require(NormalizeProviderRequest(FrameGenerationProvider::NVIDIA, true) == FrameGenerationProvider::NVIDIA &&
         NormalizeProviderRequest(FrameGenerationProvider::XeFG, true) == FrameGenerationProvider::XeFG,
         "available NVIDIA keeps both live provider choices");
+    {
+        using P = FrameGenerationProvider;
+        CSimpleIniA ini;
+        auto preferences = SourceDLSSG::LoadPreferences(ini);
+        Require(ConfiguredPresenter(preferences.provider, true) == P::XeFG, "fresh GTX 10 defaults to XeFG");
+        preferences.provider = P::NVIDIA;
+        SourceDLSSG::StorePreferences(ini, preferences);
+        Require(ConfiguredPresenter(SourceDLSSG::LoadPreferences(ini).provider, true) == P::XeFG,
+            "legacy saved NVIDIA does not opt GTX 10 into the experimental presenter");
+        preferences.provider = P::Pascal;
+        for (unsigned count = 1; count <= 3; ++count) {
+            preferences.generation.generatedFrames = count;
+            SourceDLSSG::StorePreferences(ini, preferences);
+            const auto saved = SourceDLSSG::LoadPreferences(ini);
+            Require(saved.provider == P::Pascal && saved.generation.generatedFrames == count &&
+                ConfiguredPresenter(saved.provider, true) == P::NVIDIA &&
+                ConfiguredPresenter(saved.provider, false) == P::XeFG, "explicit GTX 10 choice and multiplier round trip");
+        }
+        Require(ConfiguredPresenter(P::ANR, true) == P::ANR && ConfiguredPresenter(P::XeFG, true) == P::XeFG &&
+            ConfiguredPresenter(P::NVIDIA, false) == P::NVIDIA, "existing provider choices keep their presenter");
+    }
     Require(ValidProvider(static_cast<int>(FrameGenerationProvider::ANR)), "ANR is admitted as a live provider");
     Require(NormalizeProviderRequest(FrameGenerationProvider::ANR, true) == FrameGenerationProvider::ANR &&
         NormalizeProviderRequest(FrameGenerationProvider::ANR, false) == FrameGenerationProvider::ANR,

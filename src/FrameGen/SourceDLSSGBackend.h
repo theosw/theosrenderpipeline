@@ -4,6 +4,9 @@
 #include "NeuralAdmission.h"
 #include "NeuralRecovery.h"
 #include "XeFGModelBeat.h"
+#if defined(TRP_DLSSG_PASCAL)
+#include "DlssgPascalPacing.h"
+#endif
 #include <chrono>
 #include "SourceRetirementPolicy.h"
 #include "PresentationVSync.h"
@@ -59,7 +62,14 @@ namespace TheosRenderPipeline::SourceDLSSG
 	{
 	public:
 		static Backend& Get();
-		void RequestProvider(FrameGenerationProvider provider) {
+        void RequestConfiguredProvider(FrameGenerationProvider provider) {
+            if (!providerCapabilitiesKnown_) {
+                requestedProvider_.store(provider);
+                return;
+            }
+            RequestProvider(ConfiguredPresenter(provider, PascalSwitchSupport()));
+        }
+        void RequestProvider(FrameGenerationProvider provider) {
 			if (ValidProvider(static_cast<int>(provider))) {
 				requestedProvider_.store(nativePresenterFallback_ ? provider_ :
 					NormalizeProviderRequest(provider, !providerCapabilitiesKnown_ || NvidiaFrameGenerationAvailable()));
@@ -126,17 +136,19 @@ namespace TheosRenderPipeline::SourceDLSSG
 		const std::string& ProviderStatus() const { return guideRefusal_.empty() ? providerStatus_ : guideRefusal_; }
 		bool GenerationActive() const
 		{
+			if (NativePascalPresenter()) { return nativePascalGenerated_; }
 			if (UsesANR()) { return Ready() && anr_.Generating(); }
 			return Ready() && !startupTransport_ && !nativePresenterFallback_ && !presenterReplacement_.Pending() &&
 				(provider_ == FrameGenerationProvider::XeFG ? xefg_.Snapshot().enabled : session_.Snapshot().GenerationActive());
 		}
 		unsigned EffectiveMultiplier() const
 		{
+			if (NativePascalPresenter()) { return nativePascalGenerated_ ? nativePascalCount_ + 1 : 1; }
 			if (UsesANR()) { return anr_.EffectiveMultiplier(); }
 			return startupTransport_ || nativePresenterFallback_ ? 1 : provider_ == FrameGenerationProvider::XeFG ?
 				xefg_.Snapshot().generatedFrames + 1 : session_.Snapshot().options.numFramesToGenerate + 1;
 		}
-		std::uint32_t FrameIndex() const { return startupTransport_ ? transportFrame_ : nativePresenterFallback_ || UsesANR() || presenterReplacement_.Pending() ? replacementFrame_ : provider_ == FrameGenerationProvider::XeFG ? xefg_.Snapshot().frameId : nvidiaNeedsPresent_ ? xefg_.Snapshot().frameId + 1 : session_.Snapshot().frameIndex; }
+		std::uint32_t FrameIndex() const { return startupTransport_ ? transportFrame_ : NativePascalPresenter() ? nativePascalFrame_ : nativePresenterFallback_ || UsesANR() || presenterReplacement_.Pending() ? replacementFrame_ : provider_ == FrameGenerationProvider::XeFG ? xefg_.Snapshot().frameId : nvidiaNeedsPresent_ ? xefg_.Snapshot().frameId + 1 : session_.Snapshot().frameIndex; }
 		bool ApplyProviderSwitch(SwapChain& wrapper);
 		bool PresenterRecoveryPending() const { return presenterReplacement_.Pending(); }
 		// A live switch to NVIDIA would be refused: NR initialized NGX before
@@ -315,7 +327,31 @@ namespace TheosRenderPipeline::SourceDLSSG
             return NvidiaAdapter() && !pascalResearch_;
 #endif
         }
-		bool NvidiaFrameGenerationAvailable() const { return NvidiaFeaturesAvailable() && !FrameGenerationUnsupportedReported(); }
+		bool NvidiaFrameGenerationAvailable() const { return (PascalSwitchSupport() && !pascalAdmissionReason_) || (NvidiaFeaturesAvailable() && !FrameGenerationUnsupportedReported()); }
+        bool PascalSwitchSupport() const {
+#if defined(TRP_DLSSG_PASCAL)
+            return pascalSwitchSupport_;
+#else
+            return false;
+#endif
+        }
+        const char* PascalSwitchLocked() const;
+        const char* PascalXeFGUnavailable() const;
+        const char* PascalSwitchUnavailable() const;
+#if defined(TRP_DLSSG_PASCAL)
+        bool StartPascalPresenter();
+        void CancelPascalOutputs();
+#endif
+        void ObserveFocusPresent(HRESULT result);
+        unsigned PascalMaximumGeneratedFrames(const char*& reason) const;
+        bool NativePascalPresenter() const {
+#if defined(TRP_DLSSG_PASCAL)
+            return nativePascalPresenter_;
+#else
+            return false;
+#endif
+        }
+        void PaceNativePascalOutput();
 		bool PascalResearchActive() const { return pascalResearch_; }
 		bool AmdAdapter() const { return adapterVendor_ == 0x1002; }
 		HRESULT BeforePresent(ID3D12Resource* a_source, ID3D12Resource* a_destination, DXGI_COLOR_SPACE_TYPE a_colorSpace);
@@ -334,7 +370,24 @@ namespace TheosRenderPipeline::SourceDLSSG
 		bool startupTransport_{}, presenterAttempted_{};
 		std::uint32_t transportFrame_{};
 		std::string startupFailure_;
-		bool pascalResearch_{};
+        bool pascalResearch_{};
+        // Research owner stays resident; the active transport follows the ordinary provider request.
+        bool pascalSwitchSupport_{};
+        const char* pascalAdmissionReason_{};
+        std::atomic_bool pascalSDRColorSpace_{true};
+        std::string pascalXeFGRefusal_;
+        bool nativePascalPresenter_{}, nativePascalPrepared_{}, nativePascalGenerated_{}, nativePascalLayers_{};
+        unsigned nativePascalCount_{1};
+        std::uint64_t nativePascalEpoch_{};
+        std::uint32_t nativePascalFrame_{};
+        std::chrono::steady_clock::time_point nativePascalRelease_{};
+#if defined(TRP_DLSSG_PASCAL)
+        DlssgPascal::PacedPresent nativePascalPresent_;
+        Interop nativePascalOutputInterop_;
+        Microsoft::WRL::ComPtr<ID3D12CommandQueue> nativePascalPresentQueue_;
+        Microsoft::WRL::ComPtr<ID3D12Fence> nativePascalCopyFence_, nativePascalPresentFence_;
+        std::uint64_t nativePascalCopySerial_{}, nativePascalPresentSerial_{}, nativePascalLastPresent_{};
+#endif
 		bool Load(const std::filesystem::path& a_directory);
 		bool InitializeNvidia(const std::filesystem::path& directory);
 		bool UpgradeNvidiaFactory();

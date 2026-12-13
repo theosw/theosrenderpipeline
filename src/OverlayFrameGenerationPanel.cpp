@@ -33,22 +33,25 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
         const bool anr = view.provider == TheosRenderPipeline::FrameGenerationProvider::ANR;
         const bool editIntel = settingsDraft.sourceDLSSG.provider == TheosRenderPipeline::FrameGenerationProvider::XeFG;
         const bool editANR = settingsDraft.sourceDLSSG.provider == TheosRenderPipeline::FrameGenerationProvider::ANR;
+        const bool editPascal = !editANR && !editIntel && view.pascalSwitchSupport;
+        const bool isPascal = view.nativePascalPresenter;
+        const bool nvidiaSelectable = view.nvidiaFrameGeneration && view.pascalSwitchUnavailable.empty();
         const auto& unlock = view.mfg;
         // NVIDIA's limits are known only once DLSS-G has run and answered a state
         // query; before that, leave the list open and let the runtime limit it.
-        const bool nvidiaReported = !intel && !anr && sourceState.stateQueries > 0;
+        const bool nvidiaReported = !isPascal && !intel && !anr && sourceState.stateQueries > 0;
         // A running XeFG presenter that already tried x3-x6 (experimental MFG or the
         // tensor model) knows its limit. Before that try, x3+ is what requests it,
         // and a pending tensor switch makes a new presenter, so the list stays open.
         const bool intelLimitKnown = editIntel && intel && view.xefg.experimentalMFG &&
             settingsDraft.sourceDLSSG.xefgTensorCores == view.xefgTensorRequested;
         // Standard offers Intel's official x2 only; the x3-x6 unlock is in Universal.
-        const auto usableMaximum = editANR ? 5u : editIntel ? (!view.xefgUnlockAvailable ? 1u : intelLimitKnown ?
+        const auto usableMaximum = editPascal ? view.pascalMaximumGeneratedFrames : editANR ? 5u : editIntel ? (!view.xefgUnlockAvailable ? 1u : intelLimitKnown ?
             (std::max)(1u, view.xefg.maxGeneratedFrames) : TheosRenderPipeline::XeFGMaxGeneratedFrames) :
             !nvidiaReported ? 5u :
             TheosRenderPipeline::SourceDLSSG::MFGContract::Maximum(
             unlock.UsesCompatibilityUnlock(), unlock.Ready(), sourceState.state.numFramesToGenerateMax);
-        const bool supportsDynamic = !editIntel && !editANR && nvidiaReported && TheosRenderPipeline::SourceDLSSG::MFGContract::Dynamic(
+        const bool supportsDynamic = !editPascal && !editIntel && !editANR && nvidiaReported && TheosRenderPipeline::SourceDLSSG::MFGContract::Dynamic(
                                          unlock.UsesCompatibilityUnlock(), unlock.Ready(),
                                          sourceState.state.bIsDynamicMFGSupported == sl::eTrue) &&
                                      sourceState.state.numFramesToGenerateMax > 1;
@@ -60,7 +63,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
         // ---- Status: what is running now.
         const char* intelPath = view.xefg.unlockReady && view.xefg.generatedFrames > 1
             ? TR("Experimental XeFG MFG") : "Intel XeFG x2";  // not translated: product names
-        const char* path = anr                         ? TR("ANR native async")
+        const char* path = isPascal ? TR("DLSS-G (GTX 10, experimental)") : anr                         ? TR("ANR native async")
                            : intel                     ? intelPath
                            : unlock.UsesTuringUnlock() ? TR("Turing MFG (experimental)")
                            : unlock.UsesAmpereUnlock() ? TR("Ampere MFG (experimental)")
@@ -72,7 +75,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
         ImGui::SameLine();
         ImGui::TextDisabled("| %s", path);
         DrawOverrideNotice(view.generationAlertText.c_str());
-        const auto availableMaximum = anr ? 5u : intel ? view.xefg.maxGeneratedFrames : nvidiaReported ? usableMaximum : 0u;
+        const auto availableMaximum = isPascal ? view.pascalMaximumGeneratedFrames : anr ? 5u : intel ? view.xefg.maxGeneratedFrames : nvidiaReported ? usableMaximum : 0u;
         DrawSettingsValue(TR("Multiplier"), (availableMaximum > 1 ? TRF("x{} of x2 to x{}", activeDisplayMultiplier, availableMaximum + 1)
                                          : availableMaximum == 1 ? TRF("x{} (x2 only)", activeDisplayMultiplier)
                                                                  : TRF("x{} | availability waiting", activeDisplayMultiplier)).c_str());
@@ -85,7 +88,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
             if (view.vsyncFailed) ImGui::TextColored(kOchre, "%s", TR("Last presentation request failed."));
         }
         DrawSettingsValue(TR("Latency"),
-            anr ? TR("ANR async pacing")
+            isPascal ? TR("latency/Reflex unmeasured") : anr ? TR("ANR async pacing")
             : intel ? "XeLL (Intel)"  // not translated: product names
             : std::format("Reflex | {}", TheosRenderPipeline::SourceDLSSG::ReflexModeName(sourceState.reflexSubmitted)).c_str());  // not translated: product names
         DrawSettingsValue(TR("Output cap"), anr ? (sourceState.frameLimitRequestedUs
@@ -96,7 +99,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                               ? TRF("{:.1f} FPS", 1000000.0 / sourceState.frameLimitSubmittedUs).c_str()
                               : TR("Off"));
         DrawSettingsValue(TR("UI composition"),
-            anr ? TR("UI layer + HUD-less")
+            isPascal ? TR("Current UI on real and generated frames") : anr ? TR("UI layer + HUD-less")
             : intel ? (!view.uiRecomposition ? TR("Interpolated with the scene") : view.xefg.uiTexture ? TR("UI layer + HUD-less") : TR("Extracted from frame"))
             : !sourceState.uiRecompositionRequested ? TR("Interpolated with the scene")
             : !frameGenerationRuntimeActive ? TR("Recompose requested")
@@ -143,7 +146,9 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                 DrawLabXeFGControls();
             ImGui::TextDisabled("%s", view.xefgUnlockStatus.c_str());
         }
-        if (!view.providerStatus.empty()) { ImGui::TextDisabled("%s", view.providerStatus.c_str()); }
+        if (isPascal) ImGui::TextDisabled("%s", TR("latency/Reflex unmeasured"));
+        else if (!view.providerStatus.empty()) { ImGui::TextDisabled("%s", view.providerStatus.c_str()); }
+        if (!view.pascalSwitchUnavailable.empty()) ImGui::TextWrapped("%s", TR(view.pascalSwitchUnavailable.c_str()));
         if (showDeveloperControls)
             DrawLabGenerationControls(view);
         if (!intel && !anr && unlock.UsesCompatibilityUnlock() && !unlock.Ready())
@@ -186,37 +191,46 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                 const float mark = ImGui::CalcTextSize("!").x + style.ItemSpacing.x;
                 ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - mark);
                 constexpr int providerCount = 3;
-                const char* providers[]{"NVIDIA DLSS-G", TR("Intel XeFG (experimental)"), TR("ANR (experimental)")};  // not translated: product names
-                int provider = std::clamp(static_cast<int>(draft.provider), 0, providerCount - 1);
+                const char* providers[]{(view.pascalSwitchSupport || !view.pascalSwitchUnavailable.empty()) ? TR("DLSS-G (GTX 10, experimental)") : "NVIDIA DLSS-G", TR("Intel XeFG (experimental)"), TR("ANR (experimental)")};  // not translated: product names
+                int provider = draft.provider == TheosRenderPipeline::FrameGenerationProvider::Pascal ? 0 : std::clamp(static_cast<int>(draft.provider), 0, providerCount - 1);
                 bool changed = false;
                 if (ImGui::BeginCombo("##provider", providers[provider]))
                 {
                     for (int i = 0; i < providerCount; ++i)
                     {
-                        const bool disabled = (i == 0 && !view.nvidiaFrameGeneration) || (i == 2 && !view.anrAvailable);
+                        const bool disabled = !view.pascalSwitchLocked.empty() || (i == 0 && !nvidiaSelectable) ||
+                            (i == 1 && !view.pascalXeFGUnavailable.empty()) || (i == 2 && !view.anrAvailable);
                         ImGui::BeginDisabled(disabled);
                         if (ImGui::Selectable(providers[i], provider == i) && provider != i)
                         {
-                            draft.provider = static_cast<TheosRenderPipeline::FrameGenerationProvider>(i);
+                            draft.provider = i == 0 && view.pascalSwitchSupport ?
+                                TheosRenderPipeline::FrameGenerationProvider::Pascal :
+                                static_cast<TheosRenderPipeline::FrameGenerationProvider>(i);
                             changed = true;
                         }
                         ImGui::EndDisabled();
-                        if (i == 0 && !view.nvidiaFrameGeneration && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                            ImGui::SetTooltip("%s", !view.nvidiaFeatures ? TR("Requires NVIDIA RTX hardware.") : TR("NVIDIA's runtime reports frame generation unavailable on this system."));
-                        if (i == 2 && !view.anrAvailable && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                        if (!view.pascalSwitchLocked.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                            ImGui::SetTooltip("%s", TR(view.pascalSwitchLocked.c_str()));
+                        else if (i == 1 && !view.pascalXeFGUnavailable.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                            ImGui::SetTooltip("%s", TR(view.pascalXeFGUnavailable.c_str()));
+                        else if (i == 0 && !nvidiaSelectable && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                            ImGui::SetTooltip("%s", !view.pascalSwitchUnavailable.empty() ? TR(view.pascalSwitchUnavailable.c_str()) : !view.nvidiaFeatures ? TR("Requires NVIDIA RTX hardware.") : TR("NVIDIA's runtime reports frame generation unavailable on this system."));
+                        else if (i == 2 && !view.anrAvailable && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                             ImGui::SetTooltip("%s", TR("Requires an ANR runtime DLL (nvngx_dlssg.dll) in SKSE\\Plugins\\TheosRenderPipeline\\ANR\\."));
                     }
                     ImGui::EndCombo();
                 }
-                DrawSettingsHelp(TR("Frame generation provider. NVIDIA DLSS-G requires NVIDIA RTX hardware; XeFG uses "
+                DrawSettingsHelp(view.pascalSwitchSupport ? TR("Tested on a GTX 1070 Ti. Requires HAGS and NVIDIA R580 driver 582.78 or newer. Latency is unmeasured. VSync Off may tear.") : TR("Frame generation provider. NVIDIA DLSS-G requires NVIDIA RTX hardware; XeFG uses "
                                     "XeLL latency reduction. On NVIDIA cards XeFG costs noticeably more GPU time "
                                     "than DLSS-G; it is meant for other GPUs."));
                 ImGui::SameLine();
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextColored(kOchre, "!");
                 if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("%s", TR("Apply switches provider after a completed world frame, with a pause of "
-                                        "under a second. Upscaling and NR keep their settings."));
+                    ImGui::SetTooltip("%s", view.pascalSwitchSupport ?
+                        TR("Apply switches provider after a completed world frame. Upscaling and NR keep their settings.") :
+                        TR("Apply switches provider after a completed world frame, with a pause of "
+                           "under a second. Upscaling and NR keep their settings."));
                 }
                 return changed;
             });
@@ -224,13 +238,22 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
             // Multiplier: shared across all providers; unavailable counts are greyed with the reason.
             auto& requestedCount = request.generatedFrames;
             const unsigned listedMaximum = editIntel ? TheosRenderPipeline::XeFGMaxGeneratedFrames : 5u;
-            const auto limitReason = editIntel ? (!view.xefgUnlockAvailable ? std::string(TR("x3 to x6 need the Universal edition."))
-                                                  : usableMaximum <= 1 ? std::string(TR("x2 only: ")) + view.xefgUnlockStatus
-                                                  : TRF("This XeFG presenter supports up to x{}.", usableMaximum + 1))
-                                   : TRF("This NVIDIA runtime supports up to x{}.", usableMaximum + 1);
+            std::string limitReason;
+            if (editPascal) {
+                limitReason = view.pascalMultiplierLimitReason.empty() ?
+                    TRF("This GTX 10 DLSS-G configuration supports up to x{}.", usableMaximum + 1) :
+                    TR(view.pascalMultiplierLimitReason.c_str());
+            } else if (editIntel) {
+                limitReason = !view.xefgUnlockAvailable ? std::string(TR("x3 to x6 need the Universal edition.")) :
+                    usableMaximum <= 1 ? std::string(TR("x2 only: ")) + view.xefgUnlockStatus :
+                    TRF("This XeFG presenter supports up to x{}.", usableMaximum + 1);
+            } else {
+                limitReason = TRF("This NVIDIA runtime supports up to x{}.", usableMaximum + 1);
+            }
             const char* experimental = TR("Experimental: patches Intel's runtime in memory. The first Apply recreates the "
                                          "Intel presenter; later changes apply live.");
             const auto option = [&](unsigned count) {
+                if (editPascal && count > 3) return Segment{nullptr, false, TR("GTX 10 DLSS-G supports up to x4.")};
                 const bool usable = count <= usableMaximum && count <= listedMaximum;
                 return Segment{nullptr, usable, !usable ? limitReason.c_str() : editIntel && count > 1 ? experimental : nullptr};
             };
@@ -248,7 +271,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                     draft.xefg.generatedFrames = requestedCount;
                     draft.xefg.experimentalMFG = requestedCount > 1;
                 }
-                DrawSettingsHelp(!editIntel && !editANR && !nvidiaReported ? TR("NVIDIA reports its supported multipliers once DLSS-G is running.")
+                DrawSettingsHelp(editPascal ? TR("GTX 10 DLSS-G releases the generated frames in order, followed by the real frame.") : !editANR && !editIntel && !nvidiaReported ? TR("NVIDIA reports its supported multipliers once DLSS-G is running.")
                                  : editIntel ? TR("x2 is Intel's official mode; x3 to x6 are experimental.")
                                  : editANR ? TR("Applies after GPU retirement. Save as default keeps the multiplier.")
                                            : TR("Generated frames per rendered frame, plus one."));
@@ -256,12 +279,12 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                 ImGui::BeginDisabled(editIntel || editANR || !supportsDynamic);
                 changed |= ImGui::Checkbox(dynamicLabel, &request.dynamic);
                 ImGui::EndDisabled();
-                DrawSettingsHelp(editIntel || editANR ? TR("NVIDIA only.") : !nvidiaReported ? TR("Available once DLSS-G is running.")
+                DrawSettingsHelp(editPascal ? TR("GTX 10 DLSS-G uses a fixed multiplier.") : editIntel || editANR ? TR("NVIDIA only.") : !nvidiaReported ? TR("Available once DLSS-G is running.")
                                  : !supportsDynamic ? TR("Not supported by this NVIDIA runtime.")
                                                     : TR("NVIDIA chooses the multiplier to reach the target FPS."));
                 return changed;
             });
-            SettingRow(TR("Target FPS"), nullptr, false, editIntel || editANR || !request.dynamic, [&] {
+            SettingRow(TR("Target FPS"), nullptr, false, editPascal || editIntel || editANR || !request.dynamic, [&] {
                 int target = static_cast<int>(request.dynamicTargetFPS);
                 ImGui::SetNextItemWidth(Px(64.0f));
                 // Keep intermediate digits while typing 120; Apply validates.
@@ -276,7 +299,8 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
             });
 
             // HUD handling: XeFG uses A or B; Lite (C) is NVIDIA's.
-            SettingRow(TR("HUD"), nullptr, false, editANR, [&] {
+            SettingRow(TR("HUD"), nullptr, false, editPascal || editANR, [&] {
+                if (editPascal) { ImGui::TextDisabled("%s", TR("Current UI on real and generated frames")); return false; }
                 auto& preset = draft.preset;
                 int index = preset == SD::DlssgPreset::C ? 2 : preset == SD::DlssgPreset::B ? 1 : 0;
                 const bool changed = Segmented("hud", index, {
@@ -311,7 +335,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                     return changed;
                 });
             }
-            SettingRow(TR("Latency"), nullptr, false, editIntel || editANR, [&] {
+            SettingRow(TR("Latency"), nullptr, false, editPascal || editIntel || editANR, [&] {
                 if (editANR)
                 {
                     int none = -1;
@@ -319,6 +343,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                         TR("ANR paces frames on its own presenting thread. Your Reflex choice is kept for NVIDIA.")}});
                     return false;
                 }
+                if (editPascal) { ImGui::TextDisabled("%s", TR("latency/Reflex unmeasured")); return false; }
                 if (editIntel)
                 {
                     int none = -1;
@@ -403,7 +428,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
         }
         if (!editIntel && !editANR && nvidiaReported && sourceState.generationLimited)
             ImGui::TextColored(kOchre, "%s", TR("The runtime uses its supported count; your requested multiplier is kept."));
-        if (!editIntel && !editANR)
+        if (!editIntel && !editANR && !editPascal)
         {
             const auto& lite = view.liteBlending;
             if (SD::UsesLiteBlending(draft.preset) &&

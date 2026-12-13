@@ -61,6 +61,11 @@ RendererSettingsDraft RendererSettingsController::Capture([[maybe_unused]] bool 
             settingsDraft.sourceDLSSG.provider = NormalizeProviderRequest(settingsDraft.sourceDLSSG.provider, false);
         }
     }
+    if (host_.StartupConfigured() && SourceDLSSG::Backend::Get().PascalSwitchSupport()) {
+        const auto requested = SourceDLSSG::Backend::Get().RequestedProvider();
+        settingsDraft.sourceDLSSG.provider = requested == FrameGenerationProvider::NVIDIA ?
+            FrameGenerationProvider::Pascal : requested;
+    }
     settingsDraft.appearance = Appearance::Runtime::Get().Configuration();
     // An NR request whose runtime is missing stays as saved: the switch can still
     // turn it off, its other rows are locked, validation keeps the unchanged
@@ -192,7 +197,7 @@ RendererSettingsResult RendererSettingsController::Apply(const RendererSettingsD
     if (host_.StartupConfigured())
     {
         auto& source = TheosRenderPipeline::SourceDLSSG::Backend::Get();
-        source.RequestProvider(frameGen_.settings.sourceDLSSG.provider);
+        source.RequestConfiguredProvider(frameGen_.settings.sourceDLSSG.provider);
         if (frameGen_.settings.sourceDLSSG.provider == FrameGenerationProvider::ANR) {
             source.RequestANR(true);
         }

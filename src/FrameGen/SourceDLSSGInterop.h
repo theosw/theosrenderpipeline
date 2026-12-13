@@ -100,8 +100,9 @@ namespace TheosRenderPipeline::SourceDLSSG
 	class Interop final
 	{
 	public:
-		// All methods run on the host render thread. Owners must keep shared
-		// textures alive through a successful Drain before replacing/releasing.
+		// Each instance has one CPU owner at a time. D3D11 methods stay on the
+		// host render thread; D3D12-only use may be handed to a worker. Keep
+		// shared textures alive through successful retirement before release.
 		Interop() = default;
 		~Interop();
 		Interop(const Interop&) = delete;
@@ -141,7 +142,8 @@ namespace TheosRenderPipeline::SourceDLSSG
         ID3D12GraphicsCommandList* CurrentList(Work a_work);
         HRESULT Submit(Work a_work);
 		HRESULT Discard(Work a_work); // Close an unsubmitted list; fence/slot values remain unchanged.
-		HRESULT Drain();
+		// Worker-owned D3D12-only instances must not flush the producer context.
+		HRESULT Drain(bool a_flushD3D11 = true);
 		// Waits on the CPU until a_work's fence reaches a_value (0 returns at once).
 		HRESULT WaitRetired(Work a_work, std::uint64_t a_value);
 		void SetRetirementWaitPolicy(RetirementWaitPolicy a_policy) { waitPolicy_ = a_policy; }
