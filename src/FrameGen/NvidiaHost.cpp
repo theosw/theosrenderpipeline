@@ -139,6 +139,20 @@ bool NvidiaHost::PrepareCommunityFrameForPresent()
     return prepared;
 }
 
+HRESULT NvidiaHost::GetGameFacingDevice(IDXGISwapChain* a_swapChain, REFIID a_iid, void** a_device) const
+{
+    if (!a_device)
+    {
+        return E_POINTER;
+    }
+    *a_device = nullptr;
+    if (!proxyActive_ || a_swapChain != outerSwapChain_)
+    {
+        return E_NOINTERFACE;
+    }
+    return nativeUIContexts_.QueryGameDevice(a_iid, a_device);
+}
+
 HRESULT NvidiaHost::GetGameFacingBuffer(IDXGISwapChain* a_swapChain, UINT, REFIID a_iid, void** a_surface)
 {
     if (!a_surface)
