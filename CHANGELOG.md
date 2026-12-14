@@ -1,3 +1,19 @@
+# 0.7.9
+
+- Fixed invisible third-party D3D11/ImGui overlays (such as Resonance Hub v2.1.1)
+  that acquire their render device through `IDXGISwapChain::GetDevice()` when
+  ENB or another D3D11 wrapper is active:
+  - Registers the game-facing `ID3D11Device` returned by
+    `D3D11CreateDeviceAndSwapChain` after TRP's own `DLSSBackend` setup and
+    context hook installation on the non-CS route.
+  - Routes `GameSwapChain::GetDevice(IID_ID3D11Device)` directly to the
+    registered game-facing device with thread-safe lifetime handling so
+    wrappers whose `QueryInterface` delegates to the backing inner device (such
+    as ENB) do not unwrap back to the unhooked inner host context.
+  - Preserves `E_NOINTERFACE` fallback to the inner swapchain for other
+    interfaces and adds `TRPNativeUIContextsTests` covering unwrapping
+    wrappers, fallback routing, and concurrent lookups.
+
 # 0.7.8
 
 - Fixed floating quest markers disappearing or lagging by 1 frame under

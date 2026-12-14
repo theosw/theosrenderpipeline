@@ -43,6 +43,14 @@ void NvidiaHost::RegisterSourceGameContext(ID3D11DeviceContext* context)
         static_cast<void*>(context_.Get()), static_cast<void*>(context), context != context_.Get(), registered);
 }
 
+void NvidiaHost::RegisterSourceGameDevice(ID3D11Device* device)
+{
+    if (!StartupConfigured() || !proxyActive_) { return; }
+    const bool registered = nativeUIContexts_.RegisterGameDevice(device);
+    logger::info("[NativeUIContext] game device host={} game={} distinct={} registered={}",
+        static_cast<void*>(device_.Get()), static_cast<void*>(device), device != device_.Get(), registered);
+}
+
 void NvidiaHost::LogSourceContextHook(unsigned hook, ID3D11DeviceContext* context) const
 {
     if (!StartupConfigured() || !UpscalerReady() || NativeUIInternalBind() || hook >= 3) { return; }

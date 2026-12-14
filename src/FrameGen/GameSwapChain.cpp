@@ -92,7 +92,18 @@ HRESULT STDMETHODCALLTYPE GameSwapChain::GetPrivateData(REFGUID a_name, UINT* a_
 
 HRESULT STDMETHODCALLTYPE GameSwapChain::GetParent(REFIID a_iid, void** a_parent) { return inner_->GetParent(a_iid, a_parent); }
 
-HRESULT STDMETHODCALLTYPE GameSwapChain::GetDevice(REFIID a_iid, void** a_device) { return inner_->GetDevice(a_iid, a_device); }
+HRESULT STDMETHODCALLTYPE GameSwapChain::GetDevice(REFIID a_iid, void** a_device)
+{
+    // Expose the game-facing device once D3D11CreateDeviceAndSwapChain has
+    // returned so overlays calling swapChain->GetDevice() reach the hooked
+    // game context instead of an unhooked inner device under ENB/ReShade.
+    return TheosRenderPipeline::RouteSwapChainGetDevice(
+        [&](REFIID iid, void** outDevice) -> HRESULT
+        {
+            return host_ ? host_->GetGameFacingDevice(this, iid, outDevice) : E_NOINTERFACE;
+        },
+        inner_.Get(), a_iid, a_device);
+}
 
 HRESULT STDMETHODCALLTYPE GameSwapChain::Present(UINT a_syncInterval, UINT a_flags)
 {

@@ -1,4 +1,10 @@
-# Theo's Render Pipeline — Universal, 0.7.8
+# Theo's Render Pipeline — Universal, 0.7.9
+
+Version 0.7.9 fixes invisible third-party D3D11/ImGui overlays (such as
+Resonance Hub v2.1.1) that obtain their device via `IDXGISwapChain::GetDevice()`
+under ENB, routing `IID_ID3D11Device` to the registered game-facing device so
+draws reach TRP's native UI hooks instead of the unhooked inner host context.
+See CHANGELOG.md.
 
 Version 0.7.8 fixes floating quest marker visibility and 1-frame camera lag
 under `WorldAttachedUI` (now opt-in by default via `[FrameGeneration]
@@ -203,7 +209,7 @@ This package includes the full renderer, configuration and sharpening shader.
 It requires no other Theo's Render Pipeline package. NVIDIA DLLs are supplied
 separately: download the SR/FG files below, and the NR runtime if you want NR.
 Alternatively, install Standard first and Universal after it in MO2; Standard
-0.7.8 supplies the complete NVIDIA and Intel runtime bundles, including the
+0.7.9 supplies the complete NVIDIA and Intel runtime bundles, including the
 original NR 310.9.16 and the retained older NR runtime. Universal adds the
 compatibility pack and legacy INT8 alternative. In that setup,
 skip the runtime downloads below.
@@ -461,7 +467,7 @@ an RTX 4080 SUPER: ordinary 6.8.0.2158 and full add-on 6.8.0.2155, with
 early NR and x4. Sky Reflection Fix's ReShade registration was excluded;
 Rumble passed a separate initial test. Combined third-party add-ons,
 Standard gameplay and CS with ReShade remain unverified. These were earlier
-development builds; the exact 0.7.8 package has not been tested with ReShade.
+development builds; the exact 0.7.9 package has not been tested with ReShade.
 
 MartysMods ReGrade+ (ReShade 6.6 or newer) used to crash the game while TRP
 started ReShade: it prepares itself only in a device event that ReShade does not
