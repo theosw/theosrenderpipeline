@@ -16,6 +16,7 @@
 #include "DRS.h"
 #include "RenderPipeline.h"
 #include "FrameGen/SourceFrameGeneration.h"
+#include "FrameGen/DeviceContextRoute.h"
 #include "FrameGen/LoadingArtwork.h"
 #include "EngineScreenshot.h"
 #include "SaveThumbnailTAA.h"
@@ -27,6 +28,7 @@
 #include "NativeInputThunks.h"
 #include "OverlayUI.h"
 #include "PerformanceTuning.h"
+#include "PluginPaths.h"
 #include "SkyrimRuntime.h"
 
 #include <d3d11_1.h>
@@ -36,6 +38,7 @@
 #include "D3D11ContextSlots.h"
 
 #include <map>
+#include <vector>
 
 decltype(&GetClientRect)                      ptrGetClientRect;
 decltype(&ID3D11DeviceContext::PSSetShaderResources) ptrPSSetShaderResources;
@@ -332,16 +335,56 @@ void WINAPI hk_ID3D11DeviceContext_PSSetShaderResources(ID3D11DeviceContext* Thi
 	(This->*ptrPSSetShaderResources)(StartSlot, NumViews, views);
 }
 
-static void RouteRenderTargets(ID3D11DeviceContext* This, UINT NumViews, ID3D11RenderTargetView* const* ppRenderTargetViews, ID3D11DepthStencilView* pDepthStencilView)
+namespace
+{
+	using TheosRenderPipeline::DeviceContextRoute::Forwarding;
+
+	// The routing below runs at two interfaces of one immediate context: the one
+	// the game holds and, when a third-party wrapper sits on it, the device context that
+	// overlays get from the swapchain. A layer supplies the unhooked setters.
+	struct GameLayer
+	{
+		static void OMSetRenderTargets(ID3D11DeviceContext* context, UINT count, ID3D11RenderTargetView* const* views, ID3D11DepthStencilView* depth)
+		{ Forwarding forwarding; (context->*ptrOMSetRenderTargets)(count, views, depth); }
+		static void OMSetBlendState(ID3D11DeviceContext* context, ID3D11BlendState* state, const FLOAT* factors, UINT mask)
+		{ Forwarding forwarding; (context->*ptrOMSetBlendState)(state, factors, mask); }
+		static void RSSetViewports(ID3D11DeviceContext* context, UINT count, const D3D11_VIEWPORT* viewports)
+		{ Forwarding forwarding; (context->*ptrRSSetViewports)(count, viewports); }
+		static void RSSetScissorRects(ID3D11DeviceContext* context, UINT count, const D3D11_RECT* rects)
+		{ Forwarding forwarding; (context->*ptrRSSetScissorRects)(count, rects); }
+		static bool ReducesStartupViewport(NvidiaHost*, ID3D11DeviceContext*) { return true; }
+	};
+	struct DeviceLayer
+	{
+		static void OMSetRenderTargets(ID3D11DeviceContext* context, UINT count, ID3D11RenderTargetView* const* views, ID3D11DepthStencilView* depth)
+		{ Forwarding forwarding; context->OMSetRenderTargets(count, views, depth); }
+		static void OMSetBlendState(ID3D11DeviceContext* context, ID3D11BlendState* state, const FLOAT* factors, UINT mask)
+		{ Forwarding forwarding; context->OMSetBlendState(state, factors, mask); }
+		static void RSSetViewports(ID3D11DeviceContext* context, UINT count, const D3D11_VIEWPORT* viewports)
+		{ Forwarding forwarding; context->RSSetViewports(count, viewports); }
+		static void RSSetScissorRects(ID3D11DeviceContext* context, UINT count, const D3D11_RECT* rects)
+		{ Forwarding forwarding; context->RSSetScissorRects(count, rects); }
+		// Overlays also render into their own textures here, at their own sizes.
+		static bool ReducesStartupViewport(NvidiaHost* host, ID3D11DeviceContext* context)
+		{
+			if (!host->NativeFrame().ReduceStartupViewport(true)) { return false; }
+			Microsoft::WRL::ComPtr<ID3D11RenderTargetView> first;
+			context->OMGetRenderTargets(1, &first, nullptr);
+			return ViewReferencesTexture(first.Get(), host->GameFacingTexture());
+		}
+	};
+}
+
+template<class Layer> static void RouteRenderTargets(ID3D11DeviceContext* This, UINT NumViews, ID3D11RenderTargetView* const* ppRenderTargetViews, ID3D11DepthStencilView* pDepthStencilView)
 {
 	auto* nvidiaHost = NvidiaHost::GetSingleton();
 	nvidiaHost->LogSourceContextHook(0, This);
 	if (nvidiaHost->SourceContext(This) && nvidiaHost->StartupOverlay().Active() && !nvidiaHost->NativeUIInternalBind()) {
 		if (NumViews == 1 && ppRenderTargetViews && ViewReferencesTexture(ppRenderTargetViews[0], nvidiaHost->GameFacingTexture())) {
 			auto* target = nvidiaHost->StartupOverlay().RTV();
-			(This->*ptrOMSetRenderTargets)(1, &target, nullptr);
+			Layer::OMSetRenderTargets(This, 1, &target, nullptr);
 		} else {
-			(This->*ptrOMSetRenderTargets)(NumViews, ppRenderTargetViews, pDepthStencilView);
+			Layer::OMSetRenderTargets(This, NumViews, ppRenderTargetViews, pDepthStencilView);
 		}
 		return;
 	}
@@ -385,7 +428,7 @@ static void RouteRenderTargets(ID3D11DeviceContext* This, UINT NumViews, ID3D11R
 		if (gameFacing || enbUI || ownUI) {
 			ID3D11RenderTargetView* targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
 			if (nvidiaHost->UIAttachments().RedirectTargets(NumViews, ppRenderTargetViews, nvidiaHost->NativeUIRenderRTV(), targets)) {
-				(This->*ptrOMSetRenderTargets)(NumViews, targets, pDepthStencilView ? nvidiaHost->NativeUIDepthDSV() : nullptr);
+				Layer::OMSetRenderTargets(This, NumViews, targets, pDepthStencilView ? nvidiaHost->NativeUIDepthDSV() : nullptr);
 				nvidiaHost->LogNativeUIState(enbUI ? "OM-enb-native" : "OM-native", false);
 				return;
 			}
@@ -395,27 +438,29 @@ static void RouteRenderTargets(ID3D11DeviceContext* This, UINT NumViews, ID3D11R
 		}
 	}
 
-	(This->*ptrOMSetRenderTargets)(NumViews, ppRenderTargetViews, pDepthStencilView);
+	Layer::OMSetRenderTargets(This, NumViews, ppRenderTargetViews, pDepthStencilView);
 }
 
-void WINAPI hk_ID3D11DeviceContext_RSSetViewports(ID3D11DeviceContext* This, UINT NumViewports, const D3D11_VIEWPORT* pViewports)
+template<class Layer> static void RouteViewports(ID3D11DeviceContext* This, UINT NumViewports, const D3D11_VIEWPORT* pViewports)
 {
 	auto* nvidiaHost = NvidiaHost::GetSingleton();
+	// Clips belong to the one underlying context, whichever interface set them.
+	const void* clipOwner = nvidiaHost;
 	nvidiaHost->LogSourceContextHook(1, This);
 	if (nvidiaHost->SourceContext(This) && nvidiaHost->StartupOverlay().Active() && !nvidiaHost->NativeUIInternalBind()) {
 		sourceStartupUIClipping.Reset();
 		auto& overlay = nvidiaHost->StartupOverlay();
-		const auto previous = overlay.EndViewport(This);
-		if (previous.count) { (This->*ptrRSSetScissorRects)(previous.count, previous.rects.data()); }
+		const auto previous = overlay.EndViewport(clipOwner);
+		if (previous.count) { Layer::RSSetScissorRects(This, previous.count, previous.rects.data()); }
 		D3D11_VIEWPORT native{};
-		if (overlay.Viewport(This, NumViewports, pViewports, nvidiaHost->RenderWidth(), nvidiaHost->RenderHeight(), native)) {
+		if (overlay.Viewport(clipOwner, NumViewports, pViewports, nvidiaHost->RenderWidth(), nvidiaHost->RenderHeight(), native)) {
 			D3D11_RECT clips[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
-			if (overlay.Scissors(This, previous.count, previous.rects.data(), clips)) {
-				(This->*ptrRSSetScissorRects)(previous.count, clips);
+			if (overlay.Scissors(clipOwner, previous.count, previous.rects.data(), clips)) {
+				Layer::RSSetScissorRects(This, previous.count, clips);
 			}
-			(This->*ptrRSSetViewports)(1, &native);
+			Layer::RSSetViewports(This, 1, &native);
 		} else {
-			(This->*ptrRSSetViewports)(NumViewports, pViewports);
+			Layer::RSSetViewports(This, NumViewports, pViewports);
 		}
 		return;
 	}
@@ -423,11 +468,11 @@ void WINAPI hk_ID3D11DeviceContext_RSSetViewports(ID3D11DeviceContext* This, UIN
 	// the previous startup clip space. Keep it tied to this context and frame.
 	TheosRenderPipeline::StartupUIClipping::Clips startupClips;
 	if (nvidiaHost->SourceContext(This)) {
-		startupClips = sourceStartupUIClipping.EndViewport(This, nvidiaHost->PresentCount());
-		if (startupClips.count) { (This->*ptrRSSetScissorRects)(startupClips.count, startupClips.rects.data()); }
+		startupClips = sourceStartupUIClipping.EndViewport(clipOwner, nvidiaHost->PresentCount());
+		if (startupClips.count) { Layer::RSSetScissorRects(This, startupClips.count, startupClips.rects.data()); }
 	}
 	if (nvidiaHost->SourceContext(This) && nvidiaHost->NativeUIInternalBind()) {
-		(This->*ptrRSSetViewports)(NumViewports, pViewports);
+		Layer::RSSetViewports(This, NumViewports, pViewports);
 		return;
 	}
 	if (inventory3DDiagnostics.active && TakeInventory3DDiagnosticSlot()) {
@@ -468,23 +513,24 @@ void WINAPI hk_ID3D11DeviceContext_RSSetViewports(ID3D11DeviceContext* This, UIN
 	}
 	if (nvidiaHost->SourceContext(This) && nvidiaHost->UpscalerReady()) {
 		auto* ui = RE::UI::GetSingleton();
-		const bool mainOrLoading = ui && (ui->IsMenuOpen(RE::MainMenu::MENU_NAME) || ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME));
+		const bool mainOrLoading = ui && (ui->IsMenuOpen(RE::MainMenu::MENU_NAME) || ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME)) &&
+			Layer::ReducesStartupViewport(nvidiaHost, This);
 		D3D11_VIEWPORT changed{};
 		const auto change = TheosRenderPipeline::NativeUIViewport(nvidiaHost->NativeFrame(), mainOrLoading,
 			nvidiaHost->NativeUIPassActive() && nvidiaHost->NativeUITargetBound(), nvidiaHost->NativeUIInternalBind(),
 			NumViewports, pViewports, nvidiaHost->RenderWidth(), nvidiaHost->RenderHeight(), nvidiaHost->OutputWidth(), nvidiaHost->OutputHeight(), changed);
 		if (change != TheosRenderPipeline::ViewportChange::None) {
 			nativeUIRenderSpaceViewport = change == TheosRenderPipeline::ViewportChange::NativeUI;
-			sourceStartupUIClipping.Observe(This, nvidiaHost->PresentCount(), change, *pViewports, changed,
+			sourceStartupUIClipping.Observe(clipOwner, nvidiaHost->PresentCount(), change, *pViewports, changed,
 				nvidiaHost->OutputWidth(), nvidiaHost->OutputHeight());
 			if (startupClips.count) {
 				D3D11_RECT clips[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
-				if (sourceStartupUIClipping.Transform(This, nvidiaHost->PresentCount(), nvidiaHost->NativeFrame(),
+				if (sourceStartupUIClipping.Transform(clipOwner, nvidiaHost->PresentCount(), nvidiaHost->NativeFrame(),
 					startupClips.count, startupClips.rects.data(), clips)) {
-					(This->*ptrRSSetScissorRects)(startupClips.count, clips);
+					Layer::RSSetScissorRects(This, startupClips.count, clips);
 				}
 			}
-			(This->*ptrRSSetViewports)(1, &changed);
+			Layer::RSSetViewports(This, 1, &changed);
 			if (nvidiaHost->TakeNativeUITraceSlot()) {
 				logger::info("[NativeUIRoute] frame={} viewport route={} input=({:.1f},{:.1f} {:.1f}x{:.1f}) output=({:.1f},{:.1f} {:.1f}x{:.1f})",
 					nvidiaHost->PresentCount(), nativeUIRenderSpaceViewport ? "native-ui" : "startup-render",
@@ -496,7 +542,7 @@ void WINAPI hk_ID3D11DeviceContext_RSSetViewports(ID3D11DeviceContext* This, UIN
 		if (!nvidiaHost->NativeUIInternalBind()) { nativeUIRenderSpaceViewport = false; }
 	}
 
-	(This->*ptrRSSetViewports)(NumViewports, pViewports);
+	Layer::RSSetViewports(This, NumViewports, pViewports);
 }
 
 // Render target 0 is the dedicated, transparent UI layer.
@@ -530,7 +576,7 @@ static void LogUIBlend(ID3D11BlendState* state, TheosRenderPipeline::UIBlendCove
         rt.RenderTargetWriteMask, static_cast<bool>(desc.AlphaToCoverageEnable), stats, levelUp);
 }
 
-void WINAPI hk_ID3D11DeviceContext_OMSetBlendState(ID3D11DeviceContext* This, ID3D11BlendState* state, const FLOAT factors[4], UINT mask)
+template<class Layer> static void RouteBlendState(ID3D11DeviceContext* This, ID3D11BlendState* state, const FLOAT factors[4], UINT mask)
 {
     auto* host = NvidiaHost::GetSingleton();
     auto* mapped = state;
@@ -550,47 +596,49 @@ void WINAPI hk_ID3D11DeviceContext_OMSetBlendState(ID3D11DeviceContext* This, ID
             if (result.firstSeen) { LogUIBlend(state, result.kind); }
         }
     }
-    (This->*ptrOMSetBlendState)(mapped, factors, mask);
+    Layer::OMSetBlendState(This, mapped, factors, mask);
 }
 
 // After any render-target change on the source context: bind the coverage-correct
 // blend state only while the UI layer is target 0. Cheap outside the UI pass.
-static void SyncUIBlend(NvidiaHost* host, ID3D11DeviceContext* context)
+template<class Layer> static void SyncUIBlend(NvidiaHost* host, ID3D11DeviceContext* context)
 {
     auto& coverage = host->UIBlendCoverage();
     if (!coverage.NeedsSync(host->NativeUIPassActive())) { return; }
     coverage.Sync(context, host->CoverageUITarget(), [context](ID3D11BlendState* state, const FLOAT* factors, UINT mask) {
-        (context->*ptrOMSetBlendState)(state, factors, mask);
+        Layer::OMSetBlendState(context, state, factors, mask);
     });
 }
 
-void WINAPI hk_ID3D11DeviceContext_OMSetRenderTargets(ID3D11DeviceContext* This, UINT NumViews, ID3D11RenderTargetView* const* ppRenderTargetViews, ID3D11DepthStencilView* pDepthStencilView)
+template<class Layer> static void RouteTargetsAndBlend(ID3D11DeviceContext* This, UINT NumViews, ID3D11RenderTargetView* const* ppRenderTargetViews, ID3D11DepthStencilView* pDepthStencilView)
 {
-    RouteRenderTargets(This, NumViews, ppRenderTargetViews, pDepthStencilView);
+    RouteRenderTargets<Layer>(This, NumViews, ppRenderTargetViews, pDepthStencilView);
     // Producer bindings, and the UI pass's own Enter/End: ending the pass must
     // restore the producer's state. Other host passes restore their own bindings.
     auto* host = NvidiaHost::GetSingleton();
     if (host->SourceContext(This) && (!host->NativeUIInternalBind() || host->NativeUIPassInternalBind())) {
-        SyncUIBlend(host, This);
+        SyncUIBlend<Layer>(host, This);
     }
 }
 
 // Scaleform clips masked HUD elements (compass strip, lists) with scissor
 // rects in render-size space; they need the same scaling as viewports while
 // the UI pass rasterizes at native.
-void WINAPI hk_ID3D11DeviceContext_RSSetScissorRects(ID3D11DeviceContext* This, UINT NumRects, const D3D11_RECT* pRects)
+template<class Layer> static void RouteScissorRects(ID3D11DeviceContext* This, UINT NumRects, const D3D11_RECT* pRects)
 {
 	auto* nvidiaHost = NvidiaHost::GetSingleton();
+	// Clips belong to the one underlying context, whichever interface set them.
+	const void* clipOwner = nvidiaHost;
 	if (nvidiaHost->SourceContext(This) && (nvidiaHost->StartupOverlay().Active() || nvidiaHost->NativeUIInternalBind())) {
 		D3D11_RECT mapped[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
-		const bool changed = !nvidiaHost->NativeUIInternalBind() && nvidiaHost->StartupOverlay().Scissors(This, NumRects, pRects, mapped);
-		(This->*ptrRSSetScissorRects)(NumRects, changed ? mapped : pRects);
+		const bool changed = !nvidiaHost->NativeUIInternalBind() && nvidiaHost->StartupOverlay().Scissors(clipOwner, NumRects, pRects, mapped);
+		Layer::RSSetScissorRects(This, NumRects, changed ? mapped : pRects);
 		return;
 	}
 	if (nvidiaHost->SourceContext(This) && !nvidiaHost->NativeUIInternalBind()) {
 		D3D11_RECT mapped[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
-		if (sourceStartupUIClipping.Transform(This, nvidiaHost->PresentCount(), nvidiaHost->NativeFrame(), NumRects, pRects, mapped)) {
-			(This->*ptrRSSetScissorRects)(NumRects, mapped);
+		if (sourceStartupUIClipping.Transform(clipOwner, nvidiaHost->PresentCount(), nvidiaHost->NativeFrame(), NumRects, pRects, mapped)) {
+			Layer::RSSetScissorRects(This, NumRects, mapped);
 			if (nvidiaHost->TakeNativeUITraceSlot()) {
 				logger::info("[NativeUIRoute] frame={} scissor route=startup-render count={} input=({},{},{},{}) output=({},{},{},{})",
 					nvidiaHost->PresentCount(), NumRects, pRects[0].left, pRects[0].top, pRects[0].right, pRects[0].bottom,
@@ -648,11 +696,116 @@ void WINAPI hk_ID3D11DeviceContext_RSSetScissorRects(ID3D11DeviceContext* This, 
 			scaled[i].right = static_cast<LONG>(pRects[i].right * sx);
 			scaled[i].bottom = static_cast<LONG>(pRects[i].bottom * sy);
 		}
-		(This->*ptrRSSetScissorRects)(n, scaled);
+		Layer::RSSetScissorRects(This, n, scaled);
 		return;
 	}
 
-	(This->*ptrRSSetScissorRects)(NumRects, pRects);
+	Layer::RSSetScissorRects(This, NumRects, pRects);
+}
+
+void WINAPI hk_ID3D11DeviceContext_OMSetRenderTargets(ID3D11DeviceContext* This, UINT NumViews, ID3D11RenderTargetView* const* ppRenderTargetViews, ID3D11DepthStencilView* pDepthStencilView)
+{ RouteTargetsAndBlend<GameLayer>(This, NumViews, ppRenderTargetViews, pDepthStencilView); }
+void WINAPI hk_ID3D11DeviceContext_OMSetBlendState(ID3D11DeviceContext* This, ID3D11BlendState* state, const FLOAT factors[4], UINT mask)
+{ RouteBlendState<GameLayer>(This, state, factors, mask); }
+void WINAPI hk_ID3D11DeviceContext_RSSetViewports(ID3D11DeviceContext* This, UINT NumViewports, const D3D11_VIEWPORT* pViewports)
+{ RouteViewports<GameLayer>(This, NumViewports, pViewports); }
+void WINAPI hk_ID3D11DeviceContext_RSSetScissorRects(ID3D11DeviceContext* This, UINT NumRects, const D3D11_RECT* pRects)
+{ RouteScissorRects<GameLayer>(This, NumRects, pRects); }
+
+namespace
+{
+	namespace DeviceRoute = TheosRenderPipeline::DeviceContextRoute;
+
+	// Once per module and outcome: which overlays reach the UI layer through the
+	// device context, and which bind the game's back buffer where it is not shown.
+	void LogOverlayRoute(const void* caller, bool routed)
+	{
+		struct Seen { DeviceRoute::ModuleRange module; bool routed; };
+		static std::vector<Seen> seen;
+		for (const auto& entry : seen) { if (entry.routed == routed && entry.module.Contains(caller)) { return; } }
+		if (seen.size() >= 32) { return; }
+		const auto module = DeviceRoute::ModuleRange::Of(caller);
+		seen.push_back({module, routed});
+		const auto name = module.begin ? TheosRenderPipeline::PluginPaths::ToUtf8(TheosRenderPipeline::PluginPaths::RawModulePath(
+			reinterpret_cast<HMODULE>(module.begin)).filename()) : std::string("code outside any module");
+		if (routed) {
+			logger::info("[OverlayRoute] {} draws on the device context; routed to the native UI layer", name);
+		} else {
+			logger::warn("[OverlayRoute] {} bound the game's back buffer on the device context outside the UI pass; that drawing may not be visible", name);
+		}
+	}
+
+	// Called for the device context below the wrapper, never for the wrapper's own
+	// passes, this plugin's, or calls forwarded from the game's context.
+	bool RouteDeviceTargets(ID3D11DeviceContext* context, UINT count, ID3D11RenderTargetView* const* views, ID3D11DepthStencilView* depth, const void* caller)
+	{
+		auto* host = NvidiaHost::GetSingleton();
+		if (!host->SourceContext(context)) { return false; }
+		RouteTargetsAndBlend<DeviceLayer>(context, count, views, depth);
+		if (count && views && ViewReferencesTexture(views[0], host->GameFacingTexture())) {
+			LogOverlayRoute(caller, host->NativeUITargetBound() || host->StartupOverlay().Active());
+		}
+		return true;
+	}
+	bool RouteDeviceBlend(ID3D11DeviceContext* context, ID3D11BlendState* state, const FLOAT* factors, UINT mask, const void*)
+	{
+		if (!NvidiaHost::GetSingleton()->SourceContext(context)) { return false; }
+		RouteBlendState<DeviceLayer>(context, state, factors, mask);
+		return true;
+	}
+	bool RouteDeviceViewports(ID3D11DeviceContext* context, UINT count, const D3D11_VIEWPORT* viewports, const void*)
+	{
+		if (!NvidiaHost::GetSingleton()->SourceContext(context)) { return false; }
+		RouteViewports<DeviceLayer>(context, count, viewports);
+		return true;
+	}
+	bool RouteDeviceScissors(ID3D11DeviceContext* context, UINT count, const D3D11_RECT* rects, const void*)
+	{
+		if (!NvidiaHost::GetSingleton()->SourceContext(context)) { return false; }
+		RouteScissorRects<DeviceLayer>(context, count, rects);
+		return true;
+	}
+
+	bool deviceRouteConfigured{};
+
+	void ConfigureDeviceRoute(ID3D11DeviceContext* gameContext)
+	{
+		auto* deviceContext = NvidiaHost::GetSingleton()->DeviceContext();
+		if (!deviceContext) { return; }
+		if (deviceContext == gameContext) {
+			logger::info("[OverlayRoute] the game holds the device context itself; no second layer needed");
+			return;
+		}
+		if (RenderPipeline::GetSingleton()->mReShadeGameDevice) {
+			// That route owns the same native OMSetRenderTargets entry.
+			logger::warn("[OverlayRoute] off while ReShadeGameDevice is on; overlays on the device context are not routed");
+			return;
+		}
+		void* const* gameTable = *reinterpret_cast<void* const* const*>(gameContext);
+		const auto wrapper = DeviceRoute::ModuleRange::Of(gameTable[TheosRenderPipeline::D3D11ContextSlots::kGetDevice]);
+		DeviceRoute::Configure({&RouteDeviceTargets, &RouteDeviceBlend, &RouteDeviceViewports, &RouteDeviceScissors},
+			wrapper, DeviceRoute::ModuleRange::Of(reinterpret_cast<const void*>(&RouteDeviceTargets)));
+		deviceRouteConfigured = DeviceRoute::Ensure(deviceContext);
+		const auto name = wrapper.begin ? TheosRenderPipeline::PluginPaths::ToUtf8(TheosRenderPipeline::PluginPaths::RawModulePath(
+			reinterpret_cast<HMODULE>(wrapper.begin))) : std::string("unknown module");
+		if (deviceRouteConfigured) {
+			logger::info("[OverlayRoute] game context is wrapped by {}; overlays on the device context are routed too", name);
+		} else {
+			logger::warn("[OverlayRoute] game context is wrapped by {}; the device context could not be hooked, so overlays drawing on it may not be visible", name);
+		}
+	}
+
+	// D3D11 may have moved the context to another table since the last frame.
+	void RefreshDeviceRoute()
+	{
+		if (!deviceRouteConfigured) { return; }
+		const auto before = DeviceRoute::Entries();
+		const bool routed = DeviceRoute::Ensure(NvidiaHost::GetSingleton()->DeviceContext());
+		static bool lost{};
+		if (!routed && !lost) { logger::warn("[OverlayRoute] D3D11 changed the device context's table and it could not be hooked again"); }
+		else if (DeviceRoute::Entries() != before) { logger::info("[OverlayRoute] followed D3D11 to another context table; {} entries", DeviceRoute::Entries()); }
+		lost = !routed;
+	}
 }
 
 namespace
@@ -806,6 +959,7 @@ void WINAPI hk_ID3D11DeviceContext1_ClearView(ID3D11DeviceContext1* This, ID3D11
 void InstallUpscalerContextHooks(ID3D11Device* device, ID3D11DeviceContext* deviceContext)
 {
     namespace Slots = TheosRenderPipeline::D3D11ContextSlots;
+    ConfigureDeviceRoute(deviceContext);
     TheosRenderPipeline::InstallVTableHook(device, 5, &hk_ID3D11Device_CreateTexture2D, ptrCreateTexture2D);
     TheosRenderPipeline::InstallPixelSamplerHook(deviceContext);
     TheosRenderPipeline::InstallVTableHook(deviceContext, Slots::kPSSetShaderResources, &hk_ID3D11DeviceContext_PSSetShaderResources, ptrPSSetShaderResources);
@@ -943,6 +1097,7 @@ struct UpscalerHooks
 		{
 			func(a1, a2);
 			if (NvidiaHost::GetSingleton()->SteppedAside()) { return; }
+			RefreshDeviceRoute();
 			TheosRenderPipeline::ObserveNativeWorldCompletion(*NvidiaHost::GetSingleton(), MainOrLoadingMenuOpen());
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -955,6 +1110,7 @@ struct UpscalerHooks
 		{
 			func(a1, a2, a3, a4);
 			if (NvidiaHost::GetSingleton()->SteppedAside()) { return; }
+			RefreshDeviceRoute();
 			NvidiaHost::GetSingleton()->OnBackgroundReady(
 				TheosRenderPipeline::BackgroundBoundary::Mist, MainOrLoadingMenuOpen());
 		}
