@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.21)
 
 project(
 	TheosRenderPipeline
-	VERSION 0.7.8
+	VERSION 0.7.9
 	LANGUAGES C CXX
 )
 
@@ -482,6 +482,13 @@ if(TRP_BUILD_COMPATIBILITY_TESTS)
     target_link_libraries(TRPNativeUICopyRouteTests PRIVATE d3d11)
     add_test(NAME NativeUICopyRoute COMMAND TRPNativeUICopyRouteTests)
     set_tests_properties(NativeUICopyRoute PROPERTIES TIMEOUT 15)
+    add_executable(TRPDeviceContextRouteTests tests/DeviceContextRouteTests.cpp)
+    target_compile_features(TRPDeviceContextRouteTests PRIVATE cxx_std_23)
+    target_compile_definitions(TRPDeviceContextRouteTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_include_directories(TRPDeviceContextRouteTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(TRPDeviceContextRouteTests PRIVATE TRPD3D11EntryObservers d3d11)
+    add_test(NAME DeviceContextRoute COMMAND TRPDeviceContextRouteTests)
+    set_tests_properties(DeviceContextRoute PROPERTIES TIMEOUT 15)
     add_executable(TRPD3D11ContextSlotsTests tests/D3D11ContextSlotsTests.cpp)
     target_compile_features(TRPD3D11ContextSlotsTests PRIVATE cxx_std_23)
     target_include_directories(TRPD3D11ContextSlotsTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")

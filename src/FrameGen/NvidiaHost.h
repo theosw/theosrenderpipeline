@@ -66,6 +66,8 @@ class NvidiaHost
     bool NativeUIDrawnThisFrame() const { return nativeUIPass_.Frame().UIDrawn(); }
     const TheosRenderPipeline::NativeUIFrame& NativeFrame() const { return nativeUIPass_.Frame(); }
     const TheosRenderPipeline::NativeUIAttachments& UIAttachments() const { return nativeUIAttachments_; }
+    // The context beneath any third-party wrapper, as swapchain->GetDevice() gives overlays.
+    ID3D11DeviceContext* DeviceContext() const { return context_.Get(); }
     bool SourceContext(ID3D11DeviceContext* context) const { return StartupConfigured() && nativeUIContexts_.Contains(context_.Get(), context); }
     void RegisterSourceGameContext(ID3D11DeviceContext* context);
     void LogSourceContextHook(unsigned hook, ID3D11DeviceContext* context) const;

@@ -3,12 +3,12 @@
 Rendering integration for Skyrim: NVIDIA DLSS/DLAA and frame generation,
 experimental Intel XeSS upscaling and XeFG frame generation, optional Neural
 Rendering (NR), and native-resolution menus and HUD. Current version:
-**0.7.8**, fixing floating quest marker visibility and 1-frame camera lag under
-`WorldAttachedUI` (via 3D current-camera reprojection in `HUDMenu::PostDisplay`)
-and suspending frame generation cleanly across alt-tab, focus loss, window
-occlusion, and long `Present` gaps on top of 0.7.7's world-attached HUD icon
-interpolation, AMD HIP/ZLUDA NR with FSR 3.1/4, and full Vulkan NR arithmetic
-probe diagnostics.
+**0.7.9**, fixing invisible third-party D3D11/ImGui overlays that query
+`IDXGISwapChain::GetDevice()` under ENB (such as Resonance Hub v2.1.1) by
+routing `IID_ID3D11Device` to the registered game-facing device whose immediate
+context carries TRP's native UI hooks, on top of 0.7.8's `WorldAttachedUI`
+floating quest marker reprojection and alt-tab/focus-loss/occlusion frame
+generation suspension.
 See [CHANGELOG.md](CHANGELOG.md) for release changes.
 
 Universal adds experimental Neural Rendering on GTX 10 (Pascal, sm_61), using
