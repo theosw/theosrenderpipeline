@@ -13,6 +13,7 @@ FetchContent_GetProperties(hde64)
 add_library(TRPD3D11EntryObservers STATIC
     "${PROJECT_SOURCE_DIR}/src/DxgiEntryHook.cpp"
     "${PROJECT_SOURCE_DIR}/src/FrameGen/D3D11EntryObservers.cpp"
+    "${PROJECT_SOURCE_DIR}/src/FrameGen/DeviceContextRoute.cpp"
     "${PROJECT_SOURCE_DIR}/src/FrameGen/BottledLensPatch.cpp"
     "${PROJECT_SOURCE_DIR}/src/ReShadeGameDevice.cpp"
     "${hde64_SOURCE_DIR}/src/buffer.c"

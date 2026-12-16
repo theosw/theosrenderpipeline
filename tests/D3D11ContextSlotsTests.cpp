@@ -12,6 +12,7 @@ namespace Slots = TheosRenderPipeline::D3D11ContextSlots;
 
 #define SLOT(member) (offsetof(ID3D11DeviceContext1Vtbl, member) / sizeof(void*))
 
+static_assert(SLOT(GetDevice) == Slots::kGetDevice);
 static_assert(SLOT(PSSetShaderResources) == Slots::kPSSetShaderResources);
 static_assert(SLOT(DrawIndexed) == Slots::kDrawIndexed);
 static_assert(SLOT(Draw) == Slots::kDraw);

@@ -360,25 +360,6 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChain(IDXGIAdapter* pAdapter, D3D_DRIV
         TheosRenderPipeline::CommunityShaders::InstallDeviceHooks(deviceContext, swapChain);
     } else {
         InstallUpscalerContextHooks(device, deviceContext);
-        // Registered after SetupSwapChain so TRP's own DLSS/timing device keeps
-        // the inner D3D11 interface, while later swapChain->GetDevice() callers
-        // reach the wrapped game device whose immediate context is hooked above.
-        nvidiaHost->RegisterSourceGameDevice(device);
-        if (nvidiaHost->ProxyActive() && nvidiaHost->SourceGameDevice() && swapChain)
-        {
-            Microsoft::WRL::ComPtr<ID3D11Device> probedDevice;
-            const HRESULT probeHr = swapChain->GetDevice(IID_PPV_ARGS(&probedDevice));
-            Microsoft::WRL::ComPtr<ID3D11DeviceContext> probedContext;
-            if (probedDevice)
-            {
-                probedDevice->GetImmediateContext(&probedContext);
-            }
-            logger::info("[NativeUIContext] swapchain outer={} game={} wrapped={} probeHr=0x{:08X} probeDevice={} matchesGame={} probeContext={} matchesContext={}",
-                static_cast<void*>(nvidiaHost->OuterSwapChain()), static_cast<void*>(swapChain),
-                swapChain != nvidiaHost->OuterSwapChain(), static_cast<std::uint32_t>(probeHr),
-                static_cast<void*>(probedDevice.Get()), probedDevice.Get() == device,
-                static_cast<void*>(probedContext.Get()), probedContext.Get() == deviceContext);
-        }
     }
 
     return hr;
