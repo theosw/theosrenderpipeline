@@ -478,6 +478,38 @@ namespace TheosRenderPipeline::Reflex2
             armed_.store(armed, std::memory_order_release);
         }
 
+        // Feeds a relative raw mouse delta observed from GetRawInputData / GetRawInputBuffer
+        // (or our fallback sink) without interfering with DirectInput8's own registration.
+        // Deduplicates by HRAWINPUT handle so repeated reads of the same packet never double-count.
+        void ObserveRawMouseHandle(HRAWINPUT handle, std::int64_t dx, std::int64_t dy) noexcept
+        {
+            if (handle) {
+                const auto prev = lastHandle_.exchange(handle, std::memory_order_acq_rel);
+                if (prev == handle) { return; }
+            }
+            ObserveRawMouseDelta(dx, dy);
+        }
+
+        void ObserveRawMouseDelta(std::int64_t dx, std::int64_t dy) noexcept
+        {
+            if (dx == 0 && dy == 0) { return; }
+            if (!armed_.load(std::memory_order_acquire)) { return; }
+            const HWND game = targetWindow_.load(std::memory_order_acquire);
+            if (game) {
+                const HWND fg = ::GetForegroundWindow();
+                if (!fg || (fg != game && !::IsChild(game, fg))) { return; }
+            }
+            totalX_.fetch_add(dx, std::memory_order_release);
+            totalY_.fetch_add(dy, std::memory_order_release);
+            rawPackets_.fetch_add(1, std::memory_order_relaxed);
+            active_.store(true, std::memory_order_release);
+        }
+
+        void MarkObserverActive() noexcept
+        {
+            active_.store(true, std::memory_order_release);
+        }
+
         // Called from Skyrim's BSInputDeviceManager event sink whenever Skyrim polls input.
         void OnGameInputPoll() noexcept
         {
@@ -517,12 +549,6 @@ namespace TheosRenderPipeline::Reflex2
 
         void HandleRawInput(HRAWINPUT handle) noexcept
         {
-            if (!armed_.load(std::memory_order_acquire)) { return; }
-            const HWND game = targetWindow_.load(std::memory_order_acquire);
-            if (game) {
-                const HWND fg = ::GetForegroundWindow();
-                if (!fg || (fg != game && !::IsChild(game, fg))) { return; }
-            }
             RAWINPUT raw{};
             UINT size = sizeof(raw);
             if (::GetRawInputData(handle, RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) == static_cast<UINT>(-1)) {
@@ -531,18 +557,39 @@ namespace TheosRenderPipeline::Reflex2
             if (raw.header.dwType != RIM_TYPEMOUSE) { return; }
             // Ignore absolute pointing devices (tablets / remote desktop).
             if ((raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0) { return; }
-            const auto dx = static_cast<std::int64_t>(raw.data.mouse.lLastX);
-            const auto dy = static_cast<std::int64_t>(raw.data.mouse.lLastY);
-            if (dx != 0 || dy != 0) {
-                totalX_.fetch_add(dx, std::memory_order_release);
-                totalY_.fetch_add(dy, std::memory_order_release);
-                rawPackets_.fetch_add(1, std::memory_order_relaxed);
+            ObserveRawMouseHandle(handle,
+                static_cast<std::int64_t>(raw.data.mouse.lLastX),
+                static_cast<std::int64_t>(raw.data.mouse.lLastY));
+        }
+
+        static bool ProcessAlreadyRegisteredMouseRawInput() noexcept
+        {
+            UINT count = 0;
+            if (::GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE)) != 0 || count == 0) {
+                return false;
             }
+            std::array<RAWINPUTDEVICE, 32> devices{};
+            UINT cap = static_cast<UINT>(devices.size());
+            const UINT got = ::GetRegisteredRawInputDevices(devices.data(), &cap, sizeof(RAWINPUTDEVICE));
+            if (got == static_cast<UINT>(-1)) { return false; }
+            for (UINT i = 0; i < got && i < devices.size(); ++i) {
+                if (devices[i].usUsagePage == 0x01 && devices[i].usUsage == 0x02) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         void ThreadMain()
         {
             threadId_.store(::GetCurrentThreadId(), std::memory_order_release);
+            // If DirectInput8 or the game already registered raw mouse input, never call
+            // RegisterRawInputDevices (which would evict their window); our GetRawInputData
+            // observer hook captures their packets passively at full USB polling rate.
+            if (ProcessAlreadyRegisteredMouseRawInput()) {
+                active_.store(true, std::memory_order_release);
+                return;
+            }
             static constexpr wchar_t kClassName[] = L"TRP_Reflex2RawMouseSink";
             WNDCLASSEXW wc{};
             wc.cbSize = sizeof(wc);
@@ -595,5 +642,6 @@ namespace TheosRenderPipeline::Reflex2
         std::atomic<std::int64_t> polledY_{};
         std::atomic<std::uint64_t> rawPackets_{};
         std::atomic<std::uint64_t> gamePolls_{};
+        std::atomic<HRAWINPUT> lastHandle_{ nullptr };
     };
 }

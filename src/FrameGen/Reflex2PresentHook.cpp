@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <mutex>
 #include <unordered_map>
 
 namespace TheosRenderPipeline::Reflex2
@@ -12,6 +13,55 @@ namespace TheosRenderPipeline::Reflex2
     {
         using Microsoft::WRL::ComPtr;
         using D3D12Helpers::BarrierBatch;
+
+        // ---- Passive USER32!GetRawInputData / GetRawInputBuffer observer ------------------------
+        using FnGetRawInputData = UINT(WINAPI*)(HRAWINPUT, UINT, LPVOID, PUINT, UINT);
+        using FnGetRawInputBuffer = UINT(WINAPI*)(PRAWINPUT, PUINT, UINT);
+
+        FnGetRawInputData gOrigGetRawInputData = nullptr;
+        FnGetRawInputBuffer gOrigGetRawInputBuffer = nullptr;
+
+        UINT WINAPI HookGetRawInputData(
+            HRAWINPUT hRawInput, UINT uiCommand, LPVOID pData, PUINT pcbSize, UINT cbSizeHeader)
+        {
+            const UINT res = gOrigGetRawInputData
+                ? gOrigGetRawInputData(hRawInput, uiCommand, pData, pcbSize, cbSizeHeader)
+                : static_cast<UINT>(-1);
+            if (res != static_cast<UINT>(-1) && uiCommand == RID_INPUT && pData != nullptr &&
+                res >= sizeof(RAWINPUTHEADER)) {
+                const auto* raw = static_cast<const RAWINPUT*>(pData);
+                if (raw->header.dwType == RIM_TYPEMOUSE &&
+                    (raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
+                    RawMouseInput::Get().ObserveRawMouseHandle(
+                        hRawInput,
+                        static_cast<std::int64_t>(raw->data.mouse.lLastX),
+                        static_cast<std::int64_t>(raw->data.mouse.lLastY));
+                }
+            }
+            return res;
+        }
+
+        UINT WINAPI HookGetRawInputBuffer(PRAWINPUT pData, PUINT pcbSize, UINT cbSizeHeader)
+        {
+            const UINT count = gOrigGetRawInputBuffer
+                ? gOrigGetRawInputBuffer(pData, pcbSize, cbSizeHeader)
+                : static_cast<UINT>(-1);
+            if (count > 0 && count != static_cast<UINT>(-1) && pData != nullptr) {
+                PRAWINPUT cur = pData;
+                for (UINT i = 0; i < count; ++i) {
+                    if (cur->header.dwType == RIM_TYPEMOUSE &&
+                        (cur->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
+                        RawMouseInput::Get().ObserveRawMouseDelta(
+                            static_cast<std::int64_t>(cur->data.mouse.lLastX),
+                            static_cast<std::int64_t>(cur->data.mouse.lLastY));
+                    }
+                    const auto advance = (static_cast<std::uintptr_t>(cur->header.dwSize) + 7u) & ~static_cast<std::uintptr_t>(7u);
+                    if (advance == 0) { break; }
+                    cur = reinterpret_cast<PRAWINPUT>(reinterpret_cast<std::uintptr_t>(cur) + advance);
+                }
+            }
+            return count;
+        }
 
         constexpr std::size_t kFactoryCreateSwapChainSlot = 10;
         constexpr std::size_t kFactoryCreateSwapChainForHwndSlot = 15;
@@ -82,6 +132,41 @@ namespace TheosRenderPipeline::Reflex2
                 return fmt;
             }
         }
+    }
+
+    void EnsureRawInputObserverInstalled()
+    {
+        static std::once_flag once;
+        std::call_once(once, [] {
+            HMODULE user32 = ::GetModuleHandleW(L"user32.dll");
+            if (!user32) { user32 = ::LoadLibraryW(L"user32.dll"); }
+            if (!user32) { return; }
+
+            bool dataOk = false;
+            bool bufOk = false;
+            if (auto* fnData = reinterpret_cast<void*>(::GetProcAddress(user32, "GetRawInputData"))) {
+                const auto orig = HookSafety::InstallEntryDetour(
+                    reinterpret_cast<std::uintptr_t>(fnData),
+                    reinterpret_cast<std::uintptr_t>(&HookGetRawInputData));
+                if (orig) {
+                    gOrigGetRawInputData = reinterpret_cast<FnGetRawInputData>(orig);
+                    dataOk = true;
+                }
+            }
+            if (auto* fnBuf = reinterpret_cast<void*>(::GetProcAddress(user32, "GetRawInputBuffer"))) {
+                const auto orig = HookSafety::InstallEntryDetour(
+                    reinterpret_cast<std::uintptr_t>(fnBuf),
+                    reinterpret_cast<std::uintptr_t>(&HookGetRawInputBuffer));
+                if (orig) {
+                    gOrigGetRawInputBuffer = reinterpret_cast<FnGetRawInputBuffer>(orig);
+                    bufOk = true;
+                }
+            }
+            if (dataOk || bufOk) {
+                RawMouseInput::Get().MarkObserverActive();
+            }
+            logger::info("[Reflex2] raw mouse observer installed (GetRawInputData={} GetRawInputBuffer={})", dataOk, bufOk);
+        });
     }
 
     // ---- NativeSwapChainCaptureScope ------------------------------------------------------------
@@ -221,8 +306,7 @@ namespace TheosRenderPipeline::Reflex2
         probe_ = probe;
         logDir_ = logDir;
         pass_.ConfigureRuntime(probe, logDir);
-        publishedSlot_ = -1;
-        presentIndexInFrame_ = 0;
+        nextSnapshotSeq_ = 0;
         loggedFirstActive_ = false;
         loggedFirstFailure_ = false;
         telemetry_.attached = true;
@@ -291,7 +375,7 @@ namespace TheosRenderPipeline::Reflex2
     }
 
     HRESULT PostFgPresentHook::EnsureSnapshotTextures(ID3D12Device* device, std::size_t idx,
-        ID3D12Resource* depth, ID3D12Resource* ui, ID3D12Resource* hudless)
+        ID3D12Resource* depth, ID3D12Resource* ui)
     {
         auto& s = snapshots_[idx];
         const auto depthDesc = depth->GetDesc();
@@ -312,16 +396,6 @@ namespace TheosRenderPipeline::Reflex2
                 if (FAILED(hr)) { return hr; }
             }
         }
-        if (hudless) {
-            const auto hudDesc = hudless->GetDesc();
-            if (!SameTexDesc(s.hudless.Get(), hudDesc)) {
-                if (s.lastReadFenceValue) { WaitForFenceValue(s.lastReadFenceValue); }
-                s.hudless.Reset();
-                const HRESULT hr = D3D12Helpers::CreateDefaultTexture2D(
-                    device, hudDesc.Width, hudDesc.Height, hudDesc.Format, D3D12_RESOURCE_FLAG_NONE, &s.hudless);
-                if (FAILED(hr)) { return hr; }
-            }
-        }
         return S_OK;
     }
 
@@ -331,7 +405,7 @@ namespace TheosRenderPipeline::Reflex2
         const UINT64 completed = fence_->GetCompletedValue();
         if (completed == UINT64_MAX || completed >= target) { return; }
         if (fenceEvent_ && SUCCEEDED(fence_->SetEventOnCompletion(target, fenceEvent_))) {
-            ::WaitForSingleObject(fenceEvent_, 2000);
+            ::WaitForSingleObject(fenceEvent_, 500);
         }
     }
 
@@ -342,14 +416,35 @@ namespace TheosRenderPipeline::Reflex2
         std::scoped_lock lock(mutex_);
         if (!activeChain_.load(std::memory_order_acquire)) { return -1; }
 
-        // Pick a snapshot slot not currently published and retired by our present queue.
+        // Keep the newest GPU-completed slot intact so the async pacer thread always has a ready slot.
+        int newestCompleted = -1;
+        std::uint64_t bestSeq = 0;
+        for (std::size_t i = 0; i < kSnapshotSlots; ++i) {
+            const auto& s = snapshots_[i];
+            if (!s.valid) { continue; }
+            const bool done = !s.readyFence ||
+                (s.readyFence->GetCompletedValue() != UINT64_MAX &&
+                 s.readyFence->GetCompletedValue() >= s.readyFenceValue);
+            if (done && s.seq > bestSeq) {
+                bestSeq = s.seq;
+                newestCompleted = static_cast<int>(i);
+            }
+        }
+
+        // Pick a slot that is not the newest completed slot and has retired from both queues.
         int chosen = -1;
-        const UINT64 completed = fence_ ? fence_->GetCompletedValue() : UINT64_MAX;
+        const UINT64 presentCompleted = fence_ ? fence_->GetCompletedValue() : UINT64_MAX;
         for (std::size_t attempt = 0; attempt < kSnapshotSlots; ++attempt) {
             const std::size_t candidate = (recordCursor_ + attempt) % kSnapshotSlots;
-            if (static_cast<int>(candidate) == publishedSlot_) { continue; }
-            if (snapshots_[candidate].lastReadFenceValue != 0 &&
-                completed != UINT64_MAX && completed < snapshots_[candidate].lastReadFenceValue) {
+            if (static_cast<int>(candidate) == newestCompleted) { continue; }
+            const auto& s = snapshots_[candidate];
+            if (s.lastReadFenceValue != 0 && presentCompleted != UINT64_MAX &&
+                presentCompleted < s.lastReadFenceValue) {
+                continue;
+            }
+            if (s.valid && s.readyFence &&
+                s.readyFence->GetCompletedValue() != UINT64_MAX &&
+                s.readyFence->GetCompletedValue() < s.readyFenceValue) {
                 continue;
             }
             chosen = static_cast<int>(candidate);
@@ -359,11 +454,12 @@ namespace TheosRenderPipeline::Reflex2
         if (chosen < 0) { return -1; }
 
         if (FAILED(EnsureSnapshotTextures(device, static_cast<std::size_t>(chosen),
-                params.depth, params.ui, params.hudless))) {
+                params.depth, params.ui))) {
             return -1;
         }
 
         auto& s = snapshots_[static_cast<std::size_t>(chosen)];
+        s.valid = false;
         BarrierBatch enter(list);
         enter.Add(params.depth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
         enter.Add(s.depth.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -371,15 +467,10 @@ namespace TheosRenderPipeline::Reflex2
             enter.Add(params.ui, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
             enter.Add(s.ui.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
         }
-        if (params.hudless && s.hudless) {
-            enter.Add(params.hudless, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            enter.Add(s.hudless.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-        }
         enter.Flush();
 
         list->CopyResource(s.depth.Get(), params.depth);
         if (params.ui && s.ui) { list->CopyResource(s.ui.Get(), params.ui); }
-        if (params.hudless && s.hudless) { list->CopyResource(s.hudless.Get(), params.hudless); }
 
         BarrierBatch exit(list);
         exit.Add(params.depth, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
@@ -388,19 +479,12 @@ namespace TheosRenderPipeline::Reflex2
             exit.Add(params.ui, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
             exit.Add(s.ui.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
         }
-        if (params.hudless && s.hudless) {
-            exit.Add(params.hudless, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-            exit.Add(s.hudless.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
-        }
         exit.Flush();
 
         s.params = params;
         s.params.depth = nullptr;
         s.params.ui = nullptr;
-        s.params.hudless = nullptr;
         s.hasUI = (params.ui && s.ui);
-        s.hasHudless = (params.hudless && s.hudless);
-        s.valid = false; // Becomes valid on PublishFrameSnapshot.
         return chosen;
     }
 
@@ -411,28 +495,16 @@ namespace TheosRenderPipeline::Reflex2
         auto& s = snapshots_[static_cast<std::size_t>(snapshotSlot)];
         s.readyFence = readyFence;
         s.readyFenceValue = readyFenceValue;
+        s.seq = ++nextSnapshotSeq_;
         s.valid = true;
-        publishedSlot_ = snapshotSlot;
-        presentIndexInFrame_ = 0;
         warpArmed_.store(true, std::memory_order_release);
-    }
-
-    void PostFgPresentHook::Pause(const char* reason)
-    {
-        warpArmed_.store(false, std::memory_order_release);
-        std::scoped_lock lock(mutex_);
-        publishedSlot_ = -1;
-        presentIndexInFrame_ = 0;
-        telemetry_.activeLastPresent = false;
-        if (reason) { telemetry_.status = reason; }
     }
 
     void PostFgPresentHook::Drain()
     {
         warpArmed_.store(false, std::memory_order_release);
         std::scoped_lock lock(mutex_);
-        publishedSlot_ = -1;
-        presentIndexInFrame_ = 0;
+        for (auto& s : snapshots_) { s.valid = false; }
         WaitForFenceValue(fenceValue_);
     }
 
@@ -441,18 +513,17 @@ namespace TheosRenderPipeline::Reflex2
         warpArmed_.store(false, std::memory_order_release);
         activeChain_.store(nullptr, std::memory_order_release);
         std::scoped_lock lock(mutex_);
-        publishedSlot_ = -1;
-        presentIndexInFrame_ = 0;
         WaitForFenceValue(fenceValue_);
         pass_.ResetAfterRetirement();
         for (auto& s : snapshots_) {
             s.depth.Reset();
             s.ui.Reset();
-            s.hudless.Reset();
             s.readyFence.Reset();
             s.valid = false;
+            s.seq = 0;
             s.lastReadFenceValue = 0;
         }
+        nextSnapshotSeq_ = 0;
         backbufferCopy_.Reset();
         copyWidth_ = copyHeight_ = 0;
         copyFormat_ = DXGI_FORMAT_UNKNOWN;
@@ -507,13 +578,72 @@ namespace TheosRenderPipeline::Reflex2
             return;
         }
 
-        std::scoped_lock lock(mutex_);
+        // Never stall Streamline's / XeFG's / ANR's pacing thread if the render thread
+        // currently holds mutex_ (e.g. during Alt-Tab Drain or RecordFrameSnapshot).
+        std::unique_lock lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) { return; }
         if (chain != activeChain_.load(std::memory_order_acquire) ||
-            publishedSlot_ < 0 || !device_ || !queue_) {
+            !warpArmed_.load(std::memory_order_acquire) ||
+            !device_ || !queue_) {
             return;
         }
-        auto& snap = snapshots_[static_cast<std::size_t>(publishedSlot_)];
-        if (!snap.valid || !snap.depth) { return; }
+
+        // Pick the newest snapshot whose GPU copies have ALREADY completed on the GPU.
+        // This guarantees zero queue->Wait() calls and makes GPU fence deadlocks impossible.
+        int bestIdx = -1;
+        std::uint64_t bestSeq = 0;
+        for (std::size_t i = 0; i < kSnapshotSlots; ++i) {
+            const auto& s = snapshots_[i];
+            if (!s.valid || !s.depth) { continue; }
+            if (s.readyFence) {
+                const UINT64 done = s.readyFence->GetCompletedValue();
+                if (done == UINT64_MAX || done < s.readyFenceValue) { continue; }
+            }
+            if (s.seq > bestSeq) {
+                bestSeq = s.seq;
+                bestIdx = static_cast<int>(i);
+            }
+        }
+        if (bestIdx < 0) { return; }
+        auto& snap = snapshots_[static_cast<std::size_t>(bestIdx)];
+
+        const auto counts = RawMouseInput::Get().Snapshot();
+        const std::int64_t lateDx = snap.params.overlayVisible ? 0 : (counts.totalX - snap.params.polledX);
+        const std::int64_t lateDy = snap.params.overlayVisible ? 0 : (counts.totalY - snap.params.polledY);
+
+        const auto& settings = snap.params.settings;
+        const auto& cal = snap.params.calibration;
+        float totalYaw = static_cast<float>(lateDx) * cal.radPerCountX * settings.strength;
+        float totalPitch = static_cast<float>(lateDy) * cal.radPerCountY * settings.strength;
+        if (!std::isfinite(totalYaw)) { totalYaw = 0.0f; }
+        if (!std::isfinite(totalPitch)) { totalPitch = 0.0f; }
+
+        const float maxRad = std::clamp(settings.maxWarpDegrees, 0.5f, 25.0f) * kDegToRad;
+        const float mag = std::hypot(totalYaw, totalPitch);
+        if (mag > maxRad && mag > 1e-6f) {
+            const float scale = maxRad / mag;
+            totalYaw *= scale;
+            totalPitch *= scale;
+        }
+        totalYaw += settings.testYawDegrees * kDegToRad;
+        totalPitch += settings.testPitchDegrees * kDegToRad;
+
+        // Zero-angle fast bypass: when the camera is not rotating (standing still or
+        // strafing without mouse movement), skip all GPU work so FG pacing stays untouched.
+        if (std::abs(totalYaw) < 0.0002f && std::abs(totalPitch) < 0.0002f) {
+            telemetry_.lastYawDegrees = 0.0f;
+            telemetry_.lastPitchDegrees = 0.0f;
+            telemetry_.lastLateRawX = lateDx;
+            telemetry_.lastLateRawY = lateDy;
+            return;
+        }
+
+        const auto renderedCam = ReconstructCameraRelativeMatrices(snap.params.curCamera);
+        const auto targetCam = BuildRotatedCamera(snap.params.curCamera, totalYaw, totalPitch);
+        if (!renderedCam.valid || !targetCam.valid) {
+            ++telemetry_.skippedPresents;
+            return;
+        }
 
         ComPtr<IDXGISwapChain3> sc3;
         if (FAILED(chain->QueryInterface(IID_PPV_ARGS(&sc3))) || !sc3) {
@@ -538,60 +668,16 @@ namespace TheosRenderPipeline::Reflex2
             return;
         }
 
-        // Compute phase for generated vs real present within this rendered frame.
-        const unsigned k = presentIndexInFrame_++;
-        const unsigned mult = (std::max)(1u, snap.params.expectedMultiplier);
-        const bool isGenerated = (mult > 1u && k + 1u < mult && snap.params.prevCameraValid);
-        const float phase = isGenerated ? (static_cast<float>(k + 1u) / static_cast<float>(mult)) : 1.0f;
-
-        const sl::Constants renderedConst = isGenerated
-            ? InterpolateCameraConstants(snap.params.prevCamera, snap.params.curCamera, phase)
-            : snap.params.curCamera;
-
-        const auto counts = RawMouseInput::Get().Snapshot();
-        const std::int64_t lateDx = snap.params.overlayVisible ? 0 : (counts.totalX - snap.params.polledX);
-        const std::int64_t lateDy = snap.params.overlayVisible ? 0 : (counts.totalY - snap.params.polledY);
-
-        const auto& settings = snap.params.settings;
-        const auto& cal = snap.params.calibration;
-        float lateYaw = static_cast<float>(lateDx) * cal.radPerCountX * settings.strength;
-        float latePitch = static_cast<float>(lateDy) * cal.radPerCountY * settings.strength;
-        if (!std::isfinite(lateYaw)) { lateYaw = 0.0f; }
-        if (!std::isfinite(latePitch)) { latePitch = 0.0f; }
-
-        float genToCurYaw = 0.0f;
-        float genToCurPitch = 0.0f;
-        if (isGenerated) {
-            if (MeasureCameraRotation(renderedConst, snap.params.curCamera, genToCurYaw, genToCurPitch)) {
-                genToCurYaw *= settings.strength;
-                genToCurPitch *= settings.strength;
+        const std::size_t slot = slotCursor_ % kCommandRingSlots;
+        // Never stall the pacer thread if this allocator slot is still in flight on the GPU.
+        if (slotFenceValues_[slot] != 0) {
+            const UINT64 completed = fence_->GetCompletedValue();
+            if (completed == UINT64_MAX || completed < slotFenceValues_[slot]) {
+                ++telemetry_.skippedPresents;
+                return;
             }
         }
-
-        float totalYaw = genToCurYaw + lateYaw;
-        float totalPitch = genToCurPitch + latePitch;
-        const float maxRad = std::clamp(settings.maxWarpDegrees, 0.5f, 25.0f) * kDegToRad;
-        const float mag = std::hypot(totalYaw, totalPitch);
-        if (mag > maxRad && mag > 1e-6f) {
-            const float scale = maxRad / mag;
-            totalYaw *= scale;
-            totalPitch *= scale;
-        }
-        totalYaw += settings.testYawDegrees * kDegToRad;
-        totalPitch += settings.testPitchDegrees * kDegToRad;
-
-        const auto renderedCam = ReconstructCameraRelativeMatrices(renderedConst);
-        const auto targetCam = BuildRotatedCamera(renderedConst, totalYaw, totalPitch);
-        if (!renderedCam.valid || !targetCam.valid) {
-            ++telemetry_.skippedPresents;
-            return;
-        }
-
-        const std::size_t slot = slotCursor_ % SourceDLSSG::kCommandSlots;
         ++slotCursor_;
-        if (slotFenceValues_[slot] != 0) {
-            WaitForFenceValue(slotFenceValues_[slot]);
-        }
 
         if (FAILED(allocators_[slot]->Reset()) ||
             FAILED(list_->Reset(allocators_[slot].Get(), nullptr))) {
@@ -620,24 +706,20 @@ namespace TheosRenderPipeline::Reflex2
                 uiTex = snap.ui.Get();
             }
         }
-        ID3D12Resource* hudlessTex = backbufferCopy_.Get();
-        if (!isGenerated && snap.hasHudless && snap.hudless) {
-            const auto hd = snap.hudless->GetDesc();
-            if (hd.Width == dstDesc.Width && hd.Height == dstDesc.Height &&
-                TypedColorFormat(hd.Format) == TypedColorFormat(dstDesc.Format)) {
-                hudlessTex = snap.hudless.Get();
-            }
-        }
 
+        // Always source both Backbuffer and HudlessColor from backbufferCopy_ (the exact
+        // frame being flipped) so delta-blend never mixes pixels across different frames.
         WarpInputs inputs{};
         inputs.backbuffer = backbufferCopy_.Get();
-        inputs.hudless = hudlessTex;
+        inputs.hudless = backbufferCopy_.Get();
         inputs.ui = uiTex;
         inputs.depth = snap.depth.Get();
         inputs.destination = backbuffer.Get();
         inputs.depthInverted = renderedCam.depthInverted;
         inputs.premultipliedUI = true;
-        inputs.useMatrixBuffer = settings.useMatrixBuffer;
+        // Post-FG runs immediately before native Present, so pointer matrices give the
+        // same latency while letting nvngx_latewarp.dll use its lower-noise gather kernel (< 2 deg).
+        inputs.useMatrixBuffer = false;
         inputs.noWarpDistance = snap.params.inFirstPerson ? settings.noWarpDistance : 0.0f;
         inputs.renderedWorldToView = renderedCam.worldToView;
         inputs.renderedViewToClip = renderedCam.viewToClip;
@@ -666,11 +748,6 @@ namespace TheosRenderPipeline::Reflex2
             return;
         }
 
-        // Wait on the GPU for the render thread's private snapshot copies before reading them.
-        if (snap.readyFence && snap.readyFenceValue != 0) {
-            queue_->Wait(snap.readyFence.Get(), snap.readyFenceValue);
-        }
-
         ID3D12CommandList* lists[] = { list_.Get() };
         queue_->ExecuteCommandLists(1, lists);
         const UINT64 signalVal = ++fenceValue_;
@@ -691,7 +768,7 @@ namespace TheosRenderPipeline::Reflex2
         if (!loggedFirstActive_) {
             loggedFirstActive_ = true;
             logger::info("[Reflex2] post-FG Frame Warp active: backend={} {}x{} ui={} mult=x{} matrixBuffer={} maskDist={:.0f}",
-                BackendModeName(usedBackend), width, height, uiTex != nullptr, mult,
+                BackendModeName(usedBackend), width, height, uiTex != nullptr, snap.params.expectedMultiplier,
                 settings.useMatrixBuffer, inputs.noWarpDistance);
         }
     }

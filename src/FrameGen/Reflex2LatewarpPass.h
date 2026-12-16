@@ -77,6 +77,8 @@ namespace TheosRenderPipeline::Reflex2
     class LatewarpPass
     {
     public:
+        static constexpr std::size_t kWarpSlots = 8;
+
         LatewarpPass() = default;
         ~LatewarpPass();
         LatewarpPass(const LatewarpPass&) = delete;
@@ -132,20 +134,20 @@ namespace TheosRenderPipeline::Reflex2
         Microsoft::WRL::ComPtr<ID3D12Resource> maskTex_;
         UINT maskWidth_{};
         UINT maskHeight_{};
-        std::array<Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>, SourceDLSSG::kCommandSlots> maskHeaps_;
-        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, SourceDLSSG::kCommandSlots> maskCBs_;
-        std::array<void*, SourceDLSSG::kCommandSlots> maskCBMapped_{};
+        std::array<Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>, kWarpSlots> maskHeaps_;
+        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kWarpSlots> maskCBs_;
+        std::array<void*, kWarpSlots> maskCBMapped_{};
 
         // Per-slot 128-byte persistently mapped Latewarp.MatrixBuffer upload buffers.
-        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, SourceDLSSG::kCommandSlots> matrixBuffers_;
-        std::array<float*, SourceDLSSG::kCommandSlots> matrixMapped_{};
+        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kWarpSlots> matrixBuffers_;
+        std::array<float*, kWarpSlots> matrixMapped_{};
 
         // Built-in D3D12 compute shader pipeline.
         Microsoft::WRL::ComPtr<ID3D12RootSignature> shaderRoot_;
         Microsoft::WRL::ComPtr<ID3D12PipelineState> shaderPso_;
-        std::array<Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>, SourceDLSSG::kCommandSlots> shaderHeaps_;
-        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, SourceDLSSG::kCommandSlots> shaderCBs_;
-        std::array<void*, SourceDLSSG::kCommandSlots> shaderCBMapped_{};
+        std::array<Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>, kWarpSlots> shaderHeaps_;
+        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kWarpSlots> shaderCBs_;
+        std::array<void*, kWarpSlots> shaderCBMapped_{};
         std::string shaderStatus_{ "not initialized" };
 
         // NVIDIA NGX Latewarp (feature 15) state.

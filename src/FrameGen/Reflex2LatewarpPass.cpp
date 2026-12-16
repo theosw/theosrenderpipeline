@@ -368,7 +368,7 @@ void main(uint3 id : SV_DispatchThreadID)
             hr = device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&maskPso_));
             if (FAILED(hr)) { maskRoot_.Reset(); return hr; }
 
-            for (std::size_t i = 0; i < SourceDLSSG::kCommandSlots; ++i) {
+            for (std::size_t i = 0; i < kWarpSlots; ++i) {
                 D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
                 heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
                 heapDesc.NumDescriptors = 2; // 1 SRV + 1 UAV
@@ -577,7 +577,7 @@ void main(uint3 id : SV_DispatchThreadID)
             return hr;
         }
 
-        for (std::size_t i = 0; i < SourceDLSSG::kCommandSlots; ++i) {
+        for (std::size_t i = 0; i < kWarpSlots; ++i) {
             D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
             heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
             heapDesc.NumDescriptors = 6; // 5 SRVs + 1 UAV
@@ -983,7 +983,7 @@ void main(uint3 id : SV_DispatchThreadID)
         BackendMode requestedBackend, const WarpInputs& inputs,
         BackendMode* outUsedBackend, std::string* outStatus)
     {
-        if (!device || !list || slot >= SourceDLSSG::kCommandSlots ||
+        if (!device || !list || slot >= kWarpSlots ||
             !inputs.hudless || !inputs.depth || !inputs.destination) {
             if (outStatus) { *outStatus = "missing warp inputs"; }
             return S_FALSE;
