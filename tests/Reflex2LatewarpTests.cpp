@@ -129,6 +129,7 @@ namespace
         orig.maxWarpDegrees = 15.0f;
         orig.fgMaxWarpDegrees = 9.5f;
         orig.noWarpDistance = 72.5f;
+        orig.maskMarginPx = 5;
         orig.debugView = true;        // Session-only; must not persist.
         orig.testYawDegrees = 4.5f;   // Session-only; must not persist.
         orig.testPitchDegrees = -2.0f;
@@ -150,6 +151,7 @@ namespace
         CHECK(std::abs(loaded.maxWarpDegrees - 15.0f) < 1e-4f);
         CHECK(std::abs(loaded.fgMaxWarpDegrees - 9.5f) < 1e-4f);
         CHECK(std::abs(loaded.noWarpDistance - 72.5f) < 1e-4f);
+        CHECK(loaded.maskMarginPx == 5);
         CHECK(loaded.debugView == false);
         CHECK(loaded.testYawDegrees == 0.0f);
         CHECK(loaded.testPitchDegrees == 0.0f);
@@ -163,6 +165,7 @@ namespace
         bad.maxWarpDegrees = 100.0f;
         bad.fgMaxWarpDegrees = 50.0f;
         bad.noWarpDistance = -10.0f;
+        bad.maskMarginPx = 99;
         const Settings clean = SanitizeSettings(bad);
         CHECK(clean.backend == BackendMode::Auto);
         CHECK(clean.inputDelayMs == 40);
@@ -172,6 +175,7 @@ namespace
         CHECK(clean.maxWarpDegrees == 25.0f);
         CHECK(clean.fgMaxWarpDegrees == 25.0f);
         CHECK(clean.noWarpDistance == 0.0f);
+        CHECK(clean.maskMarginPx == 8);
     }
 
     void TestRuntimeProbe()
@@ -719,6 +723,7 @@ namespace
         in.premultipliedUI = true;
         in.fillEdgesAndHoles = true;
         in.noWarpDistance = 0.5f; // Masks y >= 96 (near foreground), warps y < 96 (far world).
+        in.maskMarginPx = 0;
         in.renderedWorldToView = rendered.worldToView;
         in.renderedViewToClip = rendered.viewToClip;
         in.targetWorldToView = target.worldToView;
@@ -814,6 +819,236 @@ namespace
         // 4. Newly uncovered right border pixel (x=125, y=20) must be filled with BLUE from NextReal donor!
         const auto* rightEdge = pixelAt(125, 20);
         CHECK(rightEdge[0] < 10 && rightEdge[1] < 10 && rightEdge[2] > 240);
+
+        const D3D12_RANGE noWrite{ 0, 0 };
+        readback->Unmap(0, &noWrite);
+        pass.ResetAfterRetirement();
+    }
+
+    // Verifies rolling unoccluded BgCache carries real background behind a masked weapon
+    // across frames and fills the disocclusion hole cleanly with ZERO weapon ghosting.
+    void TestRollingBgCacheHoleFill()
+    {
+        ComPtr<IDXGIFactory4> factory;
+        if (FAILED(::CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) { return; }
+        ComPtr<IDXGIAdapter> warpAdapter;
+        if (FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warpAdapter)))) { return; }
+        ComPtr<ID3D12Device> device;
+        if (FAILED(::D3D12CreateDevice(warpAdapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device)))) { return; }
+
+        D3D12_COMMAND_QUEUE_DESC qd{};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        ComPtr<ID3D12CommandQueue> queue;
+        CHECK(SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))));
+        ComPtr<ID3D12CommandAllocator> alloc;
+        CHECK(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))));
+        ComPtr<ID3D12GraphicsCommandList> list;
+        CHECK(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list))));
+        ComPtr<ID3D12Fence> fence;
+        CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
+        HANDLE fenceEvent = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+        constexpr UINT kW = 128;
+        constexpr UINT kH = 128;
+        auto createTex = [&](DXGI_FORMAT fmt, ComPtr<ID3D12Resource>& out) {
+            D3D12_HEAP_PROPERTIES heap{ D3D12_HEAP_TYPE_DEFAULT };
+            D3D12_RESOURCE_DESC desc{};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            desc.Width = kW;
+            desc.Height = kH;
+            desc.DepthOrArraySize = 1;
+            desc.MipLevels = 1;
+            desc.Format = fmt;
+            desc.SampleDesc.Count = 1;
+            return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&out)));
+        };
+
+        ComPtr<ID3D12Resource> frame1Color, frame1Depth, frame2Color, frame2Depth, dest;
+        CHECK(createTex(DXGI_FORMAT_R8G8B8A8_UNORM, frame1Color));
+        CHECK(createTex(DXGI_FORMAT_R32_FLOAT, frame1Depth));
+        CHECK(createTex(DXGI_FORMAT_R8G8B8A8_UNORM, frame2Color));
+        CHECK(createTex(DXGI_FORMAT_R32_FLOAT, frame2Depth));
+        CHECK(createTex(DXGI_FORMAT_R8G8B8A8_UNORM, dest));
+
+        auto uploadTex = [&](ID3D12Resource* target, const void* pixels, UINT bpp, ComPtr<ID3D12Resource>& staging) {
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+            UINT rows{};
+            UINT64 rowBytes{}, totalBytes{};
+            const auto desc = target->GetDesc();
+            device->GetCopyableFootprints(&desc, 0, 1, 0, &fp, &rows, &rowBytes, &totalBytes);
+
+            D3D12_HEAP_PROPERTIES upHeap{ D3D12_HEAP_TYPE_UPLOAD };
+            D3D12_RESOURCE_DESC bufDesc{};
+            bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            bufDesc.Width = totalBytes;
+            bufDesc.Height = 1;
+            bufDesc.DepthOrArraySize = 1;
+            bufDesc.MipLevels = 1;
+            bufDesc.SampleDesc.Count = 1;
+            bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            CHECK(SUCCEEDED(device->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&staging))));
+
+            std::uint8_t* dst = nullptr;
+            D3D12_RANGE none{ 0, 0 };
+            CHECK(SUCCEEDED(staging->Map(0, &none, reinterpret_cast<void**>(&dst))));
+            const auto* src = static_cast<const std::uint8_t*>(pixels);
+            for (UINT y = 0; y < kH; ++y) {
+                std::memcpy(dst + fp.Offset + static_cast<std::size_t>(y) * fp.Footprint.RowPitch,
+                    src + static_cast<std::size_t>(y) * kW * bpp, static_cast<std::size_t>(kW) * bpp);
+            }
+            staging->Unmap(0, nullptr);
+
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition = { target, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST };
+            list->ResourceBarrier(1, &b);
+            D3D12_TEXTURE_COPY_LOCATION srcLoc{ staging.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, fp };
+            D3D12_TEXTURE_COPY_LOCATION dstLoc{ target, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+            list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+            b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+            list->ResourceBarrier(1, &b);
+        };
+
+        // Frame 1: pure unoccluded CYAN world (z=0.95 everywhere).
+        std::vector<std::uint8_t> f1Color(kW * kH * 4, 0);
+        std::vector<float> f1Depth(kW * kH, 0.95f);
+        for (UINT i = 0; i < kW * kH; ++i) {
+            f1Color[i * 4 + 0] = 0;
+            f1Color[i * 4 + 1] = 220;
+            f1Color[i * 4 + 2] = 220;
+            f1Color[i * 4 + 3] = 255;
+        }
+        // Frame 2: dark background (20,20,20) with a wide YELLOW foreground weapon (z=0.25) at x in [52..84].
+        std::vector<std::uint8_t> f2Color(kW * kH * 4, 0);
+        std::vector<float> f2Depth(kW * kH, 0.95f);
+        for (UINT y = 0; y < kH; ++y) {
+            for (UINT x = 0; x < kW; ++x) {
+                const std::size_t idx = (static_cast<std::size_t>(y) * kW + x) * 4;
+                if (x >= 52 && x <= 84) {
+                    f2Color[idx + 0] = 255;
+                    f2Color[idx + 1] = 255;
+                    f2Color[idx + 2] = 0;
+                    f2Color[idx + 3] = 255;
+                    f2Depth[static_cast<std::size_t>(y) * kW + x] = 0.25f;
+                } else {
+                    f2Color[idx + 0] = 20;
+                    f2Color[idx + 1] = 20;
+                    f2Color[idx + 2] = 20;
+                    f2Color[idx + 3] = 255;
+                }
+            }
+        }
+
+        ComPtr<ID3D12Resource> s1, s2, s3, s4;
+        uploadTex(frame1Color.Get(), f1Color.data(), 4, s1);
+        uploadTex(frame1Depth.Get(), f1Depth.data(), 4, s2);
+        uploadTex(frame2Color.Get(), f2Color.data(), 4, s3);
+        uploadTex(frame2Depth.Get(), f2Depth.data(), 4, s4);
+
+        const auto cam1 = MakeTestCamera(false, false);
+        const auto m1 = ReconstructCameraRelativeMatrices(cam1);
+        const auto t2 = BuildRotatedCamera(cam1, 5.0f * kDegToRad, 0.0f);
+
+        LatewarpPass pass;
+        // Pass 1 (seq=1): populates rolling BgCache with unoccluded CYAN world.
+        WarpInputs in1{};
+        in1.hudless = frame1Color.Get();
+        in1.depth = frame1Depth.Get();
+        in1.destination = dest.Get();
+        in1.depthInverted = false;
+        in1.fillEdgesAndHoles = true;
+        in1.noWarpDistance = 0.5f;
+        in1.maskMarginPx = 0;
+        in1.renderedCamera = cam1;
+        in1.renderedWorldToView = m1.worldToView;
+        in1.renderedViewToClip = m1.viewToClip;
+        in1.targetWorldToView = m1.worldToView;
+        in1.targetViewToClip = m1.viewToClip;
+        in1.bgSourceColor = frame1Color.Get();
+        in1.bgSourceDepth = frame1Depth.Get();
+        in1.bgSourceCamera = cam1;
+        in1.bgSourceSeq = 1;
+        in1.hasBgSource = true;
+        CHECK(pass.Record(device.Get(), list.Get(), 0, BackendMode::BuiltinShader, in1) == S_OK);
+
+        // Pass 2 (seq=2): weapon now occludes [52..84], warp +5 deg right uncovers x=46..51 from behind weapon.
+        WarpInputs in2{};
+        in2.hudless = frame2Color.Get();
+        in2.depth = frame2Depth.Get();
+        in2.destination = dest.Get();
+        in2.depthInverted = false;
+        in2.fillEdgesAndHoles = true;
+        in2.noWarpDistance = 0.5f;
+        in2.maskMarginPx = 0;
+        in2.renderedCamera = cam1;
+        in2.renderedWorldToView = m1.worldToView;
+        in2.renderedViewToClip = m1.viewToClip;
+        in2.targetWorldToView = t2.worldToView;
+        in2.targetViewToClip = t2.viewToClip;
+        in2.bgSourceColor = frame2Color.Get();
+        in2.bgSourceDepth = frame2Depth.Get();
+        in2.bgSourceCamera = cam1;
+        in2.bgSourceSeq = 2;
+        in2.hasBgSource = true;
+        CHECK(pass.Record(device.Get(), list.Get(), 1, BackendMode::BuiltinShader, in2) == S_OK);
+
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        UINT rows{};
+        UINT64 rowBytes{}, totalBytes{};
+        const auto dstDesc = dest->GetDesc();
+        device->GetCopyableFootprints(&dstDesc, 0, 1, 0, &fp, &rows, &rowBytes, &totalBytes);
+
+        D3D12_HEAP_PROPERTIES rbHeap{ D3D12_HEAP_TYPE_READBACK };
+        D3D12_RESOURCE_DESC rbDesc{};
+        rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rbDesc.Width = totalBytes;
+        rbDesc.Height = 1;
+        rbDesc.DepthOrArraySize = 1;
+        rbDesc.MipLevels = 1;
+        rbDesc.SampleDesc.Count = 1;
+        rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ComPtr<ID3D12Resource> readback;
+        CHECK(SUCCEEDED(device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))));
+
+        D3D12_RESOURCE_BARRIER toSrc{};
+        toSrc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toSrc.Transition = { dest.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE };
+        list->ResourceBarrier(1, &toSrc);
+        D3D12_TEXTURE_COPY_LOCATION srcLoc{ dest.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+        D3D12_TEXTURE_COPY_LOCATION dstLoc{ readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, fp };
+        list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+
+        CHECK(SUCCEEDED(list->Close()));
+        ID3D12CommandList* lists[] = { list.Get() };
+        queue->ExecuteCommandLists(1, lists);
+        CHECK(SUCCEEDED(queue->Signal(fence.Get(), 1)));
+        if (fence->GetCompletedValue() < 1) {
+            CHECK(SUCCEEDED(fence->SetEventOnCompletion(1, fenceEvent)));
+            ::WaitForSingleObject(fenceEvent, 10000);
+        }
+        ::CloseHandle(fenceEvent);
+
+        const std::uint8_t* mapped = nullptr;
+        D3D12_RANGE readRange{ 0, static_cast<SIZE_T>(totalBytes) };
+        CHECK(SUCCEEDED(readback->Map(0, &readRange, reinterpret_cast<void**>(const_cast<std::uint8_t**>(&mapped)))));
+        const auto pixelAt = [&](UINT x, UINT y) {
+            return mapped + fp.Offset + static_cast<std::size_t>(y) * fp.Footprint.RowPitch + static_cast<std::size_t>(x) * 4;
+        };
+
+        // 1. Held weapon interior (x=68, y=64) must remain YELLOW (never overwritten by BgCache).
+        const auto* weaponPx = pixelAt(68, 64);
+        CHECK(weaponPx[0] > 240 && weaponPx[1] > 240 && weaponPx[2] < 10);
+
+        // 2. Disocclusion hole just LEFT of the weapon (x=48, y=64) must be filled with
+        //    Frame 1's CYAN background from rolling BgCache — ZERO yellow weapon ghosting!
+        const auto* holePx = pixelAt(48, 64);
+        CHECK(holePx[0] < 20 && holePx[1] > 200 && holePx[2] > 200);
 
         const D3D12_RANGE noWrite{ 0, 0 };
         readback->Unmap(0, &noWrite);
@@ -974,6 +1209,7 @@ int main()
     TestTimestampedMouseRing();
     TestNgxParameterContract();
     TestBuiltinD3D12WarpExecution();
+    TestRollingBgCacheHoleFill();
     TestDonorMatrixLeadCapAndSteamVdf();
     TestVtableRehookNoCycle();
 

@@ -46,14 +46,23 @@ namespace TheosRenderPipeline::Reflex2
         ID3D12Resource* prevRealDepth{};
         float targetToPrev[16]{};
         bool hasPrevReal{ false };
+        // Optional rolling unoccluded background cache update (runs once per new real bgSourceSeq):
+        // remembers real world pixels behind wide 1P weapons / 3P character across multiple frames.
+        ID3D12Resource* bgSourceColor{};
+        ID3D12Resource* bgSourceDepth{};
+        sl::Constants bgSourceCamera{};
+        sl::Constants renderedCamera{};
+        std::uint64_t bgSourceSeq{ 0 };
+        bool hasBgSource{ false };
         // Optional generated-frame depth alignment: when true, reprojects `depth` from
         // `depthSource*` (curCamera, phase=1.0) back to `rendered*` (interpolated phase)
         // before running Latewarp so world depth silhouettes match generated frame color.
         bool reprojectDepthFromSource{ false };
         DirectX::XMFLOAT4X4 depthSourceWorldToView{};
         DirectX::XMFLOAT4X4 depthSourceViewToClip{};
-        // Optional depth-based 1st-person no-warp mask (if noWarpMask == nullptr and noWarpDistance > 0).
+        // Optional depth-based 1st-person no-warp mask (unioned with 1P object mask) and dilation margin.
         float noWarpDistance{};
+        int maskMarginPx{ 3 };
         float cameraNear{ 0.1f };
         float cameraFar{ 10000.0f };
         DirectX::XMFLOAT4X4 renderedWorldToView{};
@@ -128,11 +137,14 @@ namespace TheosRenderPipeline::Reflex2
         HRESULT EnsureOutputTarget(ID3D12Device* device, UINT width, UINT height, DXGI_FORMAT format);
         HRESULT EnsureMaskResources(ID3D12Device* device, UINT width, UINT height);
         HRESULT EnsureDepthReprojResources(ID3D12Device* device, UINT width, UINT height);
+        HRESULT EnsureBgCacheResources(ID3D12Device* device, UINT width, UINT height, DXGI_FORMAT format);
         HRESULT EnsureMatrixBuffers(ID3D12Device* device);
         HRESULT EnsureShaderPipeline(ID3D12Device* device);
         bool EnsureNvidiaInitialized(ID3D12Device* device);
         ID3D12Resource* RecordDepthNoWarpMask(ID3D12Device* device, ID3D12GraphicsCommandList* list,
             std::size_t slot, const WarpInputs& inputs);
+        void RecordUpdateBgCache(ID3D12Device* device, ID3D12GraphicsCommandList* list,
+            std::size_t slot, const WarpInputs& inputs, ID3D12Resource* activeMask);
         ID3D12Resource* RecordReprojectedDepth(ID3D12Device* device, ID3D12GraphicsCommandList* list,
             std::size_t slot, const WarpInputs& inputs, ID3D12Resource* activeMask);
         HRESULT RecordNvidia(ID3D12Device* device, ID3D12GraphicsCommandList* list, std::size_t slot,
@@ -175,6 +187,22 @@ namespace TheosRenderPipeline::Reflex2
         std::array<Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>, kWarpSlots> depthReprojHeaps_;
         std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kWarpSlots> depthReprojCBs_;
         std::array<void*, kWarpSlots> depthReprojCBMapped_{};
+
+        // Rolling unoccluded background cache (ping-pong color + R32_FLOAT depth, updated once per real frame).
+        Microsoft::WRL::ComPtr<ID3D12RootSignature> bgCacheRoot_;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> bgCachePso_;
+        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> bgCacheColor_;
+        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> bgCacheDepth_;
+        std::array<Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>, kWarpSlots> bgCacheHeaps_;
+        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kWarpSlots> bgCacheCBs_;
+        std::array<void*, kWarpSlots> bgCacheCBMapped_{};
+        UINT bgCacheWidth_{};
+        UINT bgCacheHeight_{};
+        DXGI_FORMAT bgCacheFormat_{ DXGI_FORMAT_UNKNOWN };
+        std::size_t bgCacheIdx_{ 0 };
+        bool bgCacheValid_{ false };
+        std::uint64_t bgCacheSeq_{ 0 };
+        sl::Constants bgCacheCam_{};
 
         // Per-slot 128-byte persistently mapped Latewarp.MatrixBuffer upload buffers.
         std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kWarpSlots> matrixBuffers_;

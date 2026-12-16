@@ -550,7 +550,9 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                 if (ImGui::SliderInt(TR("Input delay"), &r2.inputDelayMs, 0, 40, TR("%d ms"))) { r2LiveChanged = true; }
                 DrawSettingsHelp(TR("Samples a slightly older mouse report to shrink uncovered screen borders on lower base FPS or wide displays."));
                 if (ImGui::Checkbox(TR("Fill edges & holes from real frames"), &r2.fillEdgesAndHoles)) { r2LiveChanged = true; }
-                DrawSettingsHelp(TR("Reprojects real frames before and after generated frames to fill uncovered screen edges and disocclusion holes behind weapons or the 3rd-person player."));
+                DrawSettingsHelp(TR("Reprojects real frames and a rolling unoccluded background cache to fill uncovered screen edges and disocclusion holes behind weapons or the 3rd-person player."));
+                if (ImGui::SliderInt(TR("Mask margin"), &r2.maskMarginPx, 0, 8, TR("%d px"))) { r2LiveChanged = true; }
+                DrawSettingsHelp(TR("Expands the held 1st-person weapon and 3rd-person player mask in render pixels (default 3 px) to catch DLSS edges, hair, and weapon glows."));
                 if (ImGui::Checkbox(TR("Smooth uncovered edges"), &r2.edgeBlend)) { r2LiveChanged = true; }
                 DrawSettingsHelp(TR("Applies a directional motion blur along newly uncovered screen borders when neither real donor frame covers them."));
                 if (ImGui::Checkbox(TR("Debug overlay tint (session)"), &reflex2DebugView_)) { r2LiveChanged = true; }

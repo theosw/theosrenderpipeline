@@ -2745,6 +2745,15 @@ namespace TheosRenderPipeline::SourceDLSSG
 		inputs.fillEdgesAndHoles = settings.fillEdgesAndHoles;
 		inputs.debugView = settings.debugView;
 		inputs.noWarpDistance = inFirstPerson ? settings.noWarpDistance : 0.0f;
+		inputs.maskMarginPx = settings.maskMarginPx;
+		inputs.renderedCamera = frameConstants_;
+		if (settings.fillEdgesAndHoles && warpHudless && warpDepth) {
+			inputs.bgSourceColor = warpHudless;
+			inputs.bgSourceDepth = warpDepth;
+			inputs.bgSourceCamera = frameConstants_;
+			inputs.bgSourceSeq = FrameIndex() + 1;
+			inputs.hasBgSource = true;
+		}
 		inputs.renderedWorldToView = renderedCam.worldToView;
 		inputs.renderedViewToClip = renderedCam.viewToClip;
 		inputs.targetWorldToView = targetCam.worldToView;

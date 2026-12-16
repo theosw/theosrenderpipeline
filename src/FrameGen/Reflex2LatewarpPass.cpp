@@ -45,14 +45,14 @@ namespace TheosRenderPipeline::Reflex2
             std::uint32_t depthInverted{};
             float depthThreshold{};
             std::uint32_t useObjects{};
+            std::uint32_t useDepthFallback{};
             std::uint32_t band{};
             std::uint32_t targetGroup{};
-            std::uint32_t padding{};
         };
         constexpr UINT kMaskCBAlignedSize = (sizeof(DepthMaskCB) + 255u) & ~255u;
 
-        // Converts either exact packed object classification (1 = 1P hands/weapons,
-        // 2 = 3P player character) or raw hardware depth to an R8_UNORM NoWarpMask.
+        // Converts exact packed object classification (1 = 1P hands/weapons, 2 = 3P player)
+        // unioned with optional 1P near-depth threshold into a dilated R8_UNORM NoWarpMask.
         constexpr char kDepthMaskShader[] = R"(
 cbuffer MaskConstants : register(b0)
 {
@@ -61,6 +61,7 @@ cbuffer MaskConstants : register(b0)
     uint DepthInverted;
     float DepthThreshold;
     uint UseObjects;
+    uint UseDepthFallback;
     uint Band;
     uint TargetGroup;
 };
@@ -78,38 +79,162 @@ bool IsTargetObject(int2 p)
         abs(z - d) <= max(0.00000024, abs(d) * 0.000002);
 }
 
+bool IsFixedPixel(int2 p)
+{
+    if (UseObjects != 0 && IsTargetObject(p)) { return true; }
+    if (UseDepthFallback != 0) {
+        const float d = DepthTex.Load(int3(p, 0));
+        if (isfinite(d)) {
+            const bool isNear = (DepthInverted != 0) ? (d > DepthThreshold) : (d < DepthThreshold);
+            if (isNear) { return true; }
+        }
+    }
+    return false;
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= Width || id.y >= Height) return;
-    if (UseObjects != 0) {
-        const int2 p = int2(id.xy);
-        bool fixedPixel = IsTargetObject(p);
-        if (!fixedPixel && Band != 0) {
-            const int2 maxC = int2(int(Width) - 1, int(Height) - 1);
-            fixedPixel =
-                IsTargetObject(clamp(p + int2(1, 0), int2(0, 0), maxC)) ||
-                IsTargetObject(clamp(p - int2(1, 0), int2(0, 0), maxC)) ||
-                IsTargetObject(clamp(p + int2(0, 1), int2(0, 0), maxC)) ||
-                IsTargetObject(clamp(p - int2(0, 1), int2(0, 0), maxC));
-            if (!fixedPixel && Band >= 2) {
-                fixedPixel =
-                    IsTargetObject(clamp(p + int2(2, 0), int2(0, 0), maxC)) ||
-                    IsTargetObject(clamp(p - int2(2, 0), int2(0, 0), maxC)) ||
-                    IsTargetObject(clamp(p + int2(0, 2), int2(0, 0), maxC)) ||
-                    IsTargetObject(clamp(p - int2(0, 2), int2(0, 0), maxC)) ||
-                    IsTargetObject(clamp(p + int2(1, 1), int2(0, 0), maxC)) ||
-                    IsTargetObject(clamp(p - int2(1, 1), int2(0, 0), maxC)) ||
-                    IsTargetObject(clamp(p + int2(1, -1), int2(0, 0), maxC)) ||
-                    IsTargetObject(clamp(p - int2(1, -1), int2(0, 0), maxC));
+    const int2 p = int2(id.xy);
+    bool fixedPixel = IsFixedPixel(p);
+    if (!fixedPixel && Band > 0) {
+        const int r = min(int(Band), 8);
+        const int r2 = r * r + 1;
+        const int2 maxC = int2(int(Width) - 1, int(Height) - 1);
+        for (int dy = -r; dy <= r && !fixedPixel; ++dy) {
+            for (int dx = -r; dx <= r; ++dx) {
+                if ((dx == 0 && dy == 0) || (dx * dx + dy * dy > r2)) { continue; }
+                if (IsFixedPixel(clamp(p + int2(dx, dy), int2(0, 0), maxC))) {
+                    fixedPixel = true;
+                    break;
+                }
             }
         }
-        MaskOut[id.xy] = fixedPixel ? 1.0 : 0.0;
+    }
+    MaskOut[id.xy] = fixedPixel ? 1.0 : 0.0;
+}
+)";
+
+        struct alignas(16) BgCacheCB
+        {
+            float curToPrev[16]{};
+            std::uint32_t width{};
+            std::uint32_t height{};
+            std::uint32_t depthWidth{};
+            std::uint32_t depthHeight{};
+            std::uint32_t hasMask{};
+            std::uint32_t hasPrevBg{};
+            std::uint32_t depthInverted{};
+            std::uint32_t padding{};
+        };
+        constexpr UINT kBgCacheCBAlignedSize = (sizeof(BgCacheCB) + 255u) & ~255u;
+
+        // Maintains a rolling unoccluded background color + depth cache (updated once per real frame).
+        // Unmasked pixels store fresh clean scene + depth; masked pixels (1P weapon / 3P player)
+        // reproject strictly deeper unoccluded pixels from the previous background cache or write
+        // sentinel depth (-1.0) so foreground weapon/character pixels are NEVER stored in the cache.
+        constexpr char kBgCacheShader[] = R"(
+cbuffer BgCacheConstants : register(b0)
+{
+    row_major float4x4 CurToPrev;
+    uint Width;
+    uint Height;
+    uint DepthWidth;
+    uint DepthHeight;
+    uint HasMask;
+    uint HasPrevBg;
+    uint DepthInverted;
+    uint Padding;
+};
+
+Texture2D<float4> SrcColor : register(t0);
+Texture2D<float> SrcDepth : register(t1);
+Texture2D<float> MaskTex : register(t2);
+Texture2D<float4> PrevBgColor : register(t3);
+Texture2D<float> PrevBgDepth : register(t4);
+RWTexture2D<float4> DstBgColor : register(u0);
+RWTexture2D<float> DstBgDepth : register(u1);
+SamplerState LinearClamp : register(s0);
+
+float InvDistProxy(float z)
+{
+    return (DepthInverted != 0) ? max(z, 0.0) : max(1.0 - z, 0.0);
+}
+
+bool IsStrictlyFurther(float candidateZ, float refZ)
+{
+    if (candidateZ < 0.0 || !isfinite(candidateZ) || !isfinite(refZ)) { return false; }
+    const float cInv = InvDistProxy(candidateZ);
+    const float rInv = InvDistProxy(refZ);
+    return cInv < rInv * 0.85 && (rInv - cInv) > 0.0002;
+}
+
+float LoadSrcDepthPoint(float2 uv)
+{
+    const int2 dc = clamp(int2(uv * float2(DepthWidth, DepthHeight)), int2(0, 0), int2(int(DepthWidth) - 1, int(DepthHeight) - 1));
+    return SrcDepth.Load(int3(dc, 0));
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= Width || id.y >= Height) return;
+    const float2 size = float2(Width, Height);
+    const float2 uv = (float2(id.xy) + 0.5) / size;
+    const int2 dc = clamp(int2(uv * float2(DepthWidth, DepthHeight)), int2(0, 0), int2(int(DepthWidth) - 1, int(DepthHeight) - 1));
+    const float curZ = SrcDepth.Load(int3(dc, 0));
+    const bool masked = (HasMask != 0) && (MaskTex.Load(int3(dc, 0)) > 0.5);
+
+    if (!masked) {
+        DstBgColor[id.xy] = SrcColor.Load(int3(id.xy, 0));
+        DstBgDepth[id.xy] = isfinite(curZ) ? curZ : -1.0;
         return;
     }
-    const float d = DepthTex.Load(int3(id.xy, 0));
-    const bool isNear = (DepthInverted != 0) ? (d > DepthThreshold) : (d < DepthThreshold);
-    MaskOut[id.xy] = isNear ? 1.0 : 0.0;
+
+    if (HasPrevBg != 0) {
+        const float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        const float farZ = (DepthInverted != 0) ? 0.0001 : 0.9999;
+        // Find closest foreground depth near this masked pixel (handles dilated mask borders).
+        float fgZ = curZ;
+        float fgInv = InvDistProxy(curZ);
+        const int2 maxDc = int2(int(DepthWidth) - 1, int(DepthHeight) - 1);
+        static const int2 kOff[4] = { int2(2, 0), int2(-2, 0), int2(0, 2), int2(0, -2) };
+        [unroll]
+        for (int i = 0; i < 4; ++i) {
+            const float nz = SrcDepth.Load(int3(clamp(dc + kOff[i], int2(0, 0), maxDc), 0));
+            const float nInv = InvDistProxy(nz);
+            if (isfinite(nz) && nInv > fgInv) {
+                fgInv = nInv;
+                fgZ = nz;
+            }
+        }
+
+        float z = farZ;
+        float2 puv = float2(-1.0, -1.0);
+        bool valid = true;
+        const int2 maxOut = int2(int(Width) - 1, int(Height) - 1);
+        [unroll]
+        for (int step = 0; step < 2; ++step) {
+            const float4 clip = mul(float4(ndc, z, 1.0), CurToPrev);
+            if (clip.w <= 1e-5) { valid = false; break; }
+            const float2 pndc = clip.xy / clip.w;
+            puv = float2(pndc.x * 0.5 + 0.5, 0.5 - pndc.y * 0.5);
+            if (puv.x < 0.002 || puv.x > 0.998 || puv.y < 0.002 || puv.y > 0.998) { valid = false; break; }
+            const int2 pc = clamp(int2(puv * size), int2(0, 0), maxOut);
+            const float pz = PrevBgDepth.Load(int3(pc, 0));
+            if (pz < 0.0 || !isfinite(pz)) { valid = false; break; }
+            z = pz;
+        }
+        if (valid && IsStrictlyFurther(z, fgZ)) {
+            DstBgColor[id.xy] = PrevBgColor.SampleLevel(LinearClamp, puv, 0);
+            DstBgDepth[id.xy] = z;
+            return;
+        }
+    }
+
+    DstBgColor[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+    DstBgDepth[id.xy] = -1.0;
 }
 )";
 
@@ -237,11 +362,38 @@ Texture2D<float> PrevRealDepthTex : register(t8);
 RWTexture2D<float4> OutputTex : register(u0);
 SamplerState LinearClamp : register(s0);
 
-bool IsFurtherOrEqual(float candidateZ, float refZ)
+float InvDistProxy(float z)
 {
-    // Reverse-Z: smaller Z is further away. Standard-Z: larger Z is further away.
-    const float eps = max(0.0005, abs(refZ) * 0.02);
-    return (DepthInverted != 0) ? (candidateZ <= refZ + eps) : (candidateZ >= refZ - eps);
+    return (DepthInverted != 0) ? max(z, 0.0) : max(1.0 - z, 0.0);
+}
+
+bool IsStrictlyFurther(float candidateZ, float refZ)
+{
+    if (candidateZ < 0.0 || !isfinite(candidateZ) || !isfinite(refZ)) { return false; }
+    const float cInv = InvDistProxy(candidateZ);
+    const float rInv = InvDistProxy(refZ);
+    // Donor pixel for a disocclusion hole must be strictly behind the occluding weapon/player
+    // (at least 15% further away), never equal depth (which would stamp a ghost copy).
+    return cInv < rInv * 0.85 && (rInv - cInv) > 0.0002;
+}
+
+float FindNearestForegroundZ(float2 srcUV)
+{
+    const int2 maxDc = int2(int(DepthWidth) - 1, int(DepthHeight) - 1);
+    const int2 center = clamp(int2(srcUV * float2(DepthWidth, DepthHeight)), int2(0, 0), maxDc);
+    float bestZ = DepthTex.Load(int3(center, 0));
+    float bestInv = InvDistProxy(bestZ);
+    static const int2 kCross[4] = { int2(2, 0), int2(-2, 0), int2(0, 2), int2(0, -2) };
+    [unroll]
+    for (int i = 0; i < 4; ++i) {
+        const float z = DepthTex.Load(int3(clamp(center + kCross[i], int2(0, 0), maxDc), 0));
+        const float inv = InvDistProxy(z);
+        if (isfinite(z) && inv > bestInv) {
+            bestInv = inv;
+            bestZ = z;
+        }
+    }
+    return bestZ;
 }
 
 bool TrySampleDonor(
@@ -255,6 +407,12 @@ bool TrySampleDonor(
     out float3 outRgb)
 {
     outRgb = float3(0.0, 0.0, 0.0);
+    uint dw = 0, dh = 0;
+    donorDepth.GetDimensions(dw, dh);
+    if (dw == 0 || dh == 0) { return false; }
+    const float2 dSize = float2(dw, dh);
+    const int2 dMax = int2(int(dw) - 1, int(dh) - 1);
+
     float z = guessZ;
     float2 duv = float2(-1.0, -1.0);
     [unroll]
@@ -264,11 +422,12 @@ bool TrySampleDonor(
         const float2 dndc = clip.xy / clip.w;
         duv = float2(dndc.x * 0.5 + 0.5, 0.5 - dndc.y * 0.5);
         if (duv.x < 0.002 || duv.x > 0.998 || duv.y < 0.002 || duv.y > 0.998) { return false; }
-        const float dz = donorDepth.SampleLevel(LinearClamp, duv, 0);
-        if (!isfinite(dz)) { return false; }
+        const int2 dc = clamp(int2(duv * dSize), int2(0, 0), dMax);
+        const float dz = donorDepth.Load(int3(dc, 0));
+        if (dz < 0.0 || !isfinite(dz)) { return false; }
         z = dz;
     }
-    if (rejectCloserThanRef && !IsFurtherOrEqual(z, refForegroundZ)) {
+    if (rejectCloserThanRef && !IsStrictlyFurther(z, refForegroundZ)) {
         return false;
     }
     outRgb = donorColor.SampleLevel(LinearClamp, duv, 0).rgb;
@@ -356,7 +515,7 @@ void main(uint3 id : SV_DispatchThreadID)
                         const float m = NoWarpMaskTex.SampleLevel(LinearClamp, srcUV, 0);
                         if (m > 0.25) {
                             holeWeight = smoothstep(0.25, 0.75, m);
-                            holeForegroundZ = DepthTex.SampleLevel(LinearClamp, srcUV, 0);
+                            holeForegroundZ = FindNearestForegroundZ(srcUV);
                         }
                     }
                 }
@@ -450,7 +609,7 @@ void main(uint3 id : SV_DispatchThreadID)
                     if (NoWarpMaskTex.Load(int3(srcDepthCoord, 0)) > 0.0) {
                         srcMasked = true;
                         isHole = true;
-                        holeForegroundZ = DepthTex.Load(int3(srcDepthCoord, 0));
+                        holeForegroundZ = FindNearestForegroundZ(srcUV);
                     }
                 }
                 if (!srcMasked) {
@@ -764,8 +923,12 @@ void main(uint3 id : SV_DispatchThreadID)
             useObjects = (od.Width == depthDesc.Width && od.Height == depthDesc.Height &&
                 DepthSRVFormat(od.Format) == DXGI_FORMAT_R32_FLOAT);
         }
+        const std::uint32_t targetGroup = inputs.objectMaskGroup ? inputs.objectMaskGroup : 1u;
         float threshold = 0.0f;
-        if (!useObjects && !ComputeDepthThreshold(inputs, threshold)) { return nullptr; }
+        // In 1st person (group 1), union the exact object mask with the near-depth threshold
+        // so alpha-blended weapon enchants, spells, and modded attachments are also held cleanly.
+        const bool hasDepthThreshold = (targetGroup == 1u || !useObjects) && ComputeDepthThreshold(inputs, threshold);
+        if (!useObjects && !hasDepthThreshold) { return nullptr; }
         if (FAILED(EnsureMaskResources(device, width, height))) { return nullptr; }
 
         DepthMaskCB cb{};
@@ -774,8 +937,9 @@ void main(uint3 id : SV_DispatchThreadID)
         cb.depthInverted = inputs.depthInverted ? 1u : 0u;
         cb.depthThreshold = threshold;
         cb.useObjects = useObjects ? 1u : 0u;
-        cb.targetGroup = inputs.objectMaskGroup ? inputs.objectMaskGroup : 1u;
-        cb.band = useObjects ? (cb.targetGroup == 2u ? 2u : 1u) : 0u;
+        cb.useDepthFallback = hasDepthThreshold ? 1u : 0u;
+        cb.targetGroup = targetGroup;
+        cb.band = static_cast<std::uint32_t>(std::clamp(inputs.maskMarginPx, 0, 8));
         std::memcpy(maskCBMapped_[slot], &cb, sizeof(cb));
 
         const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -825,6 +989,266 @@ void main(uint3 id : SV_DispatchThreadID)
         exit.Flush();
 
         return maskTex_.Get();
+    }
+
+    HRESULT LatewarpPass::EnsureBgCacheResources(ID3D12Device* device, UINT width, UINT height, DXGI_FORMAT format)
+    {
+        const DXGI_FORMAT uavFmt = TypedUAVFormat(format);
+        if (uavFmt == DXGI_FORMAT_UNKNOWN) { return DXGI_ERROR_UNSUPPORTED; }
+
+        if (!bgCacheRoot_ || !bgCachePso_) {
+            ComPtr<ID3DBlob> csBlob;
+            ComPtr<ID3DBlob> errBlob;
+            HRESULT hr = ::D3DCompile(kBgCacheShader, std::strlen(kBgCacheShader),
+                "TRP_Reflex2BgCache.hlsl", nullptr, nullptr, "main", "cs_5_0",
+                D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &csBlob, &errBlob);
+            if (FAILED(hr)) { return hr; }
+
+            D3D12_DESCRIPTOR_RANGE srvRange{};
+            srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+            srvRange.NumDescriptors = 5; // t0..t4
+            srvRange.BaseShaderRegister = 0;
+
+            D3D12_DESCRIPTOR_RANGE uavRange{};
+            uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+            uavRange.NumDescriptors = 2; // u0..u1
+            uavRange.BaseShaderRegister = 0;
+
+            std::array<D3D12_ROOT_PARAMETER, 3> params{};
+            params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+            params[0].Descriptor.ShaderRegister = 0;
+            params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+            params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[1].DescriptorTable = { 1, &srvRange };
+            params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+            params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[2].DescriptorTable = { 1, &uavRange };
+            params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+            D3D12_STATIC_SAMPLER_DESC sampler{};
+            sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+            sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            sampler.MaxLOD = D3D12_FLOAT32_MAX;
+            sampler.ShaderRegister = 0;
+            sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+            D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+            rsDesc.NumParameters = static_cast<UINT>(params.size());
+            rsDesc.pParameters = params.data();
+            rsDesc.NumStaticSamplers = 1;
+            rsDesc.pStaticSamplers = &sampler;
+
+            ComPtr<ID3DBlob> sigBlob;
+            hr = ::D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errBlob);
+            if (FAILED(hr)) { return hr; }
+            hr = device->CreateRootSignature(0, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(),
+                IID_PPV_ARGS(&bgCacheRoot_));
+            if (FAILED(hr)) { return hr; }
+
+            D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+            psoDesc.pRootSignature = bgCacheRoot_.Get();
+            psoDesc.CS = { csBlob->GetBufferPointer(), csBlob->GetBufferSize() };
+            hr = device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&bgCachePso_));
+            if (FAILED(hr)) { bgCacheRoot_.Reset(); return hr; }
+
+            auto cleanupSlots = [&] {
+                const D3D12_RANGE emptyRange{ 0, 0 };
+                for (std::size_t j = 0; j < kWarpSlots; ++j) {
+                    if (bgCacheCBs_[j] && bgCacheCBMapped_[j]) {
+                        bgCacheCBs_[j]->Unmap(0, &emptyRange);
+                        bgCacheCBMapped_[j] = nullptr;
+                    }
+                    bgCacheCBs_[j].Reset();
+                    bgCacheHeaps_[j].Reset();
+                }
+                bgCachePso_.Reset();
+                bgCacheRoot_.Reset();
+            };
+
+            for (std::size_t i = 0; i < kWarpSlots; ++i) {
+                D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
+                heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+                heapDesc.NumDescriptors = 7; // 5 SRVs + 2 UAVs
+                heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+                hr = device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&bgCacheHeaps_[i]));
+                if (FAILED(hr)) { cleanupSlots(); return hr; }
+
+                D3D12_HEAP_PROPERTIES uploadHeap{};
+                uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+                D3D12_RESOURCE_DESC cbDesc{};
+                cbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                cbDesc.Width = kBgCacheCBAlignedSize;
+                cbDesc.Height = 1;
+                cbDesc.DepthOrArraySize = 1;
+                cbDesc.MipLevels = 1;
+                cbDesc.SampleDesc.Count = 1;
+                cbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                hr = device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &cbDesc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&bgCacheCBs_[i]));
+                if (FAILED(hr)) { cleanupSlots(); return hr; }
+                D3D12_RANGE readRange{ 0, 0 };
+                hr = bgCacheCBs_[i]->Map(0, &readRange, &bgCacheCBMapped_[i]);
+                if (FAILED(hr)) { cleanupSlots(); return hr; }
+            }
+        }
+
+        if (bgCacheColor_[0] && bgCacheColor_[1] && bgCacheDepth_[0] && bgCacheDepth_[1] &&
+            bgCacheWidth_ == width && bgCacheHeight_ == height && bgCacheFormat_ == uavFmt) {
+            return S_OK;
+        }
+        for (std::size_t i = 0; i < 2; ++i) {
+            bgCacheColor_[i].Reset();
+            bgCacheDepth_[i].Reset();
+        }
+        bgCacheWidth_ = bgCacheHeight_ = 0;
+        bgCacheFormat_ = DXGI_FORMAT_UNKNOWN;
+        bgCacheValid_ = false;
+        bgCacheSeq_ = 0;
+
+        for (std::size_t i = 0; i < 2; ++i) {
+            HRESULT hr = D3D12Helpers::CreateDefaultTexture2D(
+                device, width, height, uavFmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &bgCacheColor_[i]);
+            if (FAILED(hr)) { return hr; }
+            hr = D3D12Helpers::CreateDefaultTexture2D(
+                device, width, height, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &bgCacheDepth_[i]);
+            if (FAILED(hr)) { return hr; }
+        }
+        bgCacheWidth_ = width;
+        bgCacheHeight_ = height;
+        bgCacheFormat_ = uavFmt;
+        return S_OK;
+    }
+
+    void LatewarpPass::RecordUpdateBgCache(ID3D12Device* device, ID3D12GraphicsCommandList* list,
+        std::size_t slot, const WarpInputs& inputs, ID3D12Resource* activeMask)
+    {
+        if (!inputs.fillEdgesAndHoles || !inputs.hasBgSource ||
+            !inputs.bgSourceColor || !inputs.bgSourceDepth || inputs.bgSourceSeq == 0 ||
+            inputs.bgSourceSeq == bgCacheSeq_) {
+            return;
+        }
+
+        const auto colorDesc = inputs.bgSourceColor->GetDesc();
+        const auto depthDesc = inputs.bgSourceDepth->GetDesc();
+        const DXGI_FORMAT colorSrvFmt = TypedSRVFormat(colorDesc.Format);
+        const DXGI_FORMAT depthSrvFmt = DepthSRVFormat(depthDesc.Format);
+        const UINT width = static_cast<UINT>(colorDesc.Width);
+        const UINT height = colorDesc.Height;
+        if (!width || !height || colorSrvFmt == DXGI_FORMAT_UNKNOWN || depthSrvFmt == DXGI_FORMAT_UNKNOWN) {
+            return;
+        }
+        if (FAILED(EnsureBgCacheResources(device, width, height, colorDesc.Format))) {
+            return;
+        }
+
+        const auto curCam = ReconstructCameraRelativeMatrices(inputs.bgSourceCamera);
+        if (!curCam.valid) { return; }
+
+        bool canCarryPrev = false;
+        float curToPrev[16]{};
+        if (bgCacheValid_) {
+            const float dotFwd =
+                bgCacheCam_.cameraFwd.x * inputs.bgSourceCamera.cameraFwd.x +
+                bgCacheCam_.cameraFwd.y * inputs.bgSourceCamera.cameraFwd.y +
+                bgCacheCam_.cameraFwd.z * inputs.bgSourceCamera.cameraFwd.z;
+            const float dx = inputs.bgSourceCamera.cameraPos.x - bgCacheCam_.cameraPos.x;
+            const float dy = inputs.bgSourceCamera.cameraPos.y - bgCacheCam_.cameraPos.y;
+            const float dz = inputs.bgSourceCamera.cameraPos.z - bgCacheCam_.cameraPos.z;
+            const float distSq = dx * dx + dy * dy + dz * dz;
+            if (dotFwd >= 0.70f && distSq <= 250.0f * 250.0f &&
+                BuildClipToDonorMatrix(inputs.bgSourceCamera, curCam, bgCacheCam_, curToPrev)) {
+                canCarryPrev = true;
+            }
+        }
+
+        const std::size_t srcIdx = bgCacheIdx_;
+        const std::size_t dstIdx = bgCacheIdx_ ^ 1u;
+
+        BgCacheCB cb{};
+        if (canCarryPrev) { std::memcpy(cb.curToPrev, curToPrev, sizeof(curToPrev)); }
+        cb.width = width;
+        cb.height = height;
+        cb.depthWidth = static_cast<UINT>(depthDesc.Width);
+        cb.depthHeight = depthDesc.Height;
+        cb.hasMask = activeMask ? 1u : 0u;
+        cb.hasPrevBg = canCarryPrev ? 1u : 0u;
+        cb.depthInverted = inputs.depthInverted ? 1u : 0u;
+        std::memcpy(bgCacheCBMapped_[slot], &cb, sizeof(cb));
+
+        const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        const auto cpuBase = bgCacheHeaps_[slot]->GetCPUDescriptorHandleForHeapStart();
+        const auto gpuBase = bgCacheHeaps_[slot]->GetGPUDescriptorHandleForHeapStart();
+        const auto cpuAt = [&](UINT idx) { return D3D12_CPU_DESCRIPTOR_HANDLE{ cpuBase.ptr + static_cast<SIZE_T>(idx) * stride }; };
+        const auto gpuAt = [&](UINT idx) { return D3D12_GPU_DESCRIPTOR_HANDLE{ gpuBase.ptr + static_cast<UINT64>(idx) * stride }; };
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Texture2D.MipLevels = 1;
+
+        srv.Format = colorSrvFmt;
+        device->CreateShaderResourceView(inputs.bgSourceColor, &srv, cpuAt(0));
+        srv.Format = depthSrvFmt;
+        device->CreateShaderResourceView(inputs.bgSourceDepth, &srv, cpuAt(1));
+        srv.Format = DXGI_FORMAT_R8_UNORM;
+        device->CreateShaderResourceView(activeMask, &srv, cpuAt(2));
+        srv.Format = bgCacheFormat_;
+        device->CreateShaderResourceView(canCarryPrev ? bgCacheColor_[srcIdx].Get() : nullptr, &srv, cpuAt(3));
+        srv.Format = DXGI_FORMAT_R32_FLOAT;
+        device->CreateShaderResourceView(canCarryPrev ? bgCacheDepth_[srcIdx].Get() : nullptr, &srv, cpuAt(4));
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        uav.Format = bgCacheFormat_;
+        device->CreateUnorderedAccessView(bgCacheColor_[dstIdx].Get(), nullptr, &uav, cpuAt(5));
+        uav.Format = DXGI_FORMAT_R32_FLOAT;
+        device->CreateUnorderedAccessView(bgCacheDepth_[dstIdx].Get(), nullptr, &uav, cpuAt(6));
+
+        BarrierBatch enter(list);
+        enter.Add(inputs.bgSourceColor, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        enter.Add(inputs.bgSourceDepth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (activeMask) {
+            enter.Add(activeMask, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+        if (canCarryPrev) {
+            enter.Add(bgCacheColor_[srcIdx].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            enter.Add(bgCacheDepth_[srcIdx].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+        enter.Add(bgCacheColor_[dstIdx].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        enter.Add(bgCacheDepth_[dstIdx].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        enter.Flush();
+
+        ID3D12DescriptorHeap* heaps[] = { bgCacheHeaps_[slot].Get() };
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetComputeRootSignature(bgCacheRoot_.Get());
+        list->SetPipelineState(bgCachePso_.Get());
+        list->SetComputeRootConstantBufferView(0, bgCacheCBs_[slot]->GetGPUVirtualAddress());
+        list->SetComputeRootDescriptorTable(1, gpuAt(0));
+        list->SetComputeRootDescriptorTable(2, gpuAt(5));
+        list->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
+
+        BarrierBatch exit(list);
+        exit.Add(inputs.bgSourceColor, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        exit.Add(inputs.bgSourceDepth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        if (activeMask) {
+            exit.Add(activeMask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        }
+        if (canCarryPrev) {
+            exit.Add(bgCacheColor_[srcIdx].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+            exit.Add(bgCacheDepth_[srcIdx].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        }
+        exit.Add(bgCacheColor_[dstIdx].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        exit.Add(bgCacheDepth_[dstIdx].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        exit.Flush();
+
+        bgCacheIdx_ = dstIdx;
+        bgCacheCam_ = inputs.bgSourceCamera;
+        bgCacheSeq_ = inputs.bgSourceSeq;
+        bgCacheValid_ = true;
     }
 
     HRESULT LatewarpPass::EnsureDepthReprojResources(ID3D12Device* device, UINT width, UINT height)
@@ -1629,7 +2053,20 @@ void main(uint3 id : SV_DispatchThreadID)
         }
 
         ID3D12Resource* activeMask = RecordDepthNoWarpMask(device, list, slot, inputs);
+        RecordUpdateBgCache(device, list, slot, inputs, activeMask);
         WarpInputs effectiveInputs = inputs;
+        if (bgCacheValid_ && effectiveInputs.fillEdgesAndHoles && inputs.hasBgSource) {
+            CameraMatrices targetCam{};
+            targetCam.worldToView = inputs.targetWorldToView;
+            targetCam.viewToClip = inputs.targetViewToClip;
+            targetCam.depthInverted = inputs.depthInverted;
+            targetCam.valid = true;
+            if (BuildClipToDonorMatrix(inputs.renderedCamera, targetCam, bgCacheCam_, effectiveInputs.targetToNext)) {
+                effectiveInputs.nextRealColor = bgCacheColor_[bgCacheIdx_].Get();
+                effectiveInputs.nextRealDepth = bgCacheDepth_[bgCacheIdx_].Get();
+                effectiveInputs.hasNextReal = true;
+            }
+        }
         effectiveInputs.depth = RecordReprojectedDepth(device, list, slot, inputs, activeMask);
 
         if (requestedBackend == BackendMode::NvidiaLatewarp) {
@@ -1706,6 +2143,27 @@ void main(uint3 id : SV_DispatchThreadID)
         reprojDepthHeight_ = 0;
         depthReprojPso_.Reset();
         depthReprojRoot_.Reset();
+
+        for (std::size_t i = 0; i < bgCacheCBs_.size(); ++i) {
+            if (bgCacheCBs_[i] && bgCacheCBMapped_[i]) {
+                bgCacheCBs_[i]->Unmap(0, &emptyRange);
+                bgCacheCBMapped_[i] = nullptr;
+            }
+            bgCacheCBs_[i].Reset();
+            bgCacheHeaps_[i].Reset();
+        }
+        for (std::size_t i = 0; i < 2; ++i) {
+            bgCacheColor_[i].Reset();
+            bgCacheDepth_[i].Reset();
+        }
+        bgCacheWidth_ = bgCacheHeight_ = 0;
+        bgCacheFormat_ = DXGI_FORMAT_UNKNOWN;
+        bgCacheIdx_ = 0;
+        bgCacheValid_ = false;
+        bgCacheSeq_ = 0;
+        bgCacheCam_ = {};
+        bgCachePso_.Reset();
+        bgCacheRoot_.Reset();
 
         for (std::size_t i = 0; i < matrixBuffers_.size(); ++i) {
             if (matrixBuffers_[i] && matrixMapped_[i]) {

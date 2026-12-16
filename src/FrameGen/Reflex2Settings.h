@@ -52,6 +52,9 @@ namespace TheosRenderPipeline::Reflex2
         // Depth-based 1st-person no-warp mask distance in Skyrim world units (~1.43 cm/unit;
         // 55 units ~ 78 cm covers first-person arms and held weapons). 0 disables the mask.
         float noWarpDistance{ 55.0f };
+        // Dilation margin around the held weapon / 3rd-person player mask in render pixels
+        // (default 3 px covers DLSS upscale anti-aliasing edges and thin alpha hair/enchants).
+        int maskMarginPx{ 3 };
         // Session-only verification controls; never persisted to INI.
         bool debugView{ false };
         float testYawDegrees{ 0.0f };
@@ -70,6 +73,7 @@ namespace TheosRenderPipeline::Reflex2
         s.maxWarpDegrees = std::clamp(std::isfinite(s.maxWarpDegrees) ? s.maxWarpDegrees : 12.0f, 0.5f, 25.0f);
         s.fgMaxWarpDegrees = std::clamp(std::isfinite(s.fgMaxWarpDegrees) ? s.fgMaxWarpDegrees : 8.0f, 0.5f, 25.0f);
         s.noWarpDistance = std::clamp(std::isfinite(s.noWarpDistance) ? s.noWarpDistance : 55.0f, 0.0f, 250.0f);
+        s.maskMarginPx = std::clamp(s.maskMarginPx, 0, 8);
         s.testYawDegrees = std::clamp(std::isfinite(s.testYawDegrees) ? s.testYawDegrees : 0.0f, -15.0f, 15.0f);
         s.testPitchDegrees = std::clamp(std::isfinite(s.testPitchDegrees) ? s.testPitchDegrees : 0.0f, -15.0f, 15.0f);
         return s;
@@ -97,6 +101,7 @@ namespace TheosRenderPipeline::Reflex2
         s.maxWarpDegrees = static_cast<float>(ini.GetDoubleValue(section, "MaxWarpDegrees", 12.0));
         s.fgMaxWarpDegrees = static_cast<float>(ini.GetDoubleValue(section, "FGMaxWarpDegrees", 8.0));
         s.noWarpDistance = static_cast<float>(ini.GetDoubleValue(section, "NoWarpDistance", 55.0));
+        s.maskMarginPx = static_cast<int>(ini.GetLongValue(section, "MaskMarginPx", 3));
         return SanitizeSettings(std::move(s));
     }
 
@@ -124,6 +129,7 @@ namespace TheosRenderPipeline::Reflex2
         ini.SetDoubleValue(section, "MaxWarpDegrees", value.maxWarpDegrees);
         ini.SetDoubleValue(section, "FGMaxWarpDegrees", value.fgMaxWarpDegrees);
         ini.SetDoubleValue(section, "NoWarpDistance", value.noWarpDistance);
+        ini.SetLongValue(section, "MaskMarginPx", value.maskMarginPx);
     }
 
     // UI-friendly telemetry snapshot (zero D3D12/NGX headers so OverlayPreview can include it).

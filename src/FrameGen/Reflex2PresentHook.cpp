@@ -1461,6 +1461,8 @@ void main(uint3 id : SV_DispatchThreadID)
         // latency while letting nvngx_latewarp.dll use its lower-noise gather kernel (< 2 deg).
         inputs.useMatrixBuffer = false;
         inputs.noWarpDistance = snap.params.inFirstPerson ? settings.noWarpDistance : 0.0f;
+        inputs.maskMarginPx = settings.maskMarginPx;
+        inputs.renderedCamera = renderedConst;
         inputs.renderedWorldToView = renderedCam.worldToView;
         inputs.renderedViewToClip = renderedCam.viewToClip;
         inputs.targetWorldToView = targetCam.worldToView;
@@ -1475,8 +1477,16 @@ void main(uint3 id : SV_DispatchThreadID)
         }
         bool usedPrevDonor = false;
         if (settings.fillEdgesAndHoles) {
-            // Generated frames sit between prevCamera and curCamera, so snap.clean (cur real frame)
-            // already sees further along the turn and fills uncovered edges & disocclusion holes.
+            // Update rolling unoccluded background cache once per new real snapshot (curCamera).
+            // Outside the held mask it equals snap.clean (NextReal); inside the held mask it
+            // carries strictly deeper unoccluded background across multiple frames.
+            if (snap.hasClean && snap.clean && snap.depth && snap.seq > 0) {
+                inputs.bgSourceColor = snap.clean.Get();
+                inputs.bgSourceDepth = snap.depth.Get();
+                inputs.bgSourceCamera = snap.params.curCamera;
+                inputs.bgSourceSeq = snap.seq;
+                inputs.hasBgSource = true;
+            }
             if (isGenerated && snap.hasClean && snap.clean && snap.depth &&
                 BuildClipToDonorMatrix(renderedConst, targetCam, snap.params.curCamera, inputs.targetToNext)) {
                 inputs.nextRealColor = snap.clean.Get();
