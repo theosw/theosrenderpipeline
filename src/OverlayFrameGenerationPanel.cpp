@@ -463,8 +463,8 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                 });
                 SettingRow(TR("With frame gen"), nullptr, false, !r2.enabled, [&] {
                     const bool changed = ImGui::Checkbox("##r2WithFG", &r2.allowWithFrameGen);
-                    DrawSettingsHelp(TR("Warps every generated and real frame right before display flip (DLSS-G, XeFG, and ANR), "
-                                        "keeping the HUD stationary without disturbing optical flow."));
+                    DrawSettingsHelp(TR("Applies mouse-only Frame Warp to every generated and real frame right before display flip "
+                                        "(DLSS-G, XeFG, and ANR), keeping the HUD stationary without disturbing optical flow or controller motion."));
                     ImGui::SameLine();
                     ImGui::AlignTextToFramePadding();
                     ImGui::TextDisabled("%s", TR("warp generated & real frames"));
@@ -489,7 +489,23 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                 });
                 SettingRow(TR("Max warp angle"), nullptr, false, !r2.enabled, [&] {
                     const bool changed = ImGui::SliderFloat("##r2MaxAngle", &r2.maxWarpDegrees, 1.0f, 25.0f, TR("%.1f deg"));
-                    DrawSettingsHelp(TR("Caps the maximum reprojection angle per flip to limit edge disocclusion on fast flicks."));
+                    DrawSettingsHelp(TR("Caps the maximum reprojection angle per flip when frame generation is off to limit edge disocclusion on fast flicks."));
+                    r2LiveChanged |= changed;
+                    return changed;
+                });
+                SettingRow(TR("FG max angle"), nullptr, false, !r2.enabled || !r2.allowWithFrameGen, [&] {
+                    const bool atDefault = std::abs(r2.fgMaxWarpDegrees - 1.75f) < 0.001f;
+                    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() - style.ItemSpacing.x);
+                    bool changed = ImGui::SliderFloat("##r2FgMaxAngle", &r2.fgMaxWarpDegrees, 0.5f, 12.0f, TR("%.2f deg"));
+                    DrawSettingsHelp(TR("Tighter angle cap used under frame generation. Staying below 2.0 deg keeps NVIDIA's runtime in its lower-noise gather kernel and minimizes edge artifacts."));
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(atDefault);
+                    if (UndoButton("##r2FgMaxAngleDefault"))
+                    {
+                        r2.fgMaxWarpDegrees = 1.75f;
+                        changed = true;
+                    }
+                    ImGui::EndDisabled();
                     r2LiveChanged |= changed;
                     return changed;
                 });
@@ -539,17 +555,18 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                     st.rawInputActive ? TR("active") : TR("stopped"),
                     static_cast<unsigned long long>(st.rawPackets),
                     static_cast<unsigned long long>(st.gamePolls));
-                ImGui::Text(TR("Warped: %llu native | %llu FG | %llu skipped | raw (%+lld, %+lld)"),
+                ImGui::Text(TR("Warped: %llu native | %llu FG (%llu FG skip) | %llu skipped | raw (%+lld, %+lld)"),
                     static_cast<unsigned long long>(st.warpedFrames),
                     static_cast<unsigned long long>(st.fgWarpedFrames),
+                    static_cast<unsigned long long>(st.fgSkippedFrames),
                     static_cast<unsigned long long>(st.skippedFrames),
                     static_cast<long long>(st.lastLateRawX),
                     static_cast<long long>(st.lastLateRawY));
-                ImGui::Text(TR("Calibration: X=%s (%.4f deg/cnt, n=%u) | Y=%s (%.4f deg/cnt, n=%u)"),
-                    st.calibratedX ? TR("locked") : TR("seeded"),
-                    st.degPerCountX, st.samplesX,
-                    st.calibratedY ? TR("locked") : TR("seeded"),
-                    st.degPerCountY, st.samplesY);
+                ImGui::Text(TR("Calibration: X=%s (%.4f deg/cnt, R2=%.2f, lag=%u, n=%u) | Y=%s (%.4f deg/cnt, R2=%.2f, lag=%u, n=%u)"),
+                    st.calibratedX ? TR("locked") : TR("learning"),
+                    st.degPerCountX, st.r2X, st.lagX, st.samplesX,
+                    st.calibratedY ? TR("locked") : TR("learning"),
+                    st.degPerCountY, st.r2Y, st.lagY, st.samplesY);
                 ImGui::TreePop();
             }
 

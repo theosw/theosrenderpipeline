@@ -138,7 +138,19 @@ void main(uint3 id : SV_DispatchThreadID)
             const float2 srcNdc = renderedClip.xy / renderedClip.w;
             const float2 srcUV = float2(srcNdc.x * 0.5 + 0.5, 0.5 - srcNdc.y * 0.5);
             if (srcUV.x >= 0.0 && srcUV.x <= 1.0 && srcUV.y >= 0.0 && srcUV.y <= 1.0) {
-                worldColor = HudlessTex.SampleLevel(LinearClamp, srcUV, 0);
+                bool srcMasked = false;
+                if (HasNoWarpMask != 0) {
+                    const int2 srcDepthCoord = clamp(
+                        int2(srcUV * float2(DepthWidth, DepthHeight)),
+                        int2(0, 0),
+                        int2(int(DepthWidth) - 1, int(DepthHeight) - 1));
+                    if (NoWarpMaskTex.Load(int3(srcDepthCoord, 0)) > 0.0) {
+                        srcMasked = true;
+                    }
+                }
+                if (!srcMasked) {
+                    worldColor = HudlessTex.SampleLevel(LinearClamp, srcUV, 0);
+                }
             }
         }
     }
@@ -246,6 +258,9 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         runtimeProbe_ = probe;
         ngxLogDir_ = logDir;
+        if (!ngxReady_) {
+            ngxTried_ = false; // Allow Rescan DLL to retry NGX init cleanly.
+        }
         if (!probe.Available()) {
             ngxStatus_ = probe.rejectionReason.empty() ? "nvngx_latewarp.dll not found" : probe.rejectionReason;
         }
@@ -265,6 +280,8 @@ void main(uint3 id : SV_DispatchThreadID)
         case DXGI_FORMAT_R10G10B10A2_TYPELESS:
         case DXGI_FORMAT_R10G10B10A2_UNORM:
             return DXGI_FORMAT_R10G10B10A2_UNORM;
+        case DXGI_FORMAT_R16G16B16A16_UNORM:
+            return DXGI_FORMAT_R16G16B16A16_UNORM;
         case DXGI_FORMAT_R16G16B16A16_TYPELESS:
         case DXGI_FORMAT_R16G16B16A16_FLOAT:
             return DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -368,13 +385,27 @@ void main(uint3 id : SV_DispatchThreadID)
             hr = device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&maskPso_));
             if (FAILED(hr)) { maskRoot_.Reset(); return hr; }
 
+            auto cleanupMaskSlots = [&] {
+                const D3D12_RANGE emptyRange{ 0, 0 };
+                for (std::size_t j = 0; j < kWarpSlots; ++j) {
+                    if (maskCBs_[j] && maskCBMapped_[j]) {
+                        maskCBs_[j]->Unmap(0, &emptyRange);
+                        maskCBMapped_[j] = nullptr;
+                    }
+                    maskCBs_[j].Reset();
+                    maskHeaps_[j].Reset();
+                }
+                maskPso_.Reset();
+                maskRoot_.Reset();
+            };
+
             for (std::size_t i = 0; i < kWarpSlots; ++i) {
                 D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
                 heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
                 heapDesc.NumDescriptors = 2; // 1 SRV + 1 UAV
                 heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
                 hr = device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&maskHeaps_[i]));
-                if (FAILED(hr)) { return hr; }
+                if (FAILED(hr)) { cleanupMaskSlots(); return hr; }
 
                 D3D12_HEAP_PROPERTIES uploadHeap{};
                 uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -388,10 +419,10 @@ void main(uint3 id : SV_DispatchThreadID)
                 cbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
                 hr = device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &cbDesc,
                     D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&maskCBs_[i]));
-                if (FAILED(hr)) { return hr; }
+                if (FAILED(hr)) { cleanupMaskSlots(); return hr; }
                 D3D12_RANGE readRange{ 0, 0 };
                 hr = maskCBs_[i]->Map(0, &readRange, &maskCBMapped_[i]);
-                if (FAILED(hr)) { return hr; }
+                if (FAILED(hr)) { cleanupMaskSlots(); return hr; }
             }
         }
 
@@ -577,13 +608,27 @@ void main(uint3 id : SV_DispatchThreadID)
             return hr;
         }
 
+        auto cleanupShaderSlots = [&] {
+            const D3D12_RANGE emptyRange{ 0, 0 };
+            for (std::size_t j = 0; j < kWarpSlots; ++j) {
+                if (shaderCBs_[j] && shaderCBMapped_[j]) {
+                    shaderCBs_[j]->Unmap(0, &emptyRange);
+                    shaderCBMapped_[j] = nullptr;
+                }
+                shaderCBs_[j].Reset();
+                shaderHeaps_[j].Reset();
+            }
+            shaderPso_.Reset();
+            shaderRoot_.Reset();
+        };
+
         for (std::size_t i = 0; i < kWarpSlots; ++i) {
             D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
             heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
             heapDesc.NumDescriptors = 6; // 5 SRVs + 1 UAV
             heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
             hr = device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&shaderHeaps_[i]));
-            if (FAILED(hr)) { return hr; }
+            if (FAILED(hr)) { cleanupShaderSlots(); return hr; }
 
             D3D12_HEAP_PROPERTIES uploadHeap{};
             uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -597,10 +642,10 @@ void main(uint3 id : SV_DispatchThreadID)
             cbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             hr = device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &cbDesc,
                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&shaderCBs_[i]));
-            if (FAILED(hr)) { return hr; }
+            if (FAILED(hr)) { cleanupShaderSlots(); return hr; }
             D3D12_RANGE readRange{ 0, 0 };
             hr = shaderCBs_[i]->Map(0, &readRange, &shaderCBMapped_[i]);
-            if (FAILED(hr)) { return hr; }
+            if (FAILED(hr)) { cleanupShaderSlots(); return hr; }
         }
 
         shaderStatus_ = "ready";

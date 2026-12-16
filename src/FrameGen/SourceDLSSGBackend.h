@@ -559,9 +559,10 @@ namespace TheosRenderPipeline::SourceDLSSG
 		sl::Constants reflex2FramePrevCamera_{};
 		bool reflex2FramePrevCameraValid_{};
 		std::int64_t reflex2PrevPolledX_{}, reflex2PrevPolledY_{};
+		std::int64_t reflex2FramePrevPolledX_{}, reflex2FramePrevPolledY_{};
+		bool reflex2FramePrevPolledValid_{};
 		std::int64_t reflex2FramePolledX_{}, reflex2FramePolledY_{};
 		std::uint64_t reflex2PrevGamePolls_{};
-		bool reflex2SensitivitySeeded_{};
 		bool reflex2FramePrepared_{};
 		bool reflex2LoggedActive_{};
 		std::string reflex2LastLoggedStatus_;

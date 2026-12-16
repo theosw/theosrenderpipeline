@@ -102,10 +102,8 @@ namespace TheosRenderPipeline::Reflex2
     }
 
     // Builds a camera-relative target view matrix rotated by (deltaYawRad, deltaPitchRad):
-    //   +deltaYawRad   turns the camera RIGHT (moves forward toward right; world points shift LEFT).
-    //   +deltaPitchRad tilts the camera UP    (moves forward toward up;    world points shift DOWN).
-    // Yaw rotates around Skyrim's world-Z axis (zero roll drift) aligned in sign with
-    // cross(fwd, right) so handedness is invariant; pitch rotates around the new right axis.
+    //   +deltaYawRad   turns the camera RIGHT around world-Z (zero roll drift, consistent at all pitch angles).
+    //   +deltaPitchRad tilts the camera UP around the new local right axis.
     inline CameraMatrices BuildRotatedCamera(const sl::Constants& c, float deltaYawRad, float deltaPitchRad) noexcept
     {
         using namespace DirectX;
@@ -122,12 +120,13 @@ namespace TheosRenderPipeline::Reflex2
         XMVECTOR up = XMVector3Normalize(XMVectorSet(c.cameraUp.x, c.cameraUp.y, c.cameraUp.z, 0.0f));
         XMVECTOR fwd = XMVector3Normalize(XMVectorSet(c.cameraFwd.x, c.cameraFwd.y, c.cameraFwd.z, 0.0f));
 
-        // 1. Yaw around world-Z (or local yaw axis if looking straight up/down or strongly rolled).
+        // 1. Yaw consistently around world-Z (aligned in sign with cross(fwd, right) so handedness
+        //    is invariant, matching MeasureCameraRotation's world-Z heading decomposition).
         if (std::abs(deltaYawRad) >= 1e-7f) {
             const XMVECTOR localYawAxis = XMVector3Normalize(XMVector3Cross(fwd, right));
             const XMVECTOR worldZ = XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f);
             const float alignZ = XMVectorGetX(XMVector3Dot(localYawAxis, worldZ));
-            const XMVECTOR yawAxis = std::abs(alignZ) > 0.35f
+            const XMVECTOR yawAxis = std::abs(alignZ) > 0.05f
                 ? XMVectorScale(worldZ, alignZ >= 0.0f ? 1.0f : -1.0f)
                 : localYawAxis;
             right = detail::RotateAroundAxis(right, yawAxis, deltaYawRad);
@@ -135,17 +134,13 @@ namespace TheosRenderPipeline::Reflex2
             fwd = detail::RotateAroundAxis(fwd, yawAxis, deltaYawRad);
         }
 
-        // 2. Pitch around local pitch axis = normalize(cross(fwd, up)), which always tilts fwd toward up.
+        // 2. Pitch around local pitch axis = normalize(cross(fwd, up)), tilting fwd toward up.
         if (std::abs(deltaPitchRad) >= 1e-7f) {
             const XMVECTOR pitchAxis = XMVector3Normalize(XMVector3Cross(fwd, up));
             if (XMVectorGetX(XMVector3LengthSq(pitchAxis)) > 0.5f) {
-                // Clamp against crossing the vertical pole to avoid flipping the horizon.
-                const XMVECTOR newFwd = detail::RotateAroundAxis(fwd, pitchAxis, deltaPitchRad);
-                const XMVECTOR newUp = detail::RotateAroundAxis(up, pitchAxis, deltaPitchRad);
-                const XMVECTOR newRight = detail::RotateAroundAxis(right, pitchAxis, deltaPitchRad);
-                fwd = newFwd;
-                up = newUp;
-                right = newRight;
+                fwd = detail::RotateAroundAxis(fwd, pitchAxis, deltaPitchRad);
+                up = detail::RotateAroundAxis(up, pitchAxis, deltaPitchRad);
+                right = detail::RotateAroundAxis(right, pitchAxis, deltaPitchRad);
             }
         }
 
@@ -163,8 +158,7 @@ namespace TheosRenderPipeline::Reflex2
 
     // Builds the 128-byte Latewarp.MatrixBuffer payload:
     //   out32[0..15]  = M = inverse(targetWorldToView * targetViewToClip) * (renderedWorldToView * renderedViewToClip)
-    //                   (maps target clip space -> rendered clip space)
-    //   out32[16..31] = inverse(M) (maps rendered clip space -> target clip space)
+    //   out32[16..31] = inverse(M)
     inline bool BuildLatewarpMatrixBuffer(
         float out32[32],
         const DirectX::XMFLOAT4X4& targetWorldToView,
@@ -211,8 +205,9 @@ namespace TheosRenderPipeline::Reflex2
         return true;
     }
 
-    // Measures the inter-frame camera rotation (deltaYaw, deltaPitch) in radians
-    // directly from two consecutive Streamline camera constant blocks.
+    // Measures inter-frame (deltaYawRad, deltaPitchRad) via exact world-Z heading and
+    // elevation decomposition (matching BuildRotatedCamera's yaw-around-world-Z then pitch
+    // with zero cos(pitch) distortion and zero yaw-induced pitch coupling).
     inline bool MeasureCameraRotation(const sl::Constants& prev, const sl::Constants& cur,
         float& outDeltaYawRad, float& outDeltaPitchRad) noexcept
     {
@@ -232,13 +227,30 @@ namespace TheosRenderPipeline::Reflex2
         if (!std::isfinite(dotFwd) || dotFwd <= 0.25f) {
             return false;
         }
-        const float dotRight = XMVectorGetX(XMVector3Dot(cFwd, pRight));
-        const float dotUp = XMVectorGetX(XMVector3Dot(cFwd, pUp));
-        // Account for cos(pitch) foreshortening of world-Z yaw when pitched up or down,
-        // matching BuildRotatedCamera's world-Z yaw rotation axis.
-        const float cosPitch = (std::max)(std::sqrt((std::max)(0.0f, 1.0f - prev.cameraFwd.z * prev.cameraFwd.z)), 0.25f);
-        const float yaw = std::atan2(dotRight, dotFwd) / cosPitch;
-        const float pitch = std::atan2(dotUp, dotFwd);
+
+        XMFLOAT3 pf{}, cf{}, pu{};
+        XMStoreFloat3(&pf, pFwd);
+        XMStoreFloat3(&cf, cFwd);
+        XMStoreFloat3(&pu, pUp);
+
+        const float pHoriz = std::hypot(pf.x, pf.y);
+        const float cHoriz = std::hypot(cf.x, cf.y);
+        if (pHoriz < 0.15f || cHoriz < 0.15f) {
+            // Near the vertical pole: heading is ill-conditioned; reject for calibration.
+            return false;
+        }
+
+        const float alignZ = XMVectorGetZ(XMVector3Cross(pFwd, pRight));
+        const float signZ = alignZ >= 0.0f ? 1.0f : -1.0f;
+        const float crossXY = pf.x * cf.y - pf.y * cf.x;
+        const float dotXY = pf.x * cf.x + pf.y * cf.y;
+        const float yaw = std::atan2(signZ * crossXY, dotXY);
+
+        const float upSign = pu.z >= 0.0f ? 1.0f : -1.0f;
+        const float pitchPrev = std::asin(std::clamp(pf.z, -1.0f, 1.0f));
+        const float pitchCur = std::asin(std::clamp(cf.z, -1.0f, 1.0f));
+        const float pitch = upSign * (pitchCur - pitchPrev);
+
         if (!std::isfinite(yaw) || !std::isfinite(pitch)) {
             return false;
         }
@@ -287,143 +299,207 @@ namespace TheosRenderPipeline::Reflex2
         return out;
     }
 
-    // Online sensitivity calibrator that learns radians-per-raw-mouse-count for X and Y
-    // (including Y sign for inverted-mouse users) directly from observed camera turns.
-    // Pre-seeded with Skyrim's typical mouse sensitivity so warping works on frame 1
-    // and smoothly converges to the user's exact DPI/mod sensitivity as they turn.
+    // Pure mouse-only continuous FG warp delta:
+    //   delta = M_now - lerp(M_polledPrev, M_polledCur, phase)
+    // Preserves frame generation's own interpolation for non-mouse motion (controller,
+    // scripted turns, head-bob) and turns calibration error into mild latency error
+    // rather than sawtooth judder at batch boundaries.
+    inline void ComputeMouseOnlyFgDelta(
+        std::int64_t totalX, std::int64_t totalY,
+        std::int64_t prevPolledX, std::int64_t prevPolledY, bool prevPolledValid,
+        std::int64_t curPolledX, std::int64_t curPolledY,
+        float phase, double& outLateX, double& outLateY) noexcept
+    {
+        const double t = std::clamp(static_cast<double>(std::isfinite(phase) ? phase : 1.0f), 0.0, 1.0);
+        const double baseX = prevPolledValid
+            ? (static_cast<double>(prevPolledX) + static_cast<double>(curPolledX - prevPolledX) * t)
+            : static_cast<double>(curPolledX);
+        const double baseY = prevPolledValid
+            ? (static_cast<double>(prevPolledY) + static_cast<double>(curPolledY - prevPolledY) * t)
+            : static_cast<double>(curPolledY);
+        outLateX = static_cast<double>(totalX) - baseX;
+        outLateY = static_cast<double>(totalY) - baseY;
+    }
+
+    // Rolling lag-aware least-squares mouse sensitivity calibrator with R^2 confidence gate.
+    // Tests poll-to-camera lags of 0, 1, and 2 frames over the recent window, picks the lag
+    // with the highest correlation, locks only when R^2 >= kMinR2, and automatically
+    // reacquires if sensitivity or DPI changes (zero permanent outlier lock-in).
     class SensitivityCalibrator
     {
     public:
-        static constexpr float kDefaultRadPerCountX = 0.0018f;
-        static constexpr float kDefaultRadPerCountY = -0.0018f;
+        static constexpr std::size_t kHistory = 160;
+        static constexpr std::size_t kMaxLag = 2;
+        static constexpr std::uint32_t kMinPairs = 12;
+        static constexpr float kMinR2 = 0.70f;
+        static constexpr double kMinMouseEnergy = 150.0;
 
         struct Snapshot
         {
             float radPerCountX{};
             float radPerCountY{};
+            float r2X{};
+            float r2Y{};
+            std::uint32_t lagX{};
+            std::uint32_t lagY{};
             std::uint32_t samplesX{};
             std::uint32_t samplesY{};
             bool calibratedX{};
             bool calibratedY{};
         };
 
-        SensitivityCalibrator() noexcept
-        {
-            axisX_.fallback = kDefaultRadPerCountX;
-            axisY_.fallback = kDefaultRadPerCountY;
-        }
-
-        void SeedDefault(float radPerCountX, float radPerCountY) noexcept
-        {
-            if (std::isfinite(radPerCountX) && std::abs(radPerCountX) >= 1e-5f && std::abs(radPerCountX) <= 0.05f) {
-                axisX_.fallback = radPerCountX;
-            }
-            if (std::isfinite(radPerCountY) && std::abs(radPerCountY) >= 1e-5f && std::abs(radPerCountY) <= 0.05f) {
-                axisY_.fallback = radPerCountY;
-            }
-        }
+        SensitivityCalibrator() noexcept = default;
 
         void Reset() noexcept
         {
-            axisX_.Reset();
-            axisY_.Reset();
+            count_ = 0;
+            write_ = 0;
+            epoch_ = 0;
+            cached_ = {};
+        }
+
+        // Call on menus, loading screens, camera cuts, or pauses so lag regression never
+        // pairs samples across a discontinuity.
+        void BreakContinuity() noexcept
+        {
+            ++epoch_;
         }
 
         void Observe(std::int64_t rawDeltaX, std::int64_t rawDeltaY, float measuredYawRad, float measuredPitchRad) noexcept
         {
-            axisX_.Observe(rawDeltaX, measuredYawRad);
-            axisY_.Observe(rawDeltaY, measuredPitchRad);
+            if (!std::isfinite(measuredYawRad) || !std::isfinite(measuredPitchRad) ||
+                std::abs(measuredYawRad) > 0.6f || std::abs(measuredPitchRad) > 0.6f) {
+                BreakContinuity();
+                return;
+            }
+            ring_[write_] = Sample{ rawDeltaX, rawDeltaY, measuredYawRad, measuredPitchRad, epoch_ };
+            write_ = (write_ + 1) % kHistory;
+            if (count_ < kHistory) { ++count_; }
+            Recompute();
         }
 
-        // Predicts (deltaYawRad, deltaPitchRad) from unconsumed late raw mouse counts,
-        // applying user strength scale and clamping to maxWarpDegrees.
-        // Uses calibrated estimates when locked, falling back to seeded defaults on frame 1.
-        bool Predict(std::int64_t lateDeltaX, std::int64_t lateDeltaY,
+        // Predicts (deltaYawRad, deltaPitchRad) from unconsumed late raw mouse counts.
+        // Only warps axes whose regression confidence R^2 >= kMinR2.
+        bool Predict(double lateDeltaX, double lateDeltaY,
             float strength, float maxWarpDegrees,
             float& outYawRad, float& outPitchRad) const noexcept
         {
+            outYawRad = 0.0f;
+            outPitchRad = 0.0f;
+            if (!cached_.calibratedX && !cached_.calibratedY) { return false; }
             const float scale = std::clamp(strength, 0.0f, 3.0f);
             const float maxRad = std::clamp(maxWarpDegrees, 0.5f, 30.0f) * kDegToRad;
-            const float rx = axisX_.Effective();
-            const float ry = axisY_.Effective();
-            outYawRad = std::clamp(static_cast<float>(lateDeltaX) * rx * scale, -maxRad, maxRad);
-            outPitchRad = std::clamp(static_cast<float>(lateDeltaY) * ry * scale, -maxRad, maxRad);
-            return std::abs(rx) > 1e-6f || std::abs(ry) > 1e-6f;
+            if (cached_.calibratedX && std::isfinite(lateDeltaX)) {
+                outYawRad = static_cast<float>(lateDeltaX * static_cast<double>(cached_.radPerCountX) * static_cast<double>(scale));
+            }
+            if (cached_.calibratedY && std::isfinite(lateDeltaY)) {
+                outPitchRad = static_cast<float>(lateDeltaY * static_cast<double>(cached_.radPerCountY) * static_cast<double>(scale));
+            }
+            if (!std::isfinite(outYawRad)) { outYawRad = 0.0f; }
+            if (!std::isfinite(outPitchRad)) { outPitchRad = 0.0f; }
+            const float mag = std::hypot(outYawRad, outPitchRad);
+            if (mag > maxRad && mag > 1e-6f) {
+                const float k = maxRad / mag;
+                outYawRad *= k;
+                outPitchRad *= k;
+            }
+            return true;
         }
 
-        Snapshot State() const noexcept
-        {
-            return {
-                axisX_.Effective(),
-                axisY_.Effective(),
-                axisX_.samples,
-                axisY_.samples,
-                axisX_.Calibrated(),
-                axisY_.Calibrated(),
-            };
-        }
+        Snapshot State() const noexcept { return cached_; }
 
     private:
-        struct Axis
+        struct Sample
         {
-            static constexpr std::size_t kWindow = 5;
-            static constexpr std::uint32_t kMinSamples = 3;
-            std::array<float, kWindow> recent{};
-            std::size_t recentCount{};
-            std::size_t recentWrite{};
-            float fallback{};
-            float estimate{};
-            std::uint32_t samples{};
-
-            void Reset() noexcept
-            {
-                recent.fill(0.0f);
-                recentCount = 0;
-                recentWrite = 0;
-                estimate = 0.0f;
-                samples = 0;
-            }
-
-            bool Calibrated() const noexcept { return samples >= kMinSamples && std::abs(estimate) > 1e-6f; }
-            float Effective() const noexcept { return Calibrated() ? estimate : fallback; }
-
-            void Observe(std::int64_t rawDelta, float measuredRad) noexcept
-            {
-                if (std::abs(rawDelta) < 2 || !std::isfinite(measuredRad)) { return; }
-                const float absAngle = std::abs(measuredRad);
-                if (absAngle < 1e-4f || absAngle > 0.6f) { return; }
-                const float ratio = measuredRad / static_cast<float>(rawDelta);
-                if (!std::isfinite(ratio) || std::abs(ratio) < 1e-5f || std::abs(ratio) > 0.05f) { return; }
-
-                // Reject wild single-frame outliers once calibrated (e.g. menu open/close or hitch).
-                if (Calibrated()) {
-                    const float relativeError = std::abs(ratio - estimate) / (std::max)(std::abs(estimate), 1e-5f);
-                    if (relativeError > 0.65f) { return; }
-                }
-
-                recent[recentWrite] = ratio;
-                recentWrite = (recentWrite + 1) % kWindow;
-                if (recentCount < kWindow) { ++recentCount; }
-                ++samples;
-
-                std::array<float, kWindow> sorted = recent;
-                std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(recentCount));
-                const float median = sorted[recentCount / 2];
-                if (samples <= kMinSamples) {
-                    estimate = median;
-                } else {
-                    estimate = estimate * 0.85f + median * 0.15f;
-                }
-            }
+            std::int64_t dx{};
+            std::int64_t dy{};
+            float yaw{};
+            float pitch{};
+            std::uint64_t epoch{};
         };
 
-        Axis axisX_;
-        Axis axisY_;
+        const Sample& AtAge(std::size_t age) const noexcept
+        {
+            // age == 0 is the most recently written sample.
+            const std::size_t idx = (write_ + kHistory - 1 - age) % kHistory;
+            return ring_[idx];
+        }
+
+        void FitAxis(bool isX, float& outSlope, float& outR2, std::uint32_t& outLag,
+            std::uint32_t& outSamples, bool& outCalibrated) const noexcept
+        {
+            outSlope = 0.0f;
+            outR2 = 0.0f;
+            outLag = 0;
+            outSamples = 0;
+            outCalibrated = false;
+
+            float bestR2 = -1.0f;
+            float bestSlope = 0.0f;
+            std::uint32_t bestLag = 0;
+            std::uint32_t bestN = 0;
+
+            for (std::size_t lag = 0; lag <= kMaxLag; ++lag) {
+                if (count_ <= lag) { continue; }
+                double sumMM = 0.0;
+                double sumTT = 0.0;
+                double sumMT = 0.0;
+                std::uint32_t n = 0;
+
+                const std::size_t maxAge = count_ - 1 - lag;
+                for (std::size_t age = 0; age <= maxAge; ++age) {
+                    const auto& camSample = AtAge(age);
+                    const auto& mouseSample = AtAge(age + lag);
+                    if (camSample.epoch != mouseSample.epoch) { continue; }
+                    const double m = static_cast<double>(isX ? mouseSample.dx : mouseSample.dy);
+                    const double t = static_cast<double>(isX ? camSample.yaw : camSample.pitch);
+                    if (std::abs(m) < 1.0 && std::abs(t) < 1e-4) { continue; }
+                    sumMM += m * m;
+                    sumTT += t * t;
+                    sumMT += m * t;
+                    ++n;
+                }
+
+                if (n < kMinPairs || sumMM < kMinMouseEnergy || sumTT < 1e-8) { continue; }
+                const double slope = sumMT / sumMM;
+                if (!std::isfinite(slope) || std::abs(slope) < 1e-5 || std::abs(slope) > 0.05) { continue; }
+                const double r2 = (sumMT * sumMT) / (sumMM * sumTT);
+                if (!std::isfinite(r2)) { continue; }
+                if (static_cast<float>(r2) > bestR2) {
+                    bestR2 = static_cast<float>(r2);
+                    bestSlope = static_cast<float>(slope);
+                    bestLag = static_cast<std::uint32_t>(lag);
+                    bestN = n;
+                }
+            }
+
+            if (bestR2 >= 0.0f) {
+                outSlope = bestSlope;
+                outR2 = std::clamp(bestR2, 0.0f, 1.0f);
+                outLag = bestLag;
+                outSamples = bestN;
+                outCalibrated = (outR2 >= kMinR2);
+            }
+        }
+
+        void Recompute() noexcept
+        {
+            Snapshot s{};
+            FitAxis(true, s.radPerCountX, s.r2X, s.lagX, s.samplesX, s.calibratedX);
+            FitAxis(false, s.radPerCountY, s.r2Y, s.lagY, s.samplesY, s.calibratedY);
+            cached_ = s;
+        }
+
+        std::array<Sample, kHistory> ring_{};
+        std::size_t count_{ 0 };
+        std::size_t write_{ 0 };
+        std::uint64_t epoch_{ 0 };
+        Snapshot cached_{};
     };
 
-    // High-frequency Raw Input listener running on a lightweight dedicated message-only
-    // window thread (RIDEV_INPUTSINK). Does not hook Skyrim's WndProc or interfere with
-    // DirectInput; accumulates monotonic raw mouse deltas while the game window is focused.
+    // High-frequency Raw Input accumulator fed by a passive GetRawInputData/Buffer observer
+    // (or fallback message-only window when no mouse raw input is registered yet).
+    // Uses a lock-free seqlock so Snapshot() always returns a mutually coherent tuple.
     class RawMouseInput
     {
     public:
@@ -435,6 +511,7 @@ namespace TheosRenderPipeline::Reflex2
             std::int64_t polledY{};
             std::uint64_t rawPackets{};
             std::uint64_t gamePolls{};
+            std::int64_t lastPacketQpc{};
         };
 
         static RawMouseInput& Get()
@@ -480,9 +557,6 @@ namespace TheosRenderPipeline::Reflex2
             armed_.store(armed, std::memory_order_release);
         }
 
-        // Feeds a relative raw mouse delta observed from GetRawInputData / GetRawInputBuffer
-        // (or our fallback sink) without interfering with DirectInput8's own registration.
-        // Deduplicates by HRAWINPUT handle so repeated reads of the same packet never double-count.
         void ObserveRawMouseHandle(HRAWINPUT handle, std::int64_t dx, std::int64_t dy) noexcept
         {
             if (handle) {
@@ -501,9 +575,14 @@ namespace TheosRenderPipeline::Reflex2
                 const HWND fg = ::GetForegroundWindow();
                 if (!fg || (fg != game && !::IsChild(game, fg))) { return; }
             }
-            totalX_.fetch_add(dx, std::memory_order_release);
-            totalY_.fetch_add(dy, std::memory_order_release);
-            rawPackets_.fetch_add(1, std::memory_order_relaxed);
+            LARGE_INTEGER qpc{};
+            ::QueryPerformanceCounter(&qpc);
+            WriteSpin([&] {
+                counts_.totalX += dx;
+                counts_.totalY += dy;
+                ++counts_.rawPackets;
+                counts_.lastPacketQpc = qpc.QuadPart;
+            });
             active_.store(true, std::memory_order_release);
         }
 
@@ -515,29 +594,40 @@ namespace TheosRenderPipeline::Reflex2
         // Called from Skyrim's BSInputDeviceManager event sink whenever Skyrim polls input.
         void OnGameInputPoll() noexcept
         {
-            const auto x = totalX_.load(std::memory_order_acquire);
-            const auto y = totalY_.load(std::memory_order_acquire);
-            polledX_.store(x, std::memory_order_release);
-            polledY_.store(y, std::memory_order_release);
-            gamePolls_.fetch_add(1, std::memory_order_relaxed);
+            WriteSpin([&] {
+                counts_.polledX = counts_.totalX;
+                counts_.polledY = counts_.totalY;
+                ++counts_.gamePolls;
+            });
         }
 
         Counts Snapshot() const noexcept
         {
-            return {
-                totalX_.load(std::memory_order_acquire),
-                totalY_.load(std::memory_order_acquire),
-                polledX_.load(std::memory_order_acquire),
-                polledY_.load(std::memory_order_acquire),
-                rawPackets_.load(std::memory_order_relaxed),
-                gamePolls_.load(std::memory_order_relaxed),
-            };
+            Counts out{};
+            for (;;) {
+                const auto s1 = seq_.load(std::memory_order_acquire);
+                if (s1 & 1u) { continue; }
+                out = counts_;
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (seq_.load(std::memory_order_relaxed) == s1) { return out; }
+            }
         }
 
         bool Active() const noexcept { return active_.load(std::memory_order_acquire); }
 
     private:
         RawMouseInput() = default;
+
+        template <class Fn>
+        void WriteSpin(Fn&& fn) noexcept
+        {
+            while (writeLock_.exchange(true, std::memory_order_acquire)) {}
+            const auto s = seq_.load(std::memory_order_relaxed);
+            seq_.store(s + 1u, std::memory_order_release);
+            fn();
+            seq_.store(s + 2u, std::memory_order_release);
+            writeLock_.store(false, std::memory_order_release);
+        }
 
         static LRESULT CALLBACK MessageProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         {
@@ -553,43 +643,46 @@ namespace TheosRenderPipeline::Reflex2
         {
             RAWINPUT raw{};
             UINT size = sizeof(raw);
-            if (::GetRawInputData(handle, RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) == static_cast<UINT>(-1)) {
+            const UINT got = ::GetRawInputData(handle, RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER));
+            if (got == static_cast<UINT>(-1) || got < sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE)) {
                 return;
             }
             if (raw.header.dwType != RIM_TYPEMOUSE) { return; }
-            // Ignore absolute pointing devices (tablets / remote desktop).
             if ((raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0) { return; }
             ObserveRawMouseHandle(handle,
                 static_cast<std::int64_t>(raw.data.mouse.lLastX),
                 static_cast<std::int64_t>(raw.data.mouse.lLastY));
         }
 
-        static bool ProcessAlreadyRegisteredMouseRawInput() noexcept
+        enum class RegistrationQuery { Registered, Absent, Failed };
+
+        static RegistrationQuery QueryMouseRawInputRegistration(HWND* outTarget = nullptr) noexcept
         {
             UINT count = 0;
-            if (::GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE)) != 0 || count == 0) {
-                return false;
+            if (::GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE)) != 0) {
+                return RegistrationQuery::Failed;
             }
+            if (count == 0) { return RegistrationQuery::Absent; }
             std::array<RAWINPUTDEVICE, 32> devices{};
             UINT cap = static_cast<UINT>(devices.size());
             const UINT got = ::GetRegisteredRawInputDevices(devices.data(), &cap, sizeof(RAWINPUTDEVICE));
-            if (got == static_cast<UINT>(-1)) { return false; }
+            if (got == static_cast<UINT>(-1)) { return RegistrationQuery::Failed; }
             for (UINT i = 0; i < got && i < devices.size(); ++i) {
                 if (devices[i].usUsagePage == 0x01 && devices[i].usUsage == 0x02) {
-                    return true;
+                    if (outTarget) { *outTarget = devices[i].hwndTarget; }
+                    return RegistrationQuery::Registered;
                 }
             }
-            return false;
+            return RegistrationQuery::Absent;
         }
 
         void ThreadMain()
         {
             threadId_.store(::GetCurrentThreadId(), std::memory_order_release);
-            // If DirectInput8 or the game already registered raw mouse input, never call
-            // RegisterRawInputDevices (which would evict their window); our GetRawInputData
-            // observer hook captures their packets passively at full USB polling rate.
-            if (ProcessAlreadyRegisteredMouseRawInput()) {
-                active_.store(true, std::memory_order_release);
+            // Only register our fallback sink if enumeration proved mouse raw input is absent.
+            // If DirectInput8 or the game already registered it (or enumeration failed), rely
+            // on the passive GetRawInputData observer hook and never interfere with ownership.
+            if (QueryMouseRawInputRegistration() != RegistrationQuery::Absent) {
                 return;
             }
             static constexpr wchar_t kClassName[] = L"TRP_Reflex2RawMouseSink";
@@ -601,20 +694,16 @@ namespace TheosRenderPipeline::Reflex2
             ::RegisterClassExW(&wc);
 
             HWND hwnd = ::CreateWindowExW(0, kClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
-            if (!hwnd) {
-                active_.store(false, std::memory_order_release);
-                return;
-            }
+            if (!hwnd) { return; }
             ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
 
             RAWINPUTDEVICE rid{};
-            rid.usUsagePage = 0x01; // HID_USAGE_PAGE_GENERIC
-            rid.usUsage = 0x02;     // HID_USAGE_GENERIC_MOUSE
+            rid.usUsagePage = 0x01;
+            rid.usUsage = 0x02;
             rid.dwFlags = RIDEV_INPUTSINK;
             rid.hwndTarget = hwnd;
             if (!::RegisterRawInputDevices(&rid, 1, sizeof(rid))) {
                 ::DestroyWindow(hwnd);
-                active_.store(false, std::memory_order_release);
                 return;
             }
             active_.store(true, std::memory_order_release);
@@ -625,11 +714,14 @@ namespace TheosRenderPipeline::Reflex2
                 ::DispatchMessageW(&msg);
             }
 
-            rid.dwFlags = RIDEV_REMOVE;
-            rid.hwndTarget = nullptr;
-            ::RegisterRawInputDevices(&rid, 1, sizeof(rid));
+            // Only remove raw input registration if our window still owns it.
+            HWND owner = nullptr;
+            if (QueryMouseRawInputRegistration(&owner) == RegistrationQuery::Registered && owner == hwnd) {
+                rid.dwFlags = RIDEV_REMOVE;
+                rid.hwndTarget = nullptr;
+                ::RegisterRawInputDevices(&rid, 1, sizeof(rid));
+            }
             ::DestroyWindow(hwnd);
-            active_.store(false, std::memory_order_release);
         }
 
         std::thread thread_;
@@ -638,12 +730,9 @@ namespace TheosRenderPipeline::Reflex2
         std::atomic<bool> running_{ false };
         std::atomic<bool> active_{ false };
         std::atomic<bool> armed_{ false };
-        std::atomic<std::int64_t> totalX_{};
-        std::atomic<std::int64_t> totalY_{};
-        std::atomic<std::int64_t> polledX_{};
-        std::atomic<std::int64_t> polledY_{};
-        std::atomic<std::uint64_t> rawPackets_{};
-        std::atomic<std::uint64_t> gamePolls_{};
+        std::atomic<bool> writeLock_{ false };
+        std::atomic<std::uint64_t> seq_{ 0 };
+        Counts counts_{};
         std::atomic<HRAWINPUT> lastHandle_{ nullptr };
     };
 }

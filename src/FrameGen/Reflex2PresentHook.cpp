@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <format>
 #include <mutex>
 #include <unordered_map>
 
@@ -98,17 +99,18 @@ void main(uint3 id : SV_DispatchThreadID)
         using FnGetRawInputData = UINT(WINAPI*)(HRAWINPUT, UINT, LPVOID, PUINT, UINT);
         using FnGetRawInputBuffer = UINT(WINAPI*)(PRAWINPUT, PUINT, UINT);
 
-        FnGetRawInputData gOrigGetRawInputData = nullptr;
-        FnGetRawInputBuffer gOrigGetRawInputBuffer = nullptr;
+        std::atomic<FnGetRawInputData> gOrigGetRawInputData{ nullptr };
+        std::atomic<FnGetRawInputBuffer> gOrigGetRawInputBuffer{ nullptr };
 
         UINT WINAPI HookGetRawInputData(
             HRAWINPUT hRawInput, UINT uiCommand, LPVOID pData, PUINT pcbSize, UINT cbSizeHeader)
         {
-            const UINT res = gOrigGetRawInputData
-                ? gOrigGetRawInputData(hRawInput, uiCommand, pData, pcbSize, cbSizeHeader)
+            const auto orig = gOrigGetRawInputData.load(std::memory_order_acquire);
+            const UINT res = orig
+                ? orig(hRawInput, uiCommand, pData, pcbSize, cbSizeHeader)
                 : static_cast<UINT>(-1);
             if (res != static_cast<UINT>(-1) && uiCommand == RID_INPUT && pData != nullptr &&
-                res >= sizeof(RAWINPUTHEADER)) {
+                res >= sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE)) {
                 const auto* raw = static_cast<const RAWINPUT*>(pData);
                 if (raw->header.dwType == RIM_TYPEMOUSE &&
                     (raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
@@ -123,13 +125,16 @@ void main(uint3 id : SV_DispatchThreadID)
 
         UINT WINAPI HookGetRawInputBuffer(PRAWINPUT pData, PUINT pcbSize, UINT cbSizeHeader)
         {
-            const UINT count = gOrigGetRawInputBuffer
-                ? gOrigGetRawInputBuffer(pData, pcbSize, cbSizeHeader)
+            const auto orig = gOrigGetRawInputBuffer.load(std::memory_order_acquire);
+            const UINT count = orig
+                ? orig(pData, pcbSize, cbSizeHeader)
                 : static_cast<UINT>(-1);
             if (count > 0 && count != static_cast<UINT>(-1) && pData != nullptr) {
                 PRAWINPUT cur = pData;
                 for (UINT i = 0; i < count; ++i) {
+                    if (cur->header.dwSize < sizeof(RAWINPUTHEADER)) { break; }
                     if (cur->header.dwType == RIM_TYPEMOUSE &&
+                        cur->header.dwSize >= sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE) &&
                         (cur->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
                         RawMouseInput::Get().ObserveRawMouseDelta(
                             static_cast<std::int64_t>(cur->data.mouse.lLastX),
@@ -164,6 +169,42 @@ void main(uint3 id : SV_DispatchThreadID)
 
         thread_local NativeSwapChainCaptureScope* tCaptureScope = nullptr;
         thread_local bool tInPresentHook = false;
+
+        struct PresentRecursionGuard
+        {
+            bool owns{};
+            PresentRecursionGuard() noexcept
+            {
+                if (!tInPresentHook) {
+                    tInPresentHook = true;
+                    owns = true;
+                }
+            }
+            ~PresentRecursionGuard() noexcept
+            {
+                if (owns) { tInPresentHook = false; }
+            }
+        };
+
+        using FnFactoryCreate = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
+        using FnFactoryCreateHwnd = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, HWND,
+            const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
+
+        struct PatchedFactoryVtable
+        {
+            FnFactoryCreate origCreate{};
+            FnFactoryCreateHwnd origCreateHwnd{};
+        };
+
+        std::mutex gFactoryVtableMutex;
+        std::unordered_map<void**, PatchedFactoryVtable> gPatchedFactoryVtables;
+
+        PatchedFactoryVtable FindPatchedFactory(void** vtable)
+        {
+            std::scoped_lock lock(gFactoryVtableMutex);
+            const auto it = gPatchedFactoryVtables.find(vtable);
+            return it != gPatchedFactoryVtables.end() ? it->second : PatchedFactoryVtable{};
+        }
 
         using FnPresent = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
         using FnPresent1 = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
@@ -205,11 +246,13 @@ void main(uint3 id : SV_DispatchThreadID)
             case DXGI_FORMAT_R10G10B10A2_TYPELESS:
             case DXGI_FORMAT_R10G10B10A2_UNORM:
                 return DXGI_FORMAT_R10G10B10A2_UNORM;
+            case DXGI_FORMAT_R16G16B16A16_UNORM:
+                return DXGI_FORMAT_R16G16B16A16_UNORM;
             case DXGI_FORMAT_R16G16B16A16_TYPELESS:
             case DXGI_FORMAT_R16G16B16A16_FLOAT:
                 return DXGI_FORMAT_R16G16B16A16_FLOAT;
             default:
-                return fmt;
+                return DXGI_FORMAT_UNKNOWN;
             }
         }
     }
@@ -229,7 +272,7 @@ void main(uint3 id : SV_DispatchThreadID)
                     reinterpret_cast<std::uintptr_t>(fnData),
                     reinterpret_cast<std::uintptr_t>(&HookGetRawInputData));
                 if (orig) {
-                    gOrigGetRawInputData = reinterpret_cast<FnGetRawInputData>(orig);
+                    gOrigGetRawInputData.store(reinterpret_cast<FnGetRawInputData>(orig), std::memory_order_release);
                     dataOk = true;
                 }
             }
@@ -238,7 +281,7 @@ void main(uint3 id : SV_DispatchThreadID)
                     reinterpret_cast<std::uintptr_t>(fnBuf),
                     reinterpret_cast<std::uintptr_t>(&HookGetRawInputBuffer));
                 if (orig) {
-                    gOrigGetRawInputBuffer = reinterpret_cast<FnGetRawInputBuffer>(orig);
+                    gOrigGetRawInputBuffer.store(reinterpret_cast<FnGetRawInputBuffer>(orig), std::memory_order_release);
                     bufOk = true;
                 }
             }
@@ -257,10 +300,13 @@ void main(uint3 id : SV_DispatchThreadID)
         vtable_ = *reinterpret_cast<void***>(factory);
         if (!vtable_) { return; }
 
+        std::scoped_lock flock(gFactoryVtableMutex);
+        auto& entry = gPatchedFactoryVtables[vtable_];
         void* origCreate = nullptr;
         if (PatchVtableSlot(vtable_, kFactoryCreateSwapChainSlot,
                 reinterpret_cast<void*>(&HookCreateSwapChain), &origCreate)) {
             origCreateSwapChain_ = reinterpret_cast<FnCreateSwapChain>(origCreate);
+            if (!entry.origCreate) { entry.origCreate = origCreateSwapChain_; }
             hookedCreate_ = true;
         }
 
@@ -272,6 +318,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 if (PatchVtableSlot(vtable_, kFactoryCreateSwapChainForHwndSlot,
                         reinterpret_cast<void*>(&HookCreateSwapChainForHwnd), &origHwnd)) {
                     origCreateSwapChainForHwnd_ = reinterpret_cast<FnCreateSwapChainForHwnd>(origHwnd);
+                    if (!entry.origCreateHwnd) { entry.origCreateHwnd = origCreateSwapChainForHwnd_; }
                     hookedCreateForHwnd_ = true;
                 }
             }
@@ -283,6 +330,7 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         if (tCaptureScope == this) { tCaptureScope = nullptr; }
         if (vtable_) {
+            std::scoped_lock flock(gFactoryVtableMutex);
             if (hookedCreateForHwnd_ && origCreateSwapChainForHwnd_) {
                 PatchVtableSlot(vtable_, kFactoryCreateSwapChainForHwndSlot,
                     reinterpret_cast<void*>(origCreateSwapChainForHwnd_), nullptr);
@@ -298,9 +346,14 @@ void main(uint3 id : SV_DispatchThreadID)
         IDXGIFactory* self, IUnknown* pDevice, DXGI_SWAP_CHAIN_DESC* pDesc, IDXGISwapChain** ppSwapChain)
     {
         auto* scope = tCaptureScope;
-        if (!scope || !scope->origCreateSwapChain_) { return E_UNEXPECTED; }
-        const HRESULT hr = scope->origCreateSwapChain_(self, pDevice, pDesc, ppSwapChain);
-        if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && pDevice) {
+        FnCreateSwapChain orig = scope ? scope->origCreateSwapChain_ : nullptr;
+        if (!orig && self) {
+            void** vt = *reinterpret_cast<void***>(self);
+            orig = FindPatchedFactory(vt).origCreate;
+        }
+        if (!orig) { return E_UNEXPECTED; }
+        const HRESULT hr = orig(self, pDevice, pDesc, ppSwapChain);
+        if (scope && SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && pDevice) {
             ComPtr<ID3D12CommandQueue> queue;
             if (SUCCEEDED(pDevice->QueryInterface(IID_PPV_ARGS(&queue))) && queue) {
                 scope->capturedChain_ = *ppSwapChain;
@@ -316,10 +369,14 @@ void main(uint3 id : SV_DispatchThreadID)
         IDXGISwapChain1** ppSwapChain)
     {
         auto* scope = tCaptureScope;
-        if (!scope || !scope->origCreateSwapChainForHwnd_) { return E_UNEXPECTED; }
-        const HRESULT hr = scope->origCreateSwapChainForHwnd_(
-            self, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
-        if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && pDevice) {
+        FnCreateSwapChainForHwnd orig = scope ? scope->origCreateSwapChainForHwnd_ : nullptr;
+        if (!orig && self) {
+            void** vt = *reinterpret_cast<void***>(self);
+            orig = FindPatchedFactory(vt).origCreateHwnd;
+        }
+        if (!orig) { return E_UNEXPECTED; }
+        const HRESULT hr = orig(self, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
+        if (scope && SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && pDevice) {
             ComPtr<ID3D12CommandQueue> queue;
             if (SUCCEEDED(pDevice->QueryInterface(IID_PPV_ARGS(&queue))) && queue) {
                 scope->capturedChain_ = *ppSwapChain;
@@ -344,6 +401,11 @@ void main(uint3 id : SV_DispatchThreadID)
             ::CloseHandle(fenceEvent_);
             fenceEvent_ = nullptr;
         }
+    }
+
+    void PostFgPresentHook::RetainUnretired(ComPtr<IUnknown> obj)
+    {
+        if (obj) { retainedOnFault_.push_back(std::move(obj)); }
     }
 
     bool PostFgPresentHook::Attach(ID3D12Device* device, IDXGISwapChain* realChain, ID3D12CommandQueue* realQueue,
@@ -380,21 +442,34 @@ void main(uint3 id : SV_DispatchThreadID)
             }
         }
 
-        std::scoped_lock lock(mutex_);
-        device_ = device;
-        queue_ = realQueue;
-        probe_ = probe;
-        logDir_ = logDir;
-        pass_.ConfigureRuntime(probe, logDir);
-        batchFifo_.clear();
-        activeBatchSlot_ = -1;
-        flipInBatch_ = 0;
-        nextSnapshotSeq_ = 0;
-        loggedFirstActive_ = false;
-        loggedFirstFailure_ = false;
-        telemetry_.attached = true;
-        telemetry_.activeLastPresent = false;
-        activeChain_.store(realChain, std::memory_order_release);
+        LARGE_INTEGER freq{};
+        ::QueryPerformanceFrequency(&freq);
+
+        {
+            std::scoped_lock glock(gpuMutex_);
+            std::scoped_lock flock(fifoMutex_);
+            device_ = device;
+            queue_ = realQueue;
+            probe_ = probe;
+            logDir_ = logDir;
+            pass_.ConfigureRuntime(probe, logDir);
+            batchFifo_.clear();
+            activeBatchSlot_ = -1;
+            lastCompletedSlot_ = -1;
+            flipInBatch_ = 0;
+            nextSnapshotSeq_ = 0;
+            loggedFirstActive_ = false;
+            loggedFirstFailure_ = false;
+            qpcFreq_ = freq.QuadPart;
+            prevPresentQpc_ = 0;
+            totalNativePresents_ = 0;
+            qpcBurstLogged_ = 0;
+            qpcBurstLine_.clear();
+            retirementFault_.store(false, std::memory_order_release);
+            telAttached_.store(true, std::memory_order_release);
+            telActiveLast_.store(false, std::memory_order_release);
+            activeChain_.store(realChain, std::memory_order_release);
+        }
         logger::info("[Reflex2] post-FG native Present hook attached (chain={} queue={} present1={})",
             static_cast<void*>(realChain), static_cast<void*>(realQueue), hasSc1);
         return true;
@@ -402,7 +477,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
     void PostFgPresentHook::ConfigureRuntime(const RuntimeProbeResult& probe, const std::filesystem::path& logDir)
     {
-        std::scoped_lock lock(mutex_);
+        std::scoped_lock glock(gpuMutex_);
         probe_ = probe;
         logDir_ = logDir;
         pass_.ConfigureRuntime(probe, logDir);
@@ -440,10 +515,15 @@ void main(uint3 id : SV_DispatchThreadID)
     HRESULT PostFgPresentHook::EnsureBackbufferTargets(ID3D12Device* device, UINT width, UINT height, DXGI_FORMAT format)
     {
         const DXGI_FORMAT typed = TypedColorFormat(format);
+        if (typed == DXGI_FORMAT_UNKNOWN) { return DXGI_ERROR_UNSUPPORTED; }
         if (backbufferCopy_ && cleanHudless_ && copyWidth_ == width && copyHeight_ == height && copyFormat_ == typed) {
             return S_OK;
         }
-        WaitForFenceValue(fenceValue_);
+        if (!WaitForFenceValue(fenceValue_)) {
+            RetainUnretired(backbufferCopy_);
+            RetainUnretired(cleanHudless_);
+            return DXGI_ERROR_DEVICE_HUNG;
+        }
         backbufferCopy_.Reset();
         cleanHudless_.Reset();
         copyWidth_ = 0;
@@ -512,13 +592,27 @@ void main(uint3 id : SV_DispatchThreadID)
         hr = device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&cleanPso_));
         if (FAILED(hr)) { cleanRoot_.Reset(); return hr; }
 
+        auto cleanupSlots = [&] {
+            const D3D12_RANGE emptyRange{ 0, 0 };
+            for (std::size_t j = 0; j < kCommandRingSlots; ++j) {
+                if (cleanCBs_[j] && cleanCBMapped_[j]) {
+                    cleanCBs_[j]->Unmap(0, &emptyRange);
+                    cleanCBMapped_[j] = nullptr;
+                }
+                cleanCBs_[j].Reset();
+                cleanHeaps_[j].Reset();
+            }
+            cleanPso_.Reset();
+            cleanRoot_.Reset();
+        };
+
         for (std::size_t i = 0; i < kCommandRingSlots; ++i) {
             D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
             heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
             heapDesc.NumDescriptors = 3; // 2 SRVs + 1 UAV
             heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
             hr = device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&cleanHeaps_[i]));
-            if (FAILED(hr)) { return hr; }
+            if (FAILED(hr)) { cleanupSlots(); return hr; }
 
             D3D12_HEAP_PROPERTIES uploadHeap{};
             uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -532,10 +626,10 @@ void main(uint3 id : SV_DispatchThreadID)
             cbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             hr = device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &cbDesc,
                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&cleanCBs_[i]));
-            if (FAILED(hr)) { return hr; }
+            if (FAILED(hr)) { cleanupSlots(); return hr; }
             D3D12_RANGE readRange{ 0, 0 };
             hr = cleanCBs_[i]->Map(0, &readRange, &cleanCBMapped_[i]);
-            if (FAILED(hr)) { return hr; }
+            if (FAILED(hr)) { cleanupSlots(); return hr; }
         }
         return S_OK;
     }
@@ -544,6 +638,8 @@ void main(uint3 id : SV_DispatchThreadID)
         std::size_t slot, ID3D12Resource* backbufferCopy, ID3D12Resource* uiTex, UINT width, UINT height)
     {
         if (!backbufferCopy || !uiTex || !cleanHudless_) { return E_INVALIDARG; }
+        const DXGI_FORMAT uiFmt = TypedColorFormat(uiTex->GetDesc().Format);
+        if (uiFmt == DXGI_FORMAT_UNKNOWN) { return DXGI_ERROR_UNSUPPORTED; }
         HRESULT hr = EnsureCleanHudlessPipeline(device);
         if (FAILED(hr)) { return hr; }
 
@@ -564,7 +660,7 @@ void main(uint3 id : SV_DispatchThreadID)
         srv.Texture2D.MipLevels = 1;
         srv.Format = copyFormat_;
         device->CreateShaderResourceView(backbufferCopy, &srv, cpuAt(0));
-        srv.Format = TypedColorFormat(uiTex->GetDesc().Format);
+        srv.Format = uiFmt;
         device->CreateShaderResourceView(uiTex, &srv, cpuAt(1));
 
         D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
@@ -602,7 +698,11 @@ void main(uint3 id : SV_DispatchThreadID)
         auto& s = snapshots_[idx];
         const auto depthDesc = depth->GetDesc();
         if (!SameTexDesc(s.depth.Get(), depthDesc)) {
-            if (s.lastReadFenceValue) { WaitForFenceValue(s.lastReadFenceValue); }
+            const UINT64 readVal = s.lastReadFenceValue.load(std::memory_order_acquire);
+            if (readVal != 0 && !WaitForFenceValue(readVal)) {
+                RetainUnretired(s.depth);
+                return DXGI_ERROR_DEVICE_HUNG;
+            }
             s.depth.Reset();
             const HRESULT hr = D3D12Helpers::CreateDefaultTexture2D(
                 device, depthDesc.Width, depthDesc.Height, depthDesc.Format, D3D12_RESOURCE_FLAG_NONE, &s.depth);
@@ -611,7 +711,11 @@ void main(uint3 id : SV_DispatchThreadID)
         if (ui) {
             const auto uiDesc = ui->GetDesc();
             if (!SameTexDesc(s.ui.Get(), uiDesc)) {
-                if (s.lastReadFenceValue) { WaitForFenceValue(s.lastReadFenceValue); }
+                const UINT64 readVal = s.lastReadFenceValue.load(std::memory_order_acquire);
+                if (readVal != 0 && !WaitForFenceValue(readVal)) {
+                    RetainUnretired(s.ui);
+                    return DXGI_ERROR_DEVICE_HUNG;
+                }
                 s.ui.Reset();
                 const HRESULT hr = D3D12Helpers::CreateDefaultTexture2D(
                     device, uiDesc.Width, uiDesc.Height, uiDesc.Format, D3D12_RESOURCE_FLAG_NONE, &s.ui);
@@ -621,60 +725,80 @@ void main(uint3 id : SV_DispatchThreadID)
         return S_OK;
     }
 
-    void PostFgPresentHook::WaitForFenceValue(UINT64 target)
+    bool PostFgPresentHook::WaitForFenceValue(UINT64 target)
     {
-        if (!fence_ || target == 0) { return; }
+        if (retirementFault_.load(std::memory_order_acquire)) { return false; }
+        if (!fence_ || target == 0) { return true; }
         const UINT64 completed = fence_->GetCompletedValue();
-        if (completed == UINT64_MAX || completed >= target) { return; }
-        if (fenceEvent_ && SUCCEEDED(fence_->SetEventOnCompletion(target, fenceEvent_))) {
-            ::WaitForSingleObject(fenceEvent_, 500);
+        if (completed == UINT64_MAX) {
+            retirementFault_.store(true, std::memory_order_release);
+            return false;
         }
+        if (completed >= target) { return true; }
+        if (!fenceEvent_ || FAILED(fence_->SetEventOnCompletion(target, fenceEvent_))) {
+            retirementFault_.store(true, std::memory_order_release);
+            return false;
+        }
+        const DWORD waited = ::WaitForSingleObject(fenceEvent_, 500);
+        if (waited != WAIT_OBJECT_0) {
+            retirementFault_.store(true, std::memory_order_release);
+            logger::warn("[Reflex2] post-FG fence wait timed out target={} completed={}",
+                target, fence_->GetCompletedValue());
+            return false;
+        }
+        return true;
     }
 
     int PostFgPresentHook::RecordFrameSnapshot(ID3D12Device* device, ID3D12GraphicsCommandList* list,
         const PostFgFrameParams& params)
     {
-        if (!device || !list || !params.depth || !Attached()) { return -1; }
-        std::scoped_lock lock(mutex_);
-        if (!activeChain_.load(std::memory_order_acquire)) { return -1; }
-
-        if (resetFifoPending_.exchange(false, std::memory_order_acq_rel)) {
-            batchFifo_.clear();
-            activeBatchSlot_ = -1;
-            flipInBatch_ = 0;
+        if (!device || !list || !params.depth || !Attached() ||
+            retirementFault_.load(std::memory_order_acquire)) {
+            return -1;
         }
-
-        // Keep FIFO bounded (if consumer was stalled/occluded, drop oldest queued batches).
-        while (batchFifo_.size() >= 3) {
-            batchFifo_.pop_front();
-        }
-
-        auto slotInUse = [&](int idx) {
-            if (idx == activeBatchSlot_) { return true; }
-            for (int q : batchFifo_) {
-                if (q == idx) { return true; }
-            }
-            return false;
-        };
 
         int chosen = -1;
-        const UINT64 presentCompleted = fence_ ? fence_->GetCompletedValue() : UINT64_MAX;
-        for (std::size_t attempt = 0; attempt < kSnapshotSlots; ++attempt) {
-            const std::size_t candidate = (recordCursor_ + attempt) % kSnapshotSlots;
-            if (slotInUse(static_cast<int>(candidate))) { continue; }
-            const auto& s = snapshots_[candidate];
-            if (s.lastReadFenceValue != 0 && presentCompleted != UINT64_MAX &&
-                presentCompleted < s.lastReadFenceValue) {
-                continue;
+        {
+            std::scoped_lock flock(fifoMutex_);
+            if (!activeChain_.load(std::memory_order_acquire)) { return -1; }
+
+            if (resetFifoPending_.exchange(false, std::memory_order_acq_rel)) {
+                batchFifo_.clear();
+                activeBatchSlot_ = -1;
+                lastCompletedSlot_ = -1;
+                flipInBatch_ = 0;
             }
-            if (s.valid && s.readyFence &&
-                s.readyFence->GetCompletedValue() != UINT64_MAX &&
-                s.readyFence->GetCompletedValue() < s.readyFenceValue) {
-                continue;
+
+            while (batchFifo_.size() >= 3) {
+                batchFifo_.pop_front();
             }
-            chosen = static_cast<int>(candidate);
-            recordCursor_ = (candidate + 1) % kSnapshotSlots;
-            break;
+
+            auto slotInUse = [&](int idx) {
+                if (idx == activeBatchSlot_ || idx == lastCompletedSlot_) { return true; }
+                for (int q : batchFifo_) {
+                    if (q == idx) { return true; }
+                }
+                return false;
+            };
+
+            const UINT64 presentCompleted = fence_ ? fence_->GetCompletedValue() : UINT64_MAX;
+            for (std::size_t attempt = 0; attempt < kSnapshotSlots; ++attempt) {
+                const std::size_t candidate = (recordCursor_ + attempt) % kSnapshotSlots;
+                if (slotInUse(static_cast<int>(candidate))) { continue; }
+                const auto& s = snapshots_[candidate];
+                const UINT64 readVal = s.lastReadFenceValue.load(std::memory_order_acquire);
+                if (readVal != 0 && (presentCompleted == UINT64_MAX || presentCompleted < readVal)) {
+                    continue;
+                }
+                if (s.valid && s.readyFence) {
+                    const UINT64 readyDone = s.readyFence->GetCompletedValue();
+                    if (readyDone == UINT64_MAX || readyDone < s.readyFenceValue) { continue; }
+                }
+                chosen = static_cast<int>(candidate);
+                recordCursor_ = (candidate + 1) % kSnapshotSlots;
+                snapshots_[candidate].valid = false;
+                break;
+            }
         }
         if (chosen < 0) { return -1; }
 
@@ -684,7 +808,6 @@ void main(uint3 id : SV_DispatchThreadID)
         }
 
         auto& s = snapshots_[static_cast<std::size_t>(chosen)];
-        s.valid = false;
         BarrierBatch enter(list);
         enter.Add(params.depth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
         enter.Add(s.depth.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -716,7 +839,7 @@ void main(uint3 id : SV_DispatchThreadID)
     void PostFgPresentHook::PublishFrameSnapshot(int snapshotSlot, ID3D12Fence* readyFence, UINT64 readyFenceValue)
     {
         if (snapshotSlot < 0 || snapshotSlot >= static_cast<int>(kSnapshotSlots)) { return; }
-        std::scoped_lock lock(mutex_);
+        std::scoped_lock flock(fifoMutex_);
         auto& s = snapshots_[static_cast<std::size_t>(snapshotSlot)];
         s.readyFence = readyFence;
         s.readyFenceValue = readyFenceValue;
@@ -726,37 +849,63 @@ void main(uint3 id : SV_DispatchThreadID)
         warpArmed_.store(true, std::memory_order_release);
     }
 
-    void PostFgPresentHook::Drain()
+    bool PostFgPresentHook::Drain()
     {
         warpArmed_.store(false, std::memory_order_release);
         resetFifoPending_.store(true, std::memory_order_release);
-        std::scoped_lock lock(mutex_);
-        batchFifo_.clear();
-        activeBatchSlot_ = -1;
-        flipInBatch_ = 0;
-        for (auto& s : snapshots_) { s.valid = false; }
-        WaitForFenceValue(fenceValue_);
+        std::scoped_lock glock(gpuMutex_);
+        {
+            std::scoped_lock flock(fifoMutex_);
+            batchFifo_.clear();
+            activeBatchSlot_ = -1;
+            lastCompletedSlot_ = -1;
+            flipInBatch_ = 0;
+            for (auto& s : snapshots_) { s.valid = false; }
+        }
+        return WaitForFenceValue(fenceValue_);
     }
 
-    void PostFgPresentHook::Detach()
+    bool PostFgPresentHook::Detach()
     {
         warpArmed_.store(false, std::memory_order_release);
         activeChain_.store(nullptr, std::memory_order_release);
-        std::scoped_lock lock(mutex_);
-        WaitForFenceValue(fenceValue_);
-        pass_.ResetAfterRetirement();
-        batchFifo_.clear();
-        activeBatchSlot_ = -1;
-        flipInBatch_ = 0;
-        for (auto& s : snapshots_) {
-            s.depth.Reset();
-            s.ui.Reset();
-            s.readyFence.Reset();
-            s.valid = false;
-            s.seq = 0;
-            s.lastReadFenceValue = 0;
+        std::scoped_lock glock(gpuMutex_);
+        const bool retired = WaitForFenceValue(fenceValue_);
+        {
+            std::scoped_lock flock(fifoMutex_);
+            batchFifo_.clear();
+            activeBatchSlot_ = -1;
+            lastCompletedSlot_ = -1;
+            flipInBatch_ = 0;
+            for (auto& s : snapshots_) {
+                if (!retired) {
+                    RetainUnretired(s.depth);
+                    RetainUnretired(s.ui);
+                    RetainUnretired(s.readyFence);
+                }
+                s.depth.Reset();
+                s.ui.Reset();
+                s.readyFence.Reset();
+                s.valid = false;
+                s.seq = 0;
+                s.lastReadFenceValue.store(0, std::memory_order_release);
+            }
+            nextSnapshotSeq_ = 0;
         }
-        nextSnapshotSeq_ = 0;
+        if (retired) {
+            pass_.ResetAfterRetirement();
+        } else {
+            RetainUnretired(backbufferCopy_);
+            RetainUnretired(cleanHudless_);
+            RetainUnretired(list_);
+            RetainUnretired(fence_);
+            RetainUnretired(queue_);
+            RetainUnretired(cleanPso_);
+            RetainUnretired(cleanRoot_);
+            for (auto& a : allocators_) { RetainUnretired(a); }
+            for (auto& h : cleanHeaps_) { RetainUnretired(h); }
+            for (auto& b : cleanCBs_) { RetainUnretired(b); }
+        }
         backbufferCopy_.Reset();
         cleanHudless_.Reset();
         copyWidth_ = copyHeight_ = 0;
@@ -779,15 +928,33 @@ void main(uint3 id : SV_DispatchThreadID)
         slotFenceValues_.fill(0);
         queue_.Reset();
         device_.Reset();
-        telemetry_.attached = false;
-        telemetry_.activeLastPresent = false;
+        telAttached_.store(false, std::memory_order_release);
+        telActiveLast_.store(false, std::memory_order_release);
+        return retired;
     }
 
     PostFgTelemetry PostFgPresentHook::Telemetry() const
     {
-        std::scoped_lock lock(mutex_);
-        auto t = telemetry_;
-        t.nvidiaRuntimeReady = pass_.NvidiaReady();
+        PostFgTelemetry t{};
+        t.attached = telAttached_.load(std::memory_order_acquire);
+        t.activeLastPresent = telActiveLast_.load(std::memory_order_acquire);
+        t.nvidiaRuntimeReady = telNvidiaReady_.load(std::memory_order_acquire);
+        t.retirementFault = retirementFault_.load(std::memory_order_acquire);
+        t.activeBackend = static_cast<BackendMode>(telBackend_.load(std::memory_order_acquire));
+        t.warpedPresents = telWarped_.load(std::memory_order_relaxed);
+        t.skippedPresents = telSkipped_.load(std::memory_order_relaxed);
+        t.skipLock = telSkipLock_.load(std::memory_order_relaxed);
+        t.skipNoSnapshot = telSkipNoSnap_.load(std::memory_order_relaxed);
+        t.skipSlotBusy = telSkipSlotBusy_.load(std::memory_order_relaxed);
+        t.skipPassFailed = telSkipPassFail_.load(std::memory_order_relaxed);
+        t.lastYawDegrees = telLastYawDeg_.load(std::memory_order_relaxed);
+        t.lastPitchDegrees = telLastPitchDeg_.load(std::memory_order_relaxed);
+        t.lastLateRawX = telLastLateX_.load(std::memory_order_relaxed);
+        t.lastLateRawY = telLastLateY_.load(std::memory_order_relaxed);
+        {
+            std::scoped_lock slock(statusMutex_);
+            t.status = telStatus_;
+        }
         return t;
     }
 
@@ -795,10 +962,9 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         void** vtable = self ? *reinterpret_cast<void***>(self) : nullptr;
         const auto patched = vtable ? FindPatchedVtable(vtable) : PatchedSwapChainVtable{};
-        if (!tInPresentHook && self && (flags & DXGI_PRESENT_TEST) == 0) {
-            tInPresentHook = true;
+        PresentRecursionGuard guard;
+        if (guard.owns && self && (flags & DXGI_PRESENT_TEST) == 0) {
             Get().OnBeforeNativePresent(self, flags);
-            tInPresentHook = false;
         }
         return patched.origPresent ? patched.origPresent(self, syncInterval, flags) : E_UNEXPECTED;
     }
@@ -808,10 +974,9 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         void** vtable = self ? *reinterpret_cast<void***>(self) : nullptr;
         const auto patched = vtable ? FindPatchedVtable(vtable) : PatchedSwapChainVtable{};
-        if (!tInPresentHook && self && (flags & DXGI_PRESENT_TEST) == 0) {
-            tInPresentHook = true;
+        PresentRecursionGuard guard;
+        if (guard.owns && self && (flags & DXGI_PRESENT_TEST) == 0) {
             Get().OnBeforeNativePresent(self, flags);
-            tInPresentHook = false;
         }
         return patched.origPresent1 ? patched.origPresent1(self, syncInterval, flags, presentParams) : E_UNEXPECTED;
     }
@@ -819,82 +984,116 @@ void main(uint3 id : SV_DispatchThreadID)
     void PostFgPresentHook::OnBeforeNativePresent(IDXGISwapChain* chain, UINT)
     {
         if (chain != activeChain_.load(std::memory_order_acquire) ||
-            !warpArmed_.load(std::memory_order_acquire)) {
+            !warpArmed_.load(std::memory_order_acquire) ||
+            retirementFault_.load(std::memory_order_acquire)) {
             return;
         }
 
-        // Never stall Streamline's / XeFG's / ANR's pacing thread if the render thread
-        // currently holds mutex_ (e.g. during Alt-Tab Drain or RecordFrameSnapshot).
-        std::unique_lock lock(mutex_, std::try_to_lock);
-        if (!lock.owns_lock()) { return; }
+        LARGE_INTEGER nowQpc{};
+        ::QueryPerformanceCounter(&nowQpc);
+
+        // Acquire pacer GPU lock with try_to_lock (only contends with Drain/Detach/ConfigureRuntime).
+        std::unique_lock glock(gpuMutex_, std::try_to_lock);
+        if (!glock.owns_lock()) {
+            telSkipped_.fetch_add(1, std::memory_order_relaxed);
+            telSkipLock_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         if (chain != activeChain_.load(std::memory_order_acquire) ||
             !warpArmed_.load(std::memory_order_acquire) ||
             !device_ || !queue_) {
             return;
         }
 
-        // Pop the next GPU-completed batch from the FIFO when starting a new batch.
-        if (activeBatchSlot_ < 0) {
-            if (batchFifo_.empty()) { return; }
-            const int candidate = batchFifo_.front();
-            const auto& cs = snapshots_[static_cast<std::size_t>(candidate)];
-            if (!cs.valid || !cs.depth) {
-                batchFifo_.pop_front();
-                return;
-            }
-            if (cs.readyFence) {
-                const UINT64 done = cs.readyFence->GetCompletedValue();
-                if (done == UINT64_MAX || done < cs.readyFenceValue) {
-                    return; // Not completed on GPU yet — never queue->Wait!
+        const double dtMs = (prevPresentQpc_ > 0 && qpcFreq_ > 0)
+            ? (static_cast<double>(nowQpc.QuadPart - prevPresentQpc_) * 1000.0 / static_cast<double>(qpcFreq_))
+            : 0.0;
+        prevPresentQpc_ = nowQpc.QuadPart;
+        const std::uint64_t flipNum = ++totalNativePresents_;
+
+        // Short lock on fifoMutex_ ONLY to select/advance the current GPU-completed batch.
+        int chosenSlot = -1;
+        unsigned k = 0;
+        unsigned mult = 1;
+        {
+            std::scoped_lock flock(fifoMutex_);
+            if (activeBatchSlot_ < 0 && !batchFifo_.empty()) {
+                const int candidate = batchFifo_.front();
+                const auto& cs = snapshots_[static_cast<std::size_t>(candidate)];
+                if (!cs.valid || !cs.depth) {
+                    batchFifo_.pop_front();
+                } else {
+                    const bool ready = !cs.readyFence ||
+                        (cs.readyFence->GetCompletedValue() != UINT64_MAX &&
+                         cs.readyFence->GetCompletedValue() >= cs.readyFenceValue);
+                    if (ready) {
+                        batchFifo_.pop_front();
+                        activeBatchSlot_ = candidate;
+                        lastCompletedSlot_ = candidate;
+                        flipInBatch_ = 0;
+                    }
                 }
             }
-            batchFifo_.pop_front();
-            activeBatchSlot_ = candidate;
-            flipInBatch_ = 0;
+            if (activeBatchSlot_ >= 0) {
+                chosenSlot = activeBatchSlot_;
+                k = flipInBatch_++;
+                mult = (std::max)(1u, snapshots_[static_cast<std::size_t>(chosenSlot)].params.expectedMultiplier);
+                if (k + 1u >= mult) {
+                    activeBatchSlot_ = -1;
+                    flipInBatch_ = 0;
+                }
+            } else if (lastCompletedSlot_ >= 0 && snapshots_[static_cast<std::size_t>(lastCompletedSlot_)].valid) {
+                // Reuse last completed snapshot instead of dropping a single flip to unwarped.
+                chosenSlot = lastCompletedSlot_;
+                mult = (std::max)(1u, snapshots_[static_cast<std::size_t>(chosenSlot)].params.expectedMultiplier);
+                k = mult - 1u;
+            }
         }
 
-        auto& snap = snapshots_[static_cast<std::size_t>(activeBatchSlot_)];
-        if (!snap.valid || !snap.depth) {
-            activeBatchSlot_ = -1;
-            flipInBatch_ = 0;
+        if (chosenSlot < 0) {
+            telSkipped_.fetch_add(1, std::memory_order_relaxed);
+            telSkipNoSnap_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
 
-        const unsigned k = flipInBatch_++;
-        const unsigned mult = (std::max)(1u, snap.params.expectedMultiplier);
-        const bool isGenerated = (mult > 1u && k + 1u < mult);
-        const float remainingFrac = isGenerated
-            ? (1.0f - static_cast<float>(k + 1u) / static_cast<float>(mult))
-            : 0.0f;
-        const float phase = 1.0f - remainingFrac;
-
-        // Always retire the active batch on its final (real) flip, even if zero-angle
-        // bypass skips GPU work, so the FIFO stays 1:1 locked to physical display flips.
-        if (k + 1u >= mult) {
-            activeBatchSlot_ = -1;
-            flipInBatch_ = 0;
+        auto& snap = snapshots_[static_cast<std::size_t>(chosenSlot)];
+        if (!snap.depth) {
+            telSkipped_.fetch_add(1, std::memory_order_relaxed);
+            telSkipNoSnap_.fetch_add(1, std::memory_order_relaxed);
+            return;
         }
 
+        const bool isGenerated = (mult > 1u && k + 1u < mult);
+        const float phase = isGenerated
+            ? (static_cast<float>(k + 1u) / static_cast<float>(mult))
+            : 1.0f;
+
         const auto counts = RawMouseInput::Get().Snapshot();
-        const std::int64_t lateDx = snap.params.overlayVisible ? 0 : (counts.totalX - snap.params.polledX);
-        const std::int64_t lateDy = snap.params.overlayVisible ? 0 : (counts.totalY - snap.params.polledY);
+        double lateDx = 0.0;
+        double lateDy = 0.0;
+        if (!snap.params.overlayVisible) {
+            ComputeMouseOnlyFgDelta(
+                counts.totalX, counts.totalY,
+                snap.params.prevPolledX, snap.params.prevPolledY, snap.params.prevPolledValid,
+                snap.params.polledX, snap.params.polledY,
+                phase, lateDx, lateDy);
+        }
 
         const auto& settings = snap.params.settings;
         const auto& cal = snap.params.calibration;
-        const float fgLagYaw = snap.params.prevCameraValid ? (snap.params.frameDeltaYawRad * remainingFrac) : 0.0f;
-        const float fgLagPitch = snap.params.prevCameraValid ? (snap.params.frameDeltaPitchRad * remainingFrac) : 0.0f;
-        const float lateYaw = static_cast<float>(lateDx) * cal.radPerCountX;
-        const float latePitch = static_cast<float>(lateDy) * cal.radPerCountY;
 
-        // Zero-sawtooth formula:
-        //   displayed = pic(phase) + (cur - pic(phase)) + lateMouse(now - polled_cur)
-        //             = cur + lateMouse(now - polled_cur) = exact live hand aim on every flip!
-        float totalYaw = (fgLagYaw + lateYaw) * settings.strength;
-        float totalPitch = (fgLagPitch + latePitch) * settings.strength;
+        float totalYaw = 0.0f;
+        float totalPitch = 0.0f;
+        if (cal.calibratedX && std::isfinite(lateDx)) {
+            totalYaw = static_cast<float>(lateDx * static_cast<double>(cal.radPerCountX) * static_cast<double>(settings.strength));
+        }
+        if (cal.calibratedY && std::isfinite(lateDy)) {
+            totalPitch = static_cast<float>(lateDy * static_cast<double>(cal.radPerCountY) * static_cast<double>(settings.strength));
+        }
         if (!std::isfinite(totalYaw)) { totalYaw = 0.0f; }
         if (!std::isfinite(totalPitch)) { totalPitch = 0.0f; }
 
-        const float maxRad = std::clamp(settings.maxWarpDegrees, 0.5f, 25.0f) * kDegToRad;
+        const float maxRad = std::clamp(settings.fgMaxWarpDegrees, 0.5f, 12.0f) * kDegToRad;
         const float mag = std::hypot(totalYaw, totalPitch);
         if (mag > maxRad && mag > 1e-6f) {
             const float scale = maxRad / mag;
@@ -904,13 +1103,31 @@ void main(uint3 id : SV_DispatchThreadID)
         totalYaw += settings.testYawDegrees * kDegToRad;
         totalPitch += settings.testPitchDegrees * kDegToRad;
 
-        // Zero-angle fast bypass: when the camera is not rotating (standing still or
-        // strafing without mouse movement), skip all GPU work so FG pacing stays untouched.
+        // Compact per-Present QPC spacing trace (16 consecutive flips once active, and periodically)
+        // to measure whether hardware flip metering bursts Present1 calls or spaces them evenly.
+        if ((flipNum <= 32 || (flipNum % 2400) < 16) && qpcBurstLogged_ < 16) {
+            const double pktAgeMs = (counts.lastPacketQpc > 0 && qpcFreq_ > 0)
+                ? (static_cast<double>(nowQpc.QuadPart - counts.lastPacketQpc) * 1000.0 / static_cast<double>(qpcFreq_))
+                : -1.0;
+            if (!qpcBurstLine_.empty()) { qpcBurstLine_ += " | "; }
+            qpcBurstLine_ += std::format("dt={:.2f}ms k={}/{} d=({:+.0f},{:+.0f}) deg=({:+.2f},{:+.2f}) age={:.1f}ms",
+                dtMs, k, mult, lateDx, lateDy, totalYaw * kRadToDeg, totalPitch * kRadToDeg, pktAgeMs);
+            ++qpcBurstLogged_;
+            if (qpcBurstLogged_ == 16) {
+                logger::info("[Reflex2 QPC] {}", qpcBurstLine_);
+                qpcBurstLine_.clear();
+            }
+        } else if (flipNum > 32 && (flipNum % 2400) == 16) {
+            qpcBurstLogged_ = 0;
+        }
+
+        // Zero-angle fast bypass: when no mouse warp is needed (standing still, strafing,
+        // controller rotation, or calibration not yet confident), leave FG untouched.
         if (std::abs(totalYaw) < 0.0002f && std::abs(totalPitch) < 0.0002f) {
-            telemetry_.lastYawDegrees = 0.0f;
-            telemetry_.lastPitchDegrees = 0.0f;
-            telemetry_.lastLateRawX = lateDx;
-            telemetry_.lastLateRawY = lateDy;
+            telLastYawDeg_.store(0.0f, std::memory_order_relaxed);
+            telLastPitchDeg_.store(0.0f, std::memory_order_relaxed);
+            telLastLateX_.store(static_cast<std::int64_t>(std::llround(lateDx)), std::memory_order_relaxed);
+            telLastLateY_.store(static_cast<std::int64_t>(std::llround(lateDy)), std::memory_order_relaxed);
             return;
         }
 
@@ -920,19 +1137,22 @@ void main(uint3 id : SV_DispatchThreadID)
         const auto renderedCam = ReconstructCameraRelativeMatrices(renderedConst);
         const auto targetCam = BuildRotatedCamera(renderedConst, totalYaw, totalPitch);
         if (!renderedCam.valid || !targetCam.valid) {
-            ++telemetry_.skippedPresents;
+            telSkipped_.fetch_add(1, std::memory_order_relaxed);
+            telSkipPassFail_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
 
         ComPtr<IDXGISwapChain3> sc3;
         if (FAILED(chain->QueryInterface(IID_PPV_ARGS(&sc3))) || !sc3) {
-            ++telemetry_.skippedPresents;
+            telSkipped_.fetch_add(1, std::memory_order_relaxed);
+            telSkipPassFail_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         const UINT backIdx = sc3->GetCurrentBackBufferIndex();
         ComPtr<ID3D12Resource> backbuffer;
         if (FAILED(sc3->GetBuffer(backIdx, IID_PPV_ARGS(&backbuffer))) || !backbuffer) {
-            ++telemetry_.skippedPresents;
+            telSkipped_.fetch_add(1, std::memory_order_relaxed);
+            telSkipPassFail_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
 
@@ -943,16 +1163,17 @@ void main(uint3 id : SV_DispatchThreadID)
 
         if (FAILED(EnsureCommandRing(device_.Get())) ||
             FAILED(EnsureBackbufferTargets(device_.Get(), width, height, dstDesc.Format))) {
-            ++telemetry_.skippedPresents;
+            telSkipped_.fetch_add(1, std::memory_order_relaxed);
+            telSkipPassFail_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
 
         const std::size_t slot = slotCursor_ % kCommandRingSlots;
-        // Never stall the pacer thread if this allocator slot is still in flight on the GPU.
         if (slotFenceValues_[slot] != 0) {
             const UINT64 completed = fence_->GetCompletedValue();
             if (completed == UINT64_MAX || completed < slotFenceValues_[slot]) {
-                ++telemetry_.skippedPresents;
+                telSkipped_.fetch_add(1, std::memory_order_relaxed);
+                telSkipSlotBusy_.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
         }
@@ -960,7 +1181,8 @@ void main(uint3 id : SV_DispatchThreadID)
 
         if (FAILED(allocators_[slot]->Reset()) ||
             FAILED(list_->Reset(allocators_[slot].Get(), nullptr))) {
-            ++telemetry_.skippedPresents;
+            telSkipped_.fetch_add(1, std::memory_order_relaxed);
+            telSkipPassFail_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
 
@@ -977,17 +1199,16 @@ void main(uint3 id : SV_DispatchThreadID)
         copyExit.Add(backbufferCopy_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
         copyExit.Flush();
 
+        // Allow different-format UI (e.g. HDR10 R16G16B16A16_UNORM UI with R10G10B10A2 backbuffer).
         ID3D12Resource* uiTex = nullptr;
         if (snap.hasUI && snap.ui) {
             const auto ud = snap.ui->GetDesc();
             if (ud.Width == dstDesc.Width && ud.Height == dstDesc.Height &&
-                TypedColorFormat(ud.Format) == TypedColorFormat(dstDesc.Format)) {
+                TypedColorFormat(ud.Format) != DXGI_FORMAT_UNKNOWN) {
                 uiTex = snap.ui.Get();
             }
         }
 
-        // Un-composite HUD out of backbufferCopy_ into cleanHudless_ so warped world
-        // pixels adjacent to HUD elements never drag baked HUD colors sideways.
         ID3D12Resource* hudlessForWarp = backbufferCopy_.Get();
         if (uiTex && SUCCEEDED(RecordCleanHudless(device_.Get(), list_.Get(), slot,
                 backbufferCopy_.Get(), uiTex, width, height))) {
@@ -1017,45 +1238,63 @@ void main(uint3 id : SV_DispatchThreadID)
             &usedBackend, &passStatus);
         if (hr != S_OK) {
             list_->Close();
-            ++telemetry_.skippedPresents;
-            telemetry_.activeLastPresent = false;
-            telemetry_.status = passStatus.empty() ? "Post-FG warp pass failed" : passStatus;
+            telSkipped_.fetch_add(1, std::memory_order_relaxed);
+            telSkipPassFail_.fetch_add(1, std::memory_order_relaxed);
+            telActiveLast_.store(false, std::memory_order_release);
+            const std::string errStr = passStatus.empty() ? "Post-FG warp pass failed" : passStatus;
+            {
+                std::scoped_lock slock(statusMutex_);
+                telStatus_ = errStr;
+            }
             if (!loggedFirstFailure_) {
                 loggedFirstFailure_ = true;
                 logger::warn("[Reflex2] post-FG warp skipped hr=0x{:08X} status={}",
-                    static_cast<std::uint32_t>(hr), telemetry_.status);
+                    static_cast<std::uint32_t>(hr), errStr);
             }
             return;
         }
 
         if (FAILED(list_->Close())) {
-            ++telemetry_.skippedPresents;
+            telSkipped_.fetch_add(1, std::memory_order_relaxed);
+            telSkipPassFail_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
 
         ID3D12CommandList* lists[] = { list_.Get() };
         queue_->ExecuteCommandLists(1, lists);
         const UINT64 signalVal = ++fenceValue_;
-        if (SUCCEEDED(queue_->Signal(fence_.Get(), signalVal))) {
-            slotFenceValues_[slot] = signalVal;
-            snap.lastReadFenceValue = signalVal;
+        const HRESULT sigHr = queue_->Signal(fence_.Get(), signalVal);
+        if (FAILED(sigHr)) {
+            // Never reuse this allocator or free referenced textures after a failed signal.
+            retirementFault_.store(true, std::memory_order_release);
+            warpArmed_.store(false, std::memory_order_release);
+            telActiveLast_.store(false, std::memory_order_release);
+            logger::error("[Reflex2] post-FG fence Signal failed (0x{:08X}); post-FG warp disarmed until presenter reset",
+                static_cast<std::uint32_t>(sigHr));
+            return;
         }
+        slotFenceValues_[slot] = signalVal;
+        snap.lastReadFenceValue.store(signalVal, std::memory_order_release);
 
-        telemetry_.activeLastPresent = true;
-        telemetry_.activeBackend = usedBackend;
-        telemetry_.status = passStatus.empty() ? "Active (post-FG)" : passStatus;
-        telemetry_.lastYawDegrees = totalYaw * kRadToDeg;
-        telemetry_.lastPitchDegrees = totalPitch * kRadToDeg;
-        telemetry_.lastLateRawX = lateDx;
-        telemetry_.lastLateRawY = lateDy;
-        ++telemetry_.warpedPresents;
+        telActiveLast_.store(true, std::memory_order_release);
+        telNvidiaReady_.store(pass_.NvidiaReady(), std::memory_order_release);
+        telBackend_.store(static_cast<int>(usedBackend), std::memory_order_release);
+        telLastYawDeg_.store(totalYaw * kRadToDeg, std::memory_order_relaxed);
+        telLastPitchDeg_.store(totalPitch * kRadToDeg, std::memory_order_relaxed);
+        telLastLateX_.store(static_cast<std::int64_t>(std::llround(lateDx)), std::memory_order_relaxed);
+        telLastLateY_.store(static_cast<std::int64_t>(std::llround(lateDy)), std::memory_order_relaxed);
+        telWarped_.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::scoped_lock slock(statusMutex_);
+            telStatus_ = passStatus.empty() ? "Active (post-FG)" : passStatus;
+        }
 
         if (!loggedFirstActive_) {
             loggedFirstActive_ = true;
-            logger::info("[Reflex2] post-FG Frame Warp active: backend={} {}x{} ui={} cleanHudless={} mult=x{} matrixBuffer={} maskDist={:.0f}",
+            logger::info("[Reflex2] post-FG Frame Warp active: backend={} {}x{} ui={} cleanHudless={} mult=x{} fgCap={:.2f}deg maskDist={:.0f}",
                 BackendModeName(usedBackend), width, height, uiTex != nullptr,
                 hudlessForWarp == cleanHudless_.Get(), mult,
-                inputs.useMatrixBuffer, inputs.noWarpDistance);
+                settings.fgMaxWarpDegrees, inputs.noWarpDistance);
         }
     }
 }

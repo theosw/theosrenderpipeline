@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace TheosRenderPipeline::Reflex2
 {
@@ -27,7 +28,8 @@ namespace TheosRenderPipeline::Reflex2
     // Scoped vtable intercept on the real IDXGIFactory / IDXGIFactory2 around
     // presenter swapchain creation (Streamline DLSS-G, Intel XeFG, or ANR) to
     // capture the actual underlying DXGI swapchain and the exact D3D12 command
-    // queue that submits its Presents. Restores the factory vtable on scope exit.
+    // queue that submits its Presents. Unrelated threads always forward cleanly
+    // through the preserved original factory methods.
     class NativeSwapChainCaptureScope final
     {
     public:
@@ -68,8 +70,9 @@ namespace TheosRenderPipeline::Reflex2
         sl::Constants curCamera{};
         sl::Constants prevCamera{};
         bool prevCameraValid{};
-        float frameDeltaYawRad{};
-        float frameDeltaPitchRad{};
+        std::int64_t prevPolledX{};
+        std::int64_t prevPolledY{};
+        bool prevPolledValid{};
         std::int64_t polledX{};
         std::int64_t polledY{};
         unsigned expectedMultiplier{ 1 };
@@ -85,10 +88,15 @@ namespace TheosRenderPipeline::Reflex2
         bool attached{};
         bool activeLastPresent{};
         bool nvidiaRuntimeReady{};
+        bool retirementFault{};
         BackendMode activeBackend{ BackendMode::BuiltinShader };
         std::string status;
         std::uint64_t warpedPresents{};
         std::uint64_t skippedPresents{};
+        std::uint64_t skipLock{};
+        std::uint64_t skipNoSnapshot{};
+        std::uint64_t skipSlotBusy{};
+        std::uint64_t skipPassFailed{};
         float lastYawDegrees{};
         float lastPitchDegrees{};
         std::int64_t lastLateRawX{};
@@ -96,45 +104,39 @@ namespace TheosRenderPipeline::Reflex2
     };
 
     // Intercepts Present / Present1 on the real DXGI swapchain underneath DLSS-G,
-    // XeFG, or ANR so every generated frame and every real frame is warped to the
-    // latest raw mouse orientation right before display flip:
-    //   - Uses a lock-free GPU-completed FIFO batch queue (zero queue->Wait deadlocks,
-    //     exact per-flip phase cancellation for zero sawtooth/double-counting).
-    //   - Un-composites baked HUD out of the flipped backbuffer into a clean HUD-less
-    //     texture before Latewarp so neighboring world pixels never smear HUD elements.
+    // XeFG, or ANR so generated and real frames are warped to fresh mouse deltas
+    // right before display flip:
+    //   - Uses mouse-only continuous interpolation (no FG-motion cancellation).
+    //   - Uses separate lock-free telemetry atomics & short-lock FIFO publication so
+    //     the render thread never blocks the pacer thread.
+    //   - Uses fallible fence retirement (retains resources on timeout/signal fault).
+    //   - Logs a compact QPC spacing burst so hardware flip-metering cadence is visible.
     class PostFgPresentHook final
     {
     public:
         static PostFgPresentHook& Get();
 
-        // Attaches to the active real DXGI swapchain (non-owning) and its present queue.
         bool Attach(ID3D12Device* device, IDXGISwapChain* realChain, ID3D12CommandQueue* realQueue,
             const RuntimeProbeResult& probe, const std::filesystem::path& logDir);
 
         void ConfigureRuntime(const RuntimeProbeResult& probe, const std::filesystem::path& logDir);
 
-        // Records GPU-to-GPU copies of depth/UI into a private snapshot slot on the
-        // caller's command list (all inputs enter and leave COMMON state).
-        // Returns the snapshot slot index (>= 0) to publish after Submit, or -1 if skipped.
         int RecordFrameSnapshot(ID3D12Device* device, ID3D12GraphicsCommandList* list,
             const PostFgFrameParams& params);
 
-        // Publishes the recorded snapshot slot into the FIFO once the caller's command
-        // list has been submitted with (readyFence, readyFenceValue).
         void PublishFrameSnapshot(int snapshotSlot, ID3D12Fence* readyFence, UINT64 readyFenceValue);
 
-        // Lock-free pause for upcoming presents (safe to call on Alt-Tab / menu open).
         void Pause() noexcept
         {
             warpArmed_.store(false, std::memory_order_release);
             resetFifoPending_.store(true, std::memory_order_release);
         }
 
-        // Drains all in-flight post-FG warp GPU work (must be called in Quiesce / Resize).
-        void Drain();
+        // Returns true if all in-flight post-FG GPU work retired cleanly.
+        bool Drain();
 
-        // Detaches from the current swapchain and releases all owned GPU resources.
-        void Detach();
+        // Returns true if resources retired cleanly (false retains them until process exit).
+        bool Detach();
 
         bool Attached() const noexcept { return activeChain_.load(std::memory_order_acquire) != nullptr; }
         PostFgTelemetry Telemetry() const;
@@ -158,9 +160,10 @@ namespace TheosRenderPipeline::Reflex2
             UINT width, UINT height);
         HRESULT EnsureSnapshotTextures(ID3D12Device* device, std::size_t idx,
             ID3D12Resource* depth, ID3D12Resource* ui);
-        void WaitForFenceValue(UINT64 target);
+        bool WaitForFenceValue(UINT64 target);
+        void RetainUnretired(Microsoft::WRL::ComPtr<IUnknown> obj);
 
-        static constexpr std::size_t kCommandRingSlots = LatewarpPass::kWarpSlots; // 8 slots (handles up to x6 FG)
+        static constexpr std::size_t kCommandRingSlots = LatewarpPass::kWarpSlots; // 8 slots
         static constexpr std::size_t kSnapshotSlots = 6;
 
         struct SnapshotSlot
@@ -171,7 +174,7 @@ namespace TheosRenderPipeline::Reflex2
             PostFgFrameParams params{};
             Microsoft::WRL::ComPtr<ID3D12Fence> readyFence;
             UINT64 readyFenceValue{};
-            UINT64 lastReadFenceValue{};
+            std::atomic<UINT64> lastReadFenceValue{ 0 };
             std::uint64_t seq{};
             bool valid{};
         };
@@ -179,8 +182,38 @@ namespace TheosRenderPipeline::Reflex2
         std::atomic<IDXGISwapChain*> activeChain_{ nullptr };
         std::atomic<bool> warpArmed_{ false };
         std::atomic<bool> resetFifoPending_{ false };
+        std::atomic<bool> retirementFault_{ false };
 
-        mutable std::mutex mutex_;
+        // Lock-free telemetry counters (read from UI/render thread without blocking pacer).
+        std::atomic<bool> telAttached_{ false };
+        std::atomic<bool> telActiveLast_{ false };
+        std::atomic<bool> telNvidiaReady_{ false };
+        std::atomic<int> telBackend_{ static_cast<int>(BackendMode::BuiltinShader) };
+        std::atomic<std::uint64_t> telWarped_{ 0 };
+        std::atomic<std::uint64_t> telSkipped_{ 0 };
+        std::atomic<std::uint64_t> telSkipLock_{ 0 };
+        std::atomic<std::uint64_t> telSkipNoSnap_{ 0 };
+        std::atomic<std::uint64_t> telSkipSlotBusy_{ 0 };
+        std::atomic<std::uint64_t> telSkipPassFail_{ 0 };
+        std::atomic<float> telLastYawDeg_{ 0.0f };
+        std::atomic<float> telLastPitchDeg_{ 0.0f };
+        std::atomic<std::int64_t> telLastLateX_{ 0 };
+        std::atomic<std::int64_t> telLastLateY_{ 0 };
+        mutable std::mutex statusMutex_;
+        std::string telStatus_;
+
+        // Short-lived lock protecting only snapshot FIFO handoff between render and pacer threads.
+        std::mutex fifoMutex_;
+        std::array<SnapshotSlot, kSnapshotSlots> snapshots_{};
+        std::deque<int> batchFifo_;
+        int activeBatchSlot_{ -1 };
+        int lastCompletedSlot_{ -1 };
+        unsigned flipInBatch_{ 0 };
+        std::uint64_t nextSnapshotSeq_{ 0 };
+        std::size_t recordCursor_{ 0 };
+
+        // Pacer-side GPU state lock (acquired with try_to_lock in OnBeforeNativePresent; blocking only in Drain/Detach).
+        std::mutex gpuMutex_;
         Microsoft::WRL::ComPtr<ID3D12Device> device_;
         Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
         std::array<Microsoft::WRL::ComPtr<ID3D12CommandAllocator>, kCommandRingSlots> allocators_;
@@ -207,16 +240,17 @@ namespace TheosRenderPipeline::Reflex2
         LatewarpPass pass_;
         RuntimeProbeResult probe_{};
         std::filesystem::path logDir_;
-
-        std::array<SnapshotSlot, kSnapshotSlots> snapshots_{};
-        std::deque<int> batchFifo_;
-        int activeBatchSlot_{ -1 };
-        unsigned flipInBatch_{ 0 };
-        std::uint64_t nextSnapshotSeq_{ 0 };
-        std::size_t recordCursor_{ 0 };
         bool loggedFirstActive_{ false };
         bool loggedFirstFailure_{ false };
 
-        PostFgTelemetry telemetry_{};
+        // Per-Present QPC cadence diagnostic (verifies hardware flip-metering spacing vs burst).
+        std::int64_t qpcFreq_{ 0 };
+        std::int64_t prevPresentQpc_{ 0 };
+        std::uint64_t totalNativePresents_{ 0 };
+        std::uint32_t qpcBurstLogged_{ 0 };
+        std::string qpcBurstLine_;
+
+        // Process-retained objects if a fence wait ever times out (never free GPU-referenced memory).
+        std::vector<Microsoft::WRL::ComPtr<IUnknown>> retainedOnFault_;
     };
 }

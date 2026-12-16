@@ -121,6 +121,7 @@ namespace
         orig.useMatrixBuffer = true;
         orig.strength = 1.25f;
         orig.maxWarpDegrees = 15.0f;
+        orig.fgMaxWarpDegrees = 2.5f;
         orig.noWarpDistance = 72.5f;
         orig.testYawDegrees = 4.5f;   // Session-only; must not persist.
         orig.testPitchDegrees = -2.0f;
@@ -135,6 +136,7 @@ namespace
         CHECK(loaded.useMatrixBuffer == true);
         CHECK(std::abs(loaded.strength - 1.25f) < 1e-4f);
         CHECK(std::abs(loaded.maxWarpDegrees - 15.0f) < 1e-4f);
+        CHECK(std::abs(loaded.fgMaxWarpDegrees - 2.5f) < 1e-4f);
         CHECK(std::abs(loaded.noWarpDistance - 72.5f) < 1e-4f);
         CHECK(loaded.testYawDegrees == 0.0f);
         CHECK(loaded.testPitchDegrees == 0.0f);
@@ -143,11 +145,13 @@ namespace
         bad.backend = static_cast<BackendMode>(99);
         bad.strength = -5.0f;
         bad.maxWarpDegrees = 100.0f;
+        bad.fgMaxWarpDegrees = 50.0f;
         bad.noWarpDistance = -10.0f;
         const Settings clean = SanitizeSettings(bad);
         CHECK(clean.backend == BackendMode::Auto);
         CHECK(clean.strength == 0.0f);
         CHECK(clean.maxWarpDegrees == 25.0f);
+        CHECK(clean.fgMaxWarpDegrees == 12.0f);
         CHECK(clean.noWarpDistance == 0.0f);
     }
 
@@ -276,20 +280,24 @@ namespace
                 CHECK(std::abs(midYaw - 1.5f * kDegToRad) < 1e-3f);
                 CHECK(std::abs(midPitch - (-1.0f * kDegToRad)) < 1e-3f);
 
-                // Pitched camera (looking up 35 deg): MeasureCameraRotation recovers exact world-Z yaw.
-                const auto pitchedMat = BuildRotatedCamera(cam, 0.0f, 35.0f * kDegToRad);
-                sl::Constants pitchedC = cam;
-                pitchedC.cameraRight = { pitchedMat.worldToView._11, pitchedMat.worldToView._21, pitchedMat.worldToView._31 };
-                pitchedC.cameraUp = { pitchedMat.worldToView._12, pitchedMat.worldToView._22, pitchedMat.worldToView._32 };
-                pitchedC.cameraFwd = { dir * pitchedMat.worldToView._13, dir * pitchedMat.worldToView._23, dir * pitchedMat.worldToView._33 };
-                const auto pitchedYawMat = BuildRotatedCamera(pitchedC, 4.0f * kDegToRad, 0.0f);
-                sl::Constants pitchedYawC = pitchedC;
-                pitchedYawC.cameraRight = { pitchedYawMat.worldToView._11, pitchedYawMat.worldToView._21, pitchedYawMat.worldToView._31 };
-                pitchedYawC.cameraUp = { pitchedYawMat.worldToView._12, pitchedYawMat.worldToView._22, pitchedYawMat.worldToView._32 };
-                pitchedYawC.cameraFwd = { dir * pitchedYawMat.worldToView._13, dir * pitchedYawMat.worldToView._23, dir * pitchedYawMat.worldToView._33 };
-                float pitchedMeasYaw{}, pitchedMeasPitch{};
-                CHECK(MeasureCameraRotation(pitchedC, pitchedYawC, pitchedMeasYaw, pitchedMeasPitch));
-                CHECK(std::abs(pitchedMeasYaw - 4.0f * kDegToRad) < 2e-3f);
+                // Pitched camera (looking up 35 deg and steep 75 deg): BuildRotatedCamera and
+                // MeasureCameraRotation must agree on exact world-Z yaw with zero cos(pitch) distortion.
+                for (float pitchDeg : { 35.0f, 75.0f }) {
+                    const auto pitchedMat = BuildRotatedCamera(cam, 0.0f, pitchDeg * kDegToRad);
+                    sl::Constants pitchedC = cam;
+                    pitchedC.cameraRight = { pitchedMat.worldToView._11, pitchedMat.worldToView._21, pitchedMat.worldToView._31 };
+                    pitchedC.cameraUp = { pitchedMat.worldToView._12, pitchedMat.worldToView._22, pitchedMat.worldToView._32 };
+                    pitchedC.cameraFwd = { dir * pitchedMat.worldToView._13, dir * pitchedMat.worldToView._23, dir * pitchedMat.worldToView._33 };
+                    const auto pitchedYawMat = BuildRotatedCamera(pitchedC, 4.0f * kDegToRad, 0.0f);
+                    sl::Constants pitchedYawC = pitchedC;
+                    pitchedYawC.cameraRight = { pitchedYawMat.worldToView._11, pitchedYawMat.worldToView._21, pitchedYawMat.worldToView._31 };
+                    pitchedYawC.cameraUp = { pitchedYawMat.worldToView._12, pitchedYawMat.worldToView._22, pitchedYawMat.worldToView._32 };
+                    pitchedYawC.cameraFwd = { dir * pitchedYawMat.worldToView._13, dir * pitchedYawMat.worldToView._23, dir * pitchedYawMat.worldToView._33 };
+                    float pitchedMeasYaw{}, pitchedMeasPitch{};
+                    CHECK(MeasureCameraRotation(pitchedC, pitchedYawC, pitchedMeasYaw, pitchedMeasPitch));
+                    CHECK(std::abs(pitchedMeasYaw - 4.0f * kDegToRad) < 2e-3f);
+                    CHECK(std::abs(pitchedMeasPitch) < 2e-3f);
+                }
             }
         }
     }
@@ -297,48 +305,106 @@ namespace
     void TestSensitivityCalibration()
     {
         SensitivityCalibrator cal;
-        // Pre-seeded default predicts immediately on frame 1 even before online calibration locks.
-        float seededYaw{}, seededPitch{};
-        CHECK(cal.Predict(10, -10, 1.0f, 12.0f, seededYaw, seededPitch));
-        CHECK(seededYaw > 0.01f && seededPitch > 0.01f);
-        cal.SeedDefault(0.0020f, -0.0020f);
-        CHECK(std::abs(cal.State().radPerCountX - 0.0020f) < 1e-5f);
+        // Must NOT predict before OLS confidence gate (R^2 >= 0.70, >= 12 pairs) locks.
+        float yaw{}, pitch{};
+        CHECK(!cal.Predict(10.0, -10.0, 1.0f, 12.0f, yaw, pitch));
+        CHECK(yaw == 0.0f && pitch == 0.0f);
 
+        // Uncorrelated noise must fail the R^2 gate and stay uncalibrated.
+        for (int i = 0; i < 30; ++i) {
+            const std::int64_t dx = (i % 2 == 0 ? 15 : -15);
+            const std::int64_t dy = (i % 3 == 0 ? 12 : -12);
+            const float randYaw = ((i * 7) % 5 - 2) * 0.01f;
+            const float randPitch = ((i * 11) % 5 - 2) * 0.01f;
+            cal.Observe(dx, dy, randYaw, randPitch);
+        }
+        CHECK(!cal.State().calibratedX);
+        CHECK(!cal.State().calibratedY);
+        CHECK(!cal.Predict(25.0, -25.0, 1.0f, 12.0f, yaw, pitch));
+
+        // Lag-0 clean linear sequence locks cleanly with exact slope and R^2 > 0.99.
+        cal.Reset();
         const float trueRadX = 0.0022f;
         const float trueRadY = -0.0019f; // Normal (non-inverted) mouse: +dy looks down (-pitch).
-
-        for (int i = 0; i < 10; ++i) {
-            const std::int64_t dx = 20 + i * 3;
-            const std::int64_t dy = -15 - i * 2;
+        for (int i = 0; i < 20; ++i) {
+            const std::int64_t dx = (i % 2 == 0 ? 1 : -1) * (12 + i * 2);
+            const std::int64_t dy = (i % 3 == 0 ? 1 : -1) * (10 + i);
             cal.Observe(dx, dy, static_cast<float>(dx) * trueRadX, static_cast<float>(dy) * trueRadY);
         }
-        // Inject a wild outlier frame and confirm it is rejected.
-        cal.Observe(5, 5, 0.45f, -0.45f);
+        const auto s0 = cal.State();
+        CHECK(s0.calibratedX && s0.calibratedY);
+        CHECK(s0.lagX == 0 && s0.lagY == 0);
+        CHECK(s0.r2X > 0.99f && s0.r2Y > 0.99f);
+        CHECK(std::abs(s0.radPerCountX - trueRadX) < 1e-4f);
+        CHECK(std::abs(s0.radPerCountY - trueRadY) < 1e-4f);
 
-        const auto state = cal.State();
-        CHECK(state.calibratedX);
-        CHECK(state.calibratedY);
-        CHECK(std::abs(state.radPerCountX - trueRadX) < 1e-4f);
-        CHECK(std::abs(state.radPerCountY - trueRadY) < 1e-4f);
-
-        float yaw{}, pitch{};
-        CHECK(cal.Predict(50, -40, 1.0f, 12.0f, yaw, pitch));
+        CHECK(cal.Predict(50.0, -40.0, 1.0f, 12.0f, yaw, pitch));
         CHECK(std::abs(yaw - 50.0f * trueRadX) < 5e-3f);
         CHECK(std::abs(pitch - (-40.0f * trueRadY)) < 5e-3f);
 
-        // Verify angle clamping.
-        CHECK(cal.Predict(50000, -50000, 1.0f, 10.0f, yaw, pitch));
-        CHECK(std::abs(yaw - 10.0f * kDegToRad) < 1e-4f);
-        CHECK(std::abs(pitch - 10.0f * kDegToRad) < 1e-4f);
+        // Verify radial vector angle clamping (hypot(yaw, pitch) <= maxWarpDegrees).
+        CHECK(cal.Predict(50000.0, -50000.0, 1.0f, 10.0f, yaw, pitch));
+        CHECK(std::abs(std::hypot(yaw, pitch) - 10.0f * kDegToRad) < 1e-4f);
 
-        // Verify inverted-Y learns positive radPerCountY automatically.
+        // Lag-1 delayed sequence (camera rotation reflects previous frame's mouse delta):
+        // calibrator must automatically detect lag == 1 with R^2 > 0.99 and exact slope!
         cal.Reset();
-        CHECK(!cal.State().calibratedX);
-        for (int i = 0; i < 5; ++i) {
-            cal.Observe(30, 30, 30.0f * 0.002f, 30.0f * 0.002f);
+        std::int64_t prevDx = 0;
+        std::int64_t prevDy = 0;
+        for (int i = 0; i < 25; ++i) {
+            const std::int64_t dx = static_cast<std::int64_t>(std::lround(30.0 * std::sin(i * 0.7)));
+            const std::int64_t dy = static_cast<std::int64_t>(std::lround(24.0 * std::cos(i * 0.5)));
+            cal.Observe(dx, dy, static_cast<float>(prevDx) * trueRadX, static_cast<float>(prevDy) * trueRadY);
+            prevDx = dx;
+            prevDy = dy;
         }
-        CHECK(cal.State().calibratedY);
-        CHECK(cal.State().radPerCountY > 0.0018f);
+        const auto s1 = cal.State();
+        CHECK(s1.calibratedX && s1.calibratedY);
+        CHECK(s1.lagX == 1 && s1.lagY == 1);
+        CHECK(s1.r2X > 0.99f && s1.r2Y > 0.99f);
+        CHECK(std::abs(s1.radPerCountX - trueRadX) < 1e-4f);
+        CHECK(std::abs(s1.radPerCountY - trueRadY) < 1e-4f);
+
+        // Sensitivity change across rolling window (e.g. DPI button toggle) must reacquire cleanly.
+        const float newRadX = 0.0044f;
+        const float newRadY = 0.0038f; // Inverted Y too.
+        cal.BreakContinuity();
+        for (std::size_t i = 0; i < SensitivityCalibrator::kHistory; ++i) {
+            const std::int64_t dx = (i % 2 == 0 ? 1 : -1) * (15 + static_cast<std::int64_t>(i % 13) * 2);
+            const std::int64_t dy = (i % 3 == 0 ? 1 : -1) * (12 + static_cast<std::int64_t>(i % 11) * 2);
+            cal.Observe(dx, dy, static_cast<float>(dx) * newRadX, static_cast<float>(dy) * newRadY);
+        }
+        const auto sNew = cal.State();
+        CHECK(sNew.calibratedX && sNew.calibratedY);
+        CHECK(sNew.lagX == 0 && sNew.lagY == 0);
+        CHECK(std::abs(sNew.radPerCountX - newRadX) < 1e-4f);
+        CHECK(std::abs(sNew.radPerCountY - newRadY) < 1e-4f);
+    }
+
+    void TestMouseOnlyFgFormula()
+    {
+        // Constant turn rate: 40 counts/frame between prevPolled=100 and curPolled=140.
+        // At 4x FG with uniform display spacing and 1-frame render latency:
+        //   phase=0.25 -> totalX=150 -> base=110 -> lateX=40
+        //   phase=0.50 -> totalX=160 -> base=120 -> lateX=40
+        //   phase=0.75 -> totalX=170 -> base=130 -> lateX=40
+        //   phase=1.00 -> totalX=180 -> base=140 -> lateX=40
+        // Next batch (prevPolled=140, curPolled=180):
+        //   phase=0.25 -> totalX=190 -> base=150 -> lateX=40  (ZERO sawtooth jump across batch!)
+        double lateX{}, lateY{};
+        for (int k = 1; k <= 4; ++k) {
+            const float phase = static_cast<float>(k) / 4.0f;
+            const std::int64_t totalX = 140 + k * 10;
+            ComputeMouseOnlyFgDelta(totalX, 0, 100, 0, true, 140, 0, phase, lateX, lateY);
+            CHECK(std::abs(lateX - 40.0) < 1e-6);
+            CHECK(std::abs(lateY) < 1e-6);
+        }
+        ComputeMouseOnlyFgDelta(190, 0, 140, 0, true, 180, 0, 0.25f, lateX, lateY);
+        CHECK(std::abs(lateX - 40.0) < 1e-6);
+
+        // Zero mouse movement (controller / scripted / head-bob): delta is identically 0.
+        ComputeMouseOnlyFgDelta(140, -25, 140, -25, true, 140, -25, 0.5f, lateX, lateY);
+        CHECK(std::abs(lateX) < 1e-6 && std::abs(lateY) < 1e-6);
     }
 
     void TestNgxParameterContract()
@@ -653,6 +719,7 @@ int main()
     TestRuntimeProbe();
     TestCameraMath();
     TestSensitivityCalibration();
+    TestMouseOnlyFgFormula();
     TestNgxParameterContract();
     TestBuiltinD3D12WarpExecution();
 

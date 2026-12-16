@@ -521,9 +521,16 @@ namespace TheosRenderPipeline::SourceDLSSG
 			capturedRealQueue = capture.Queue();
 		}
 		retainedNative_ = native;
-		AttachReflex2PostFgHook(
-			capturedRealChain ? capturedRealChain : native.Get(),
-			capturedRealQueue ? capturedRealQueue.Get() : (anrStartup ? anr_.Queue() : queue_.Get()));
+		const bool proxyPresenter = !anrStartup && !startupTransport_;
+		if (capturedRealChain && capturedRealQueue) {
+			AttachReflex2PostFgHook(capturedRealChain, capturedRealQueue.Get());
+		} else if (!proxyPresenter) {
+			AttachReflex2PostFgHook(native.Get(), anrStartup ? anr_.Queue() : queue_.Get());
+		} else {
+			logger::warn("[Reflex2] real DXGI swapchain capture missed for {} presenter; post-FG hook disabled",
+				intelStartup ? "XeFG" : "Streamline");
+			Reflex2::PostFgPresentHook::Get().Detach();
+		}
 		PollDisplayHDR(true);
 		api_.context = this;
 		api_.waitForInputReaders = [](void* context, void* fence, std::uint64_t value) {
@@ -710,36 +717,24 @@ namespace TheosRenderPipeline::SourceDLSSG
 		{
 			const auto r2Settings = Reflex2Configuration();
 			if (r2Settings.enabled) {
-				if (!reflex2SensitivitySeeded_) {
-					reflex2SensitivitySeeded_ = true;
-					float mouseSens = 0.0125f;
-					bool invertY = false;
-					if (auto* prefs = RE::INIPrefSettingCollection::GetSingleton()) {
-						if (auto* s = prefs->GetSetting("fMouseHeadingSensitivity:Controls")) { mouseSens = s->GetFloat(); }
-						if (auto* s = prefs->GetSetting("bInvertYValues:Controls")) { invertY = s->GetBool(); }
-					}
-					if (std::isfinite(mouseSens) && mouseSens > 0.0005f && mouseSens < 1.0f) {
-						const float radX = std::clamp(mouseSens * 0.144f, 0.0002f, 0.02f);
-						const float radY = invertY ? radX : -radX;
-						std::scoped_lock lock(reflex2Mutex_);
-						reflex2Calibrator_.SeedDefault(radX, radY);
-					}
-				}
 				auto& rawInput = Reflex2::RawMouseInput::Get();
 				Reflex2::EnsureRawInputObserverInstalled();
 				rawInput.Start(window_);
 				const auto counts = rawInput.Snapshot();
 				const bool hasFreshPoll = counts.gamePolls > reflex2PrevGamePolls_;
-				const std::int64_t baselineX = hasFreshPoll ? counts.polledX : counts.totalX;
-				const std::int64_t baselineY = hasFreshPoll ? counts.polledY : counts.totalY;
+				const std::int64_t baselineX = (counts.gamePolls > 0) ? counts.polledX : counts.totalX;
+				const std::int64_t baselineY = (counts.gamePolls > 0) ? counts.polledY : counts.totalY;
 				reflex2PrevGamePolls_ = counts.gamePolls;
 				auto* playerCam = RE::PlayerCamera::GetSingleton();
 				auto* uiMgr = RE::UI::GetSingleton();
+				auto* controlMap = RE::ControlMap::GetSingleton();
 				const bool paused = uiMgr && (uiMgr->GameIsPaused() ||
 					uiMgr->IsMenuOpen(RE::MainMenu::MENU_NAME) || uiMgr->IsMenuOpen(RE::LoadingMenu::MENU_NAME));
-				const bool cameraOk = playerCam && !paused &&
+				const bool lookingEnabled = !controlMap || controlMap->IsLookingControlsEnabled();
+				const bool cameraOk = playerCam && !paused && lookingEnabled &&
 					(r2Settings.allowThirdPerson || playerCam->IsInFirstPerson());
-				if (cameraOk && reflex2PrevCameraValid_ && a_constants.reset != sl::eTrue) {
+				const bool continuous = hasFreshPoll && cameraOk && reflex2PrevCameraValid_ && a_constants.reset != sl::eTrue;
+				if (continuous) {
 					float dYaw{}, dPitch{};
 					if (Reflex2::MeasureCameraRotation(reflex2PrevCamera_, a_constants, dYaw, dPitch)) {
 						std::scoped_lock lock(reflex2Mutex_);
@@ -747,10 +742,19 @@ namespace TheosRenderPipeline::SourceDLSSG
 							baselineX - reflex2PrevPolledX_,
 							baselineY - reflex2PrevPolledY_,
 							dYaw, dPitch);
+					} else {
+						std::scoped_lock lock(reflex2Mutex_);
+						reflex2Calibrator_.BreakContinuity();
 					}
+				} else {
+					std::scoped_lock lock(reflex2Mutex_);
+					reflex2Calibrator_.BreakContinuity();
 				}
 				reflex2FramePrevCamera_ = reflex2PrevCamera_;
 				reflex2FramePrevCameraValid_ = reflex2PrevCameraValid_ && a_constants.reset != sl::eTrue;
+				reflex2FramePrevPolledX_ = reflex2PrevPolledX_;
+				reflex2FramePrevPolledY_ = reflex2PrevPolledY_;
+				reflex2FramePrevPolledValid_ = continuous;
 				reflex2FramePolledX_ = baselineX;
 				reflex2FramePolledY_ = baselineY;
 				reflex2FramePrepared_ = true;
@@ -762,6 +766,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 				reflex2FramePrepared_ = false;
 				reflex2PrevCameraValid_ = false;
 				reflex2FramePrevCameraValid_ = false;
+				reflex2FramePrevPolledValid_ = false;
 			}
 		}
 		// NR before upscaling consumes only the world frame. Its early evaluation
@@ -1689,7 +1694,12 @@ namespace TheosRenderPipeline::SourceDLSSG
 		reflex2Pass_.reset();
 		reflex2PrevCameraValid_ = false;
 		reflex2FramePrevCameraValid_ = false;
+		reflex2FramePrevPolledValid_ = false;
 		reflex2FramePrepared_ = false;
+		{
+			std::scoped_lock lock(reflex2Mutex_);
+			reflex2Calibrator_.BreakContinuity();
+		}
 		}, [&] {
 		hdrFrameTagged_ = false;
 		neuralHistory_.Invalidate();
@@ -2136,10 +2146,17 @@ namespace TheosRenderPipeline::SourceDLSSG
 				created = anr_.Attach(replacement.Get());
 			}
 			if (SUCCEEDED(created)) {
-				AttachReflex2PostFgHook(
-					capturedRealChain ? capturedRealChain : replacement.Get(),
-					capturedRealQueue ? capturedRealQueue.Get() :
-						(!native && replacementProvider_ == FrameGenerationProvider::ANR ? anr_.Queue() : queue_.Get()));
+				const bool proxyPresenter = !native && replacementProvider_ != FrameGenerationProvider::ANR;
+				if (capturedRealChain && capturedRealQueue) {
+					AttachReflex2PostFgHook(capturedRealChain, capturedRealQueue.Get());
+				} else if (!proxyPresenter) {
+					AttachReflex2PostFgHook(replacement.Get(),
+						(!native && replacementProvider_ == FrameGenerationProvider::ANR) ? anr_.Queue() : queue_.Get());
+				} else {
+					logger::warn("[Reflex2] real DXGI swapchain capture missed for {} replacement presenter; post-FG hook disabled",
+						ProviderName(replacementProvider_));
+					Reflex2::PostFgPresentHook::Get().Detach();
+				}
 				DXGI_SWAP_CHAIN_DESC attached{};
 				if (SUCCEEDED(replacement->GetDesc(&attached))) { presenterDesc_ = attached; }
 			}
@@ -2316,12 +2333,17 @@ namespace TheosRenderPipeline::SourceDLSSG
 		t.calibratedY = cal.calibratedY;
 		t.degPerCountX = cal.radPerCountX * Reflex2::kRadToDeg;
 		t.degPerCountY = cal.radPerCountY * Reflex2::kRadToDeg;
+		t.r2X = cal.r2X;
+		t.r2Y = cal.r2Y;
+		t.lagX = cal.lagX;
+		t.lagY = cal.lagY;
 		t.samplesX = cal.samplesX;
 		t.samplesY = cal.samplesY;
 		t.rawInputActive = Reflex2::RawMouseInput::Get().Active();
 		t.rawPackets = rawCounts.rawPackets;
 		t.gamePolls = rawCounts.gamePolls;
 		t.fgWarpedFrames = postFg.warpedPresents;
+		t.fgSkippedFrames = postFg.skippedPresents;
 		if (postFg.activeLastPresent && t.enabled) {
 			t.activeLastFrame = true;
 			t.activeBackend = postFg.activeBackend;
@@ -2339,7 +2361,6 @@ namespace TheosRenderPipeline::SourceDLSSG
 	{
 		std::scoped_lock lock(reflex2Mutex_);
 		reflex2Calibrator_.Reset();
-		reflex2SensitivitySeeded_ = false;
 		logger::info("[Reflex2] mouse sensitivity calibration reset");
 	}
 
@@ -2425,10 +2446,12 @@ namespace TheosRenderPipeline::SourceDLSSG
 		const bool overlayVisible = OverlayUI::GetSingleton()->IsVisible();
 		auto* uiMgr = RE::UI::GetSingleton();
 		auto* playerCam = RE::PlayerCamera::GetSingleton();
+		auto* controlMap = RE::ControlMap::GetSingleton();
 		const bool gamePaused = uiMgr && (uiMgr->GameIsPaused() ||
 			uiMgr->IsMenuOpen(RE::MainMenu::MENU_NAME) || uiMgr->IsMenuOpen(RE::LoadingMenu::MENU_NAME));
+		const bool lookingEnabled = !controlMap || controlMap->IsLookingControlsEnabled();
 		const bool inFirstPerson = playerCam && playerCam->IsInFirstPerson();
-		rawInput.SetArmed(windowFocused && !overlayVisible && !transitionBlocked && !gamePaused);
+		rawInput.SetArmed(windowFocused && !overlayVisible && !transitionBlocked && !gamePaused && lookingEnabled);
 
 		auto logStatusIfChanged = [&](const std::string& statusText) {
 			if (statusText != reflex2LastLoggedStatus_) {
@@ -2437,9 +2460,13 @@ namespace TheosRenderPipeline::SourceDLSSG
 			}
 			if (++reflex2LogCounter_ % 600 == 0) {
 				const auto st = Reflex2State();
-				logger::info("[Reflex2] stats warped={} fgWarped={} skipped={} rawPkts={} polls={} calX={:.4f}(n={}) calY={:.4f}(n={}) last=({:+.2f},{:+.2f}) status={}",
-					st.warpedFrames, st.fgWarpedFrames, st.skippedFrames, st.rawPackets, st.gamePolls,
-					st.degPerCountX, st.samplesX, st.degPerCountY, st.samplesY,
+				const auto pf = postFg.Telemetry();
+				logger::info("[Reflex2] stats warped={} fgWarped={} fgSkip={}(lock={} noSnap={} busy={} fail={}) skipped={} rawPkts={} polls={} "
+					"calX={:.4f}(r2={:.2f},lag={},n={}) calY={:.4f}(r2={:.2f},lag={},n={}) last=({:+.2f},{:+.2f}) status={}",
+					st.warpedFrames, st.fgWarpedFrames, pf.skippedPresents, pf.skipLock, pf.skipNoSnapshot, pf.skipSlotBusy, pf.skipPassFailed,
+					st.skippedFrames, st.rawPackets, st.gamePolls,
+					st.degPerCountX, st.r2X, st.lagX, st.samplesX,
+					st.degPerCountY, st.r2Y, st.lagY, st.samplesY,
 					st.lastYawDegrees, st.lastPitchDegrees, st.status);
 			}
 		};
@@ -2466,6 +2493,10 @@ namespace TheosRenderPipeline::SourceDLSSG
 			return;
 		}
 		const bool hasTestOffset = std::abs(settings.testYawDegrees) > 1e-4f || std::abs(settings.testPitchDegrees) > 1e-4f;
+		if (!hasTestOffset && !lookingEnabled) {
+			recordSkip("Paused while menu or cursor controls are active");
+			return;
+		}
 		if (!hasTestOffset && !settings.allowThirdPerson && !inFirstPerson) {
 			recordSkip("Paused in 3rd person (enable 3rd person on Frame generation page)");
 			return;
@@ -2502,19 +2533,14 @@ namespace TheosRenderPipeline::SourceDLSSG
 			fgParams.curCamera = frameConstants_;
 			fgParams.prevCamera = reflex2FramePrevCamera_;
 			fgParams.prevCameraValid = reflex2FramePrevCameraValid_;
-			if (fgParams.prevCameraValid) {
-				if (!Reflex2::MeasureCameraRotation(fgParams.prevCamera, fgParams.curCamera,
-						fgParams.frameDeltaYawRad, fgParams.frameDeltaPitchRad)) {
-					fgParams.prevCameraValid = false;
-					fgParams.frameDeltaYawRad = 0.0f;
-					fgParams.frameDeltaPitchRad = 0.0f;
-				}
-			}
+			fgParams.prevPolledX = reflex2FramePrevPolledX_;
+			fgParams.prevPolledY = reflex2FramePrevPolledY_;
+			fgParams.prevPolledValid = reflex2FramePrevPolledValid_;
 			fgParams.polledX = reflex2FramePolledX_;
 			fgParams.polledY = reflex2FramePolledY_;
 			fgParams.expectedMultiplier = (std::max)(1u, EffectiveMultiplier());
 			fgParams.inFirstPerson = inFirstPerson;
-			fgParams.overlayVisible = overlayVisible;
+			fgParams.overlayVisible = overlayVisible || !lookingEnabled;
 			fgParams.depthInverted = frameConstants_.depthInverted == sl::eTrue;
 			fgParams.depth = warpDepth;
 			fgParams.ui = warpUI;
@@ -2561,20 +2587,25 @@ namespace TheosRenderPipeline::SourceDLSSG
 		}
 
 		const auto counts = rawInput.Snapshot();
-		const std::int64_t lateDx = overlayVisible ? 0 : (counts.totalX - reflex2FramePolledX_);
-		const std::int64_t lateDy = overlayVisible ? 0 : (counts.totalY - reflex2FramePolledY_);
+		const bool suppressMouse = overlayVisible || !lookingEnabled;
+		const std::int64_t lateDx = suppressMouse ? 0 : (counts.totalX - reflex2FramePolledX_);
+		const std::int64_t lateDy = suppressMouse ? 0 : (counts.totalY - reflex2FramePolledY_);
 		float yawRad = 0.0f;
 		float pitchRad = 0.0f;
+		bool calibrated = false;
 		{
 			std::scoped_lock lock(reflex2Mutex_);
-			reflex2Calibrator_.Predict(lateDx, lateDy, settings.strength, settings.maxWarpDegrees, yawRad, pitchRad);
+			calibrated = reflex2Calibrator_.Predict(static_cast<double>(lateDx), static_cast<double>(lateDy),
+				settings.strength, settings.maxWarpDegrees, yawRad, pitchRad);
 		}
 		yawRad += settings.testYawDegrees * Reflex2::kDegToRad;
 		pitchRad += settings.testPitchDegrees * Reflex2::kDegToRad;
 		if (std::abs(yawRad) < 0.0002f && std::abs(pitchRad) < 0.0002f) {
-			const std::string statusStr = reflex2Pass_ && reflex2Pass_->NvidiaReady()
-				? "Armed (" + probeCopy.summary + ")"
-				: "Armed (idle)";
+			const std::string statusStr = (!calibrated && !hasTestOffset)
+				? "Calibrating mouse — look around briefly"
+				: (reflex2Pass_ && reflex2Pass_->NvidiaReady()
+					? "Armed (" + probeCopy.summary + ")"
+					: "Armed (idle)");
 			{
 				std::scoped_lock lock(reflex2Mutex_);
 				reflex2Telemetry_.enabled = true;
@@ -2666,14 +2697,18 @@ namespace TheosRenderPipeline::SourceDLSSG
 	{
 		if (!update.active || !reflex2Pass_) { return; }
 		const bool overlayVisible = OverlayUI::GetSingleton()->IsVisible();
+		auto* controlMap = RE::ControlMap::GetSingleton();
+		const bool lookingEnabled = !controlMap || controlMap->IsLookingControlsEnabled();
 		const auto counts = Reflex2::RawMouseInput::Get().Snapshot();
-		const std::int64_t lateDx = overlayVisible ? 0 : (counts.totalX - reflex2FramePolledX_);
-		const std::int64_t lateDy = overlayVisible ? 0 : (counts.totalY - reflex2FramePolledY_);
+		const bool suppressMouse = overlayVisible || !lookingEnabled;
+		const std::int64_t lateDx = suppressMouse ? 0 : (counts.totalX - reflex2FramePolledX_);
+		const std::int64_t lateDy = suppressMouse ? 0 : (counts.totalY - reflex2FramePolledY_);
 		float yawRad = 0.0f;
 		float pitchRad = 0.0f;
 		{
 			std::scoped_lock lock(reflex2Mutex_);
-			reflex2Calibrator_.Predict(lateDx, lateDy, update.settings.strength, update.settings.maxWarpDegrees, yawRad, pitchRad);
+			reflex2Calibrator_.Predict(static_cast<double>(lateDx), static_cast<double>(lateDy),
+				update.settings.strength, update.settings.maxWarpDegrees, yawRad, pitchRad);
 		}
 		yawRad += update.settings.testYawDegrees * Reflex2::kDegToRad;
 		pitchRad += update.settings.testPitchDegrees * Reflex2::kDegToRad;
