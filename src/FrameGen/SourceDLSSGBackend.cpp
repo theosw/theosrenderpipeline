@@ -599,7 +599,9 @@ namespace TheosRenderPipeline::SourceDLSSG
 #if !defined(TRP_NO_NEURAL_RENDERING)
         const bool wantNr = frameNeuralOptions_.enabled &&
             NeuralRendering::ObjectsInUse(frameNeuralOptions_.objectMasks, frameNeuralOptions_.EffectivePasses());
-        const bool wantWarp = Reflex2Configuration().enabled && NeuralObjects::CurrentFirstPerson();
+        const auto r2Cfg = Reflex2Configuration();
+        const bool wantWarp = r2Cfg.enabled &&
+            (NeuralObjects::CurrentFirstPerson() || (r2Cfg.allowThirdPerson && NeuralObjects::CurrentPlayer()));
         if (!wantNr && !wantWarp) { return true; }
         auto* source = NeuralObjects::Current();
         if (!source || objectMaskRefused_) { return true; }
@@ -723,7 +725,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 			reflex2HudlessCurrent_ = (a_hudless != nullptr);
 			if (r2Settings.enabled) {
 #if !defined(TRP_NO_NEURAL_RENDERING)
-				NeuralObjects::ConfigureWarp(r2Settings.noWarpDistance > 0.0f);
+				NeuralObjects::ConfigureWarp(r2Settings.noWarpDistance > 0.0f, r2Settings.allowThirdPerson);
 #endif
 				auto& rawInput = Reflex2::RawMouseInput::Get();
 				Reflex2::EnsureRawInputObserverInstalled();
@@ -2362,7 +2364,9 @@ namespace TheosRenderPipeline::SourceDLSSG
 			if (pathChanged) { reflex2ProbeDone_ = false; }
 		}
 #if !defined(TRP_NO_NEURAL_RENDERING)
-		NeuralObjects::ConfigureWarp(sanitized.enabled && sanitized.noWarpDistance > 0.0f);
+		NeuralObjects::ConfigureWarp(
+			sanitized.enabled && sanitized.noWarpDistance > 0.0f,
+			sanitized.enabled && sanitized.allowThirdPerson);
 #endif
 		if (!sanitized.enabled) {
 			Reflex2::RawMouseInput::Get().SetArmed(false);
@@ -2606,7 +2610,8 @@ namespace TheosRenderPipeline::SourceDLSSG
 			fgParams.depth = warpDepth;
 			fgParams.ui = warpUI;
 			fgParams.clean = (warpUI && (hdr10Layers || reflex2HudlessCurrent_)) ? warpHudless : nullptr;
-			fgParams.objects = (inFirstPerson && reflex2ObjectsCurrent_) ? objectMask_.texture12.Get() : nullptr;
+			fgParams.objects = ((inFirstPerson || settings.allowThirdPerson) && reflex2ObjectsCurrent_)
+				? objectMask_.texture12.Get() : nullptr;
 
 			outPostFgSnapshotSlot = postFg.RecordFrameSnapshot(device12_.Get(), list, fgParams);
 			if (outPostFgSnapshotSlot < 0) {
@@ -2650,9 +2655,20 @@ namespace TheosRenderPipeline::SourceDLSSG
 		}
 
 		const auto counts = rawInput.Snapshot();
+		std::int64_t sampleX = counts.totalX;
+		std::int64_t sampleY = counts.totalY;
+		if (settings.inputDelayMs > 0) {
+			LARGE_INTEGER nowQpc{}, freq{};
+			::QueryPerformanceCounter(&nowQpc);
+			::QueryPerformanceFrequency(&freq);
+			if (freq.QuadPart > 0) {
+				const std::int64_t backQpc = (freq.QuadPart * static_cast<std::int64_t>(settings.inputDelayMs)) / 1000;
+				rawInput.SampleAtQpc(nowQpc.QuadPart - backQpc, reflex2FramePolledQpc_, sampleX, sampleY);
+			}
+		}
 		const bool suppressMouse = overlayVisible || !lookingEnabled;
-		const std::int64_t lateDx = suppressMouse ? 0 : (counts.totalX - reflex2FramePolledX_);
-		const std::int64_t lateDy = suppressMouse ? 0 : (counts.totalY - reflex2FramePolledY_);
+		const std::int64_t lateDx = suppressMouse ? 0 : (sampleX - reflex2FramePolledX_);
+		const std::int64_t lateDy = suppressMouse ? 0 : (sampleY - reflex2FramePolledY_);
 		float yawRad = 0.0f;
 		float pitchRad = 0.0f;
 		bool calibrated = false;
@@ -2702,7 +2718,9 @@ namespace TheosRenderPipeline::SourceDLSSG
 		Reflex2::WarpInputs inputs{};
 		inputs.hudless = warpHudless;
 		inputs.depth = warpDepth;
-		inputs.objects = (inFirstPerson && reflex2ObjectsCurrent_) ? objectMask_.texture12.Get() : nullptr;
+		inputs.objects = ((inFirstPerson || settings.allowThirdPerson) && reflex2ObjectsCurrent_)
+			? objectMask_.texture12.Get() : nullptr;
+		inputs.objectMaskGroup = inFirstPerson ? 1u : 2u;
 		inputs.ui = warpUI;
 		inputs.destination = destination;
 		inputs.depthInverted = renderedCam.depthInverted;
@@ -2764,10 +2782,22 @@ namespace TheosRenderPipeline::SourceDLSSG
 		const bool overlayVisible = OverlayUI::GetSingleton()->IsVisible();
 		auto* controlMap = RE::ControlMap::GetSingleton();
 		const bool lookingEnabled = !controlMap || controlMap->IsLookingControlsEnabled();
-		const auto counts = Reflex2::RawMouseInput::Get().Snapshot();
+		auto& rawInput = Reflex2::RawMouseInput::Get();
+		const auto counts = rawInput.Snapshot();
+		std::int64_t sampleX = counts.totalX;
+		std::int64_t sampleY = counts.totalY;
+		if (update.settings.inputDelayMs > 0) {
+			LARGE_INTEGER nowQpc{}, freq{};
+			::QueryPerformanceCounter(&nowQpc);
+			::QueryPerformanceFrequency(&freq);
+			if (freq.QuadPart > 0) {
+				const std::int64_t backQpc = (freq.QuadPart * static_cast<std::int64_t>(update.settings.inputDelayMs)) / 1000;
+				rawInput.SampleAtQpc(nowQpc.QuadPart - backQpc, reflex2FramePolledQpc_, sampleX, sampleY);
+			}
+		}
 		const bool suppressMouse = overlayVisible || !lookingEnabled;
-		const std::int64_t lateDx = suppressMouse ? 0 : (counts.totalX - reflex2FramePolledX_);
-		const std::int64_t lateDy = suppressMouse ? 0 : (counts.totalY - reflex2FramePolledY_);
+		const std::int64_t lateDx = suppressMouse ? 0 : (sampleX - reflex2FramePolledX_);
+		const std::int64_t lateDy = suppressMouse ? 0 : (sampleY - reflex2FramePolledY_);
 		float yawRad = 0.0f;
 		float pitchRad = 0.0f;
 		{

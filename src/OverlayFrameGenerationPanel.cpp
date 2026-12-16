@@ -533,8 +533,10 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                 const auto& st = view.reflex2;
                 if (ImGui::SliderFloat(TR("Test yaw offset (session)"), &reflex2TestYaw_, -10.0f, 10.0f, TR("%.2f deg"))) { r2LiveChanged = true; }
                 if (ImGui::SliderFloat(TR("Test pitch offset (session)"), &reflex2TestPitch_, -10.0f, 10.0f, TR("%.2f deg"))) { r2LiveChanged = true; }
-                if (ImGui::Checkbox(TR("Blend screen edges"), &r2.edgeBlend)) { r2LiveChanged = true; }
-                DrawSettingsHelp(TR("Feathers newly uncovered screen borders back into the unwarped scene before compositing the HUD."));
+                if (ImGui::SliderInt(TR("Input delay"), &r2.inputDelayMs, 0, 40, TR("%d ms"))) { r2LiveChanged = true; }
+                DrawSettingsHelp(TR("Samples a slightly older mouse report to shrink uncovered screen borders on lower base FPS or wide displays."));
+                if (ImGui::Checkbox(TR("Smooth uncovered edges"), &r2.edgeBlend)) { r2LiveChanged = true; }
+                DrawSettingsHelp(TR("Applies a directional motion blur along newly uncovered screen borders before compositing the HUD."));
                 if (ImGui::Checkbox(TR("Use GPU MatrixBuffer"), &r2.useMatrixBuffer)) { r2LiveChanged = true; }
                 DrawSettingsHelp(TR("Uploads warp matrices via a GPU buffer instead of pointer matrices (NVIDIA backend). Off uses NVIDIA's lower-noise gather kernel for small turns."));
                 if (ImGui::SmallButton(TR("Reset test offset")))

@@ -119,7 +119,8 @@ namespace
         orig.allowWithFrameGen = false;
         orig.allowThirdPerson = true;
         orig.useMatrixBuffer = true;
-        orig.edgeBlend = false;
+        orig.edgeBlend = true;
+        orig.inputDelayMs = 12;
         orig.strength = 1.25f;
         orig.maxWarpDegrees = 15.0f;
         orig.fgMaxWarpDegrees = 9.5f;
@@ -135,7 +136,8 @@ namespace
         CHECK(loaded.allowWithFrameGen == false);
         CHECK(loaded.allowThirdPerson == true);
         CHECK(loaded.useMatrixBuffer == true);
-        CHECK(loaded.edgeBlend == false);
+        CHECK(loaded.edgeBlend == true);
+        CHECK(loaded.inputDelayMs == 12);
         CHECK(std::abs(loaded.strength - 1.25f) < 1e-4f);
         CHECK(std::abs(loaded.maxWarpDegrees - 15.0f) < 1e-4f);
         CHECK(std::abs(loaded.fgMaxWarpDegrees - 9.5f) < 1e-4f);
@@ -145,12 +147,14 @@ namespace
 
         Settings bad{};
         bad.backend = static_cast<BackendMode>(99);
+        bad.inputDelayMs = 999;
         bad.strength = -5.0f;
         bad.maxWarpDegrees = 100.0f;
         bad.fgMaxWarpDegrees = 50.0f;
         bad.noWarpDistance = -10.0f;
         const Settings clean = SanitizeSettings(bad);
         CHECK(clean.backend == BackendMode::Auto);
+        CHECK(clean.inputDelayMs == 40);
         CHECK(clean.strength == 0.0f);
         CHECK(clean.maxWarpDegrees == 25.0f);
         CHECK(clean.fgMaxWarpDegrees == 25.0f);

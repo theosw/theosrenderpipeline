@@ -62,7 +62,7 @@ void main(uint3 id : SV_DispatchThreadID)
     if (HasCleanScene != 0) {
         const float3 clean = CleanSceneTex.Load(int3(id.xy, 0)).rgb;
         const float3 unblended = max(0.0, (bb.rgb - ui.rgb) / max(1.0 - a, 0.15));
-        const float3 outRgb = lerp(unblended, clean, saturate(a * 8.0));
+        const float3 outRgb = lerp(unblended, clean, smoothstep(0.45, 0.85, a));
         CleanOut[id.xy] = float4(outRgb, 1.0);
         return;
     }
@@ -1223,20 +1223,28 @@ void main(uint3 id : SV_DispatchThreadID)
             ? (static_cast<float>(k + 1u) / static_cast<float>(mult))
             : 1.0f;
 
+        const auto& settings = snap.params.settings;
+        const auto& cal = snap.params.calibration;
+
         const auto counts = RawMouseInput::Get().Snapshot();
         std::int64_t sampleX = counts.totalX;
         std::int64_t sampleY = counts.totalY;
-        // In RTX 50 hardware flip-metering burst mode, stagger generated flips back along
-        // the timestamped mouse history by earlierQpc = burstPeriod * (N - 1 - k) / N
-        // (matching chasmlol's fg_earlier_us) so all N frames follow the real 1000 Hz curve
-        // instead of collapsing to the same camera angle at burst-submission time.
+        // Combine optional user InputDelayMs with RTX 50 HFM burst staggering
+        // (earlierQpc = burstPeriod * (N - 1 - k) / N) so all N frames follow the
+        // real 1000 Hz mouse curve and can optionally trade a few ms for tighter edges.
+        std::int64_t totalBackQpc = 0;
+        if (settings.inputDelayMs > 0 && qpcFreq_ > 0) {
+            totalBackQpc += (qpcFreq_ * static_cast<std::int64_t>(settings.inputDelayMs)) / 1000;
+        }
         if (isGenerated && inBurstMode_ && !tag && smoothedBurstQpc_ > 0) {
-            const std::int64_t earlierQpc = (smoothedBurstQpc_ * static_cast<std::int64_t>(mult - 1u - k)) / static_cast<std::int64_t>(mult);
-            const std::int64_t floorQpc = (snap.params.prevPolledValid && snap.params.prevPolledQpc > 0 &&
+            totalBackQpc += (smoothedBurstQpc_ * static_cast<std::int64_t>(mult - 1u - k)) / static_cast<std::int64_t>(mult);
+        }
+        if (totalBackQpc > 0) {
+            const std::int64_t floorQpc = (isGenerated && snap.params.prevPolledValid && snap.params.prevPolledQpc > 0 &&
                 snap.params.polledQpc >= snap.params.prevPolledQpc)
                 ? (snap.params.prevPolledQpc + ((snap.params.polledQpc - snap.params.prevPolledQpc) * static_cast<std::int64_t>(k + 1u)) / static_cast<std::int64_t>(mult))
                 : snap.params.polledQpc;
-            RawMouseInput::Get().SampleAtQpc(nowQpc.QuadPart - earlierQpc, floorQpc, sampleX, sampleY);
+            RawMouseInput::Get().SampleAtQpc(nowQpc.QuadPart - totalBackQpc, floorQpc, sampleX, sampleY);
         }
 
         double lateDx = 0.0;
@@ -1248,9 +1256,6 @@ void main(uint3 id : SV_DispatchThreadID)
                 snap.params.polledX, snap.params.polledY,
                 phase, lateDx, lateDy);
         }
-
-        const auto& settings = snap.params.settings;
-        const auto& cal = snap.params.calibration;
 
         float totalYaw = 0.0f;
         float totalPitch = 0.0f;
@@ -1395,6 +1400,7 @@ void main(uint3 id : SV_DispatchThreadID)
         inputs.ui = uiTex;
         inputs.depth = snap.depth.Get();
         inputs.objects = (snap.hasObjects && snap.objects) ? snap.objects.Get() : nullptr;
+        inputs.objectMaskGroup = snap.params.inFirstPerson ? 1u : 2u;
         inputs.destination = backbuffer.Get();
         inputs.depthInverted = renderedCam.depthInverted;
         inputs.premultipliedUI = true;
@@ -1407,6 +1413,14 @@ void main(uint3 id : SV_DispatchThreadID)
         inputs.renderedViewToClip = renderedCam.viewToClip;
         inputs.targetWorldToView = targetCam.worldToView;
         inputs.targetViewToClip = targetCam.viewToClip;
+        if (isGenerated && snap.params.prevCameraValid) {
+            const auto depthSrcCam = ReconstructCameraRelativeMatrices(snap.params.curCamera);
+            if (depthSrcCam.valid) {
+                inputs.reprojectDepthFromSource = true;
+                inputs.depthSourceWorldToView = depthSrcCam.worldToView;
+                inputs.depthSourceViewToClip = depthSrcCam.viewToClip;
+            }
+        }
 
         BackendMode usedBackend = BackendMode::BuiltinShader;
         std::string passStatus;

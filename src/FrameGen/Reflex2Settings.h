@@ -37,7 +37,8 @@ namespace TheosRenderPipeline::Reflex2
         bool allowWithFrameGen{ true };
         bool allowThirdPerson{ false };
         bool useMatrixBuffer{ false };
-        bool edgeBlend{ true };
+        bool edgeBlend{ false };
+        int inputDelayMs{ 0 };
         float strength{ 1.0f };
         float maxWarpDegrees{ 12.0f };
         // Per-flip warp cap under frame generation. 8 deg leaves room for normal
@@ -56,6 +57,7 @@ namespace TheosRenderPipeline::Reflex2
     inline Settings SanitizeSettings(Settings s) noexcept
     {
         if (!ValidBackendMode(static_cast<int>(s.backend))) { s.backend = BackendMode::Auto; }
+        s.inputDelayMs = std::clamp(s.inputDelayMs, 0, 40);
         s.strength = std::clamp(std::isfinite(s.strength) ? s.strength : 1.0f, 0.0f, 2.5f);
         s.maxWarpDegrees = std::clamp(std::isfinite(s.maxWarpDegrees) ? s.maxWarpDegrees : 12.0f, 0.5f, 25.0f);
         s.fgMaxWarpDegrees = std::clamp(std::isfinite(s.fgMaxWarpDegrees) ? s.fgMaxWarpDegrees : 8.0f, 0.5f, 25.0f);
@@ -78,7 +80,8 @@ namespace TheosRenderPipeline::Reflex2
         s.allowWithFrameGen = ini.GetBoolValue(section, "AllowWithFrameGen", true);
         s.allowThirdPerson = ini.GetBoolValue(section, "AllowThirdPerson", false);
         s.useMatrixBuffer = ini.GetBoolValue(section, "UseMatrixBuffer", false);
-        s.edgeBlend = ini.GetBoolValue(section, "EdgeBlend", true);
+        s.edgeBlend = ini.GetBoolValue(section, "EdgeBlend", false);
+        s.inputDelayMs = static_cast<int>(ini.GetLongValue(section, "InputDelayMs", 0));
         s.strength = static_cast<float>(ini.GetDoubleValue(section, "Strength", 1.0));
         s.maxWarpDegrees = static_cast<float>(ini.GetDoubleValue(section, "MaxWarpDegrees", 12.0));
         s.fgMaxWarpDegrees = static_cast<float>(ini.GetDoubleValue(section, "FGMaxWarpDegrees", 8.0));
@@ -102,6 +105,7 @@ namespace TheosRenderPipeline::Reflex2
         ini.SetBoolValue(section, "AllowThirdPerson", value.allowThirdPerson);
         ini.SetBoolValue(section, "UseMatrixBuffer", value.useMatrixBuffer);
         ini.SetBoolValue(section, "EdgeBlend", value.edgeBlend);
+        ini.SetLongValue(section, "InputDelayMs", value.inputDelayMs);
         ini.SetDoubleValue(section, "Strength", value.strength);
         ini.SetDoubleValue(section, "MaxWarpDegrees", value.maxWarpDegrees);
         ini.SetDoubleValue(section, "FGMaxWarpDegrees", value.fgMaxWarpDegrees);

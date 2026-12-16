@@ -24,7 +24,8 @@ namespace TheosRenderPipeline::Reflex2
         // All input/output textures enter and leave D3D12_RESOURCE_STATE_COMMON.
         ID3D12Resource* hudless{};
         ID3D12Resource* depth{};
-        ID3D12Resource* objects{};     // Optional packed depth+group object classification texture (1st-person mask)
+        ID3D12Resource* objects{};     // Optional packed depth+group object classification texture
+        std::uint32_t objectMaskGroup{ 1 }; // 1 = Group::FirstPerson, 2 = Group::Player (3rd person)
         ID3D12Resource* ui{};          // Optional premultiplied UI layer (composited after warp)
         ID3D12Resource* backbuffer{};  // Optional fallback display buffer (used only when ui is absent)
         ID3D12Resource* noWarpMask{};  // Optional explicit mask (red > 0 skips warp)
@@ -32,7 +33,13 @@ namespace TheosRenderPipeline::Reflex2
         bool depthInverted{};
         bool premultipliedUI{ true };
         bool useMatrixBuffer{ false };
-        bool edgeBlend{ true };
+        bool edgeBlend{ false };
+        // Optional generated-frame depth alignment: when true, reprojects `depth` from
+        // `depthSource*` (curCamera, phase=1.0) back to `rendered*` (interpolated phase)
+        // before running Latewarp so world depth silhouettes match generated frame color.
+        bool reprojectDepthFromSource{ false };
+        DirectX::XMFLOAT4X4 depthSourceWorldToView{};
+        DirectX::XMFLOAT4X4 depthSourceViewToClip{};
         // Optional depth-based 1st-person no-warp mask (if noWarpMask == nullptr and noWarpDistance > 0).
         float noWarpDistance{};
         float cameraNear{ 0.1f };
@@ -108,11 +115,14 @@ namespace TheosRenderPipeline::Reflex2
     private:
         HRESULT EnsureOutputTarget(ID3D12Device* device, UINT width, UINT height, DXGI_FORMAT format);
         HRESULT EnsureMaskResources(ID3D12Device* device, UINT width, UINT height);
+        HRESULT EnsureDepthReprojResources(ID3D12Device* device, UINT width, UINT height);
         HRESULT EnsureMatrixBuffers(ID3D12Device* device);
         HRESULT EnsureShaderPipeline(ID3D12Device* device);
         bool EnsureNvidiaInitialized(ID3D12Device* device);
         ID3D12Resource* RecordDepthNoWarpMask(ID3D12Device* device, ID3D12GraphicsCommandList* list,
             std::size_t slot, const WarpInputs& inputs);
+        ID3D12Resource* RecordReprojectedDepth(ID3D12Device* device, ID3D12GraphicsCommandList* list,
+            std::size_t slot, const WarpInputs& inputs, ID3D12Resource* activeMask);
         HRESULT RecordNvidia(ID3D12Device* device, ID3D12GraphicsCommandList* list, std::size_t slot,
             const WarpInputs& inputs, ID3D12Resource* activeMask, std::string* outStatus);
         HRESULT RecordFinishNgx(ID3D12Device* device, ID3D12GraphicsCommandList* list, std::size_t slot,
@@ -143,6 +153,16 @@ namespace TheosRenderPipeline::Reflex2
         std::array<Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>, kWarpSlots> maskHeaps_;
         std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kWarpSlots> maskCBs_;
         std::array<void*, kWarpSlots> maskCBMapped_{};
+
+        // Generated-frame depth reprojection pass (aligns phase=1.0 depth to phase=(k+1)/N).
+        Microsoft::WRL::ComPtr<ID3D12RootSignature> depthReprojRoot_;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> depthReprojPso_;
+        Microsoft::WRL::ComPtr<ID3D12Resource> reprojDepthTex_;
+        UINT reprojDepthWidth_{};
+        UINT reprojDepthHeight_{};
+        std::array<Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>, kWarpSlots> depthReprojHeaps_;
+        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kWarpSlots> depthReprojCBs_;
+        std::array<void*, kWarpSlots> depthReprojCBMapped_{};
 
         // Per-slot 128-byte persistently mapped Latewarp.MatrixBuffer upload buffers.
         std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kWarpSlots> matrixBuffers_;
