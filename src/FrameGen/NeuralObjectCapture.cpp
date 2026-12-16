@@ -53,7 +53,8 @@ namespace TheosRenderPipeline::NeuralRendering
         return S_OK;
     }
     HRESULT ObjectCapture::Record(ID3D11DeviceContext* context, ObjectGroup group, std::uint64_t frame,
-        FrameExtent active, ID3D11Resource* mainDepth, ID3D11Resource* copiedDepth, const std::function<void()>& draw)
+        FrameExtent active, ID3D11Resource* mainDepth, ID3D11Resource* copiedDepth,
+        const std::function<void()>& draw, bool allowAlphaToCoverage)
     {
         if (!context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE ||
             group == ObjectGroup::World || static_cast<unsigned>(group) > 4 || !active.width || !active.height) { lastSkip_ = Skip::Input; return S_FALSE; }
@@ -105,7 +106,9 @@ namespace TheosRenderPipeline::NeuralRendering
         context->OMGetBlendState(&blend, factors, &sampleMask);
         if (blend) {
             D3D11_BLEND_DESC blendDesc{}; blend->GetDesc(&blendDesc);
-            if (blendDesc.AlphaToCoverageEnable || blendDesc.RenderTarget[0].BlendEnable) { lastSkip_ = Skip::Blend; return S_FALSE; }
+            if ((!allowAlphaToCoverage && blendDesc.AlphaToCoverageEnable) || blendDesc.RenderTarget[0].BlendEnable) {
+                lastSkip_ = Skip::Blend; return S_FALSE;
+            }
         }
         ComPtr<ID3D11Device> device; context->GetDevice(&device);
         auto hr = Initialize(device.Get(), depthDesc.Width, depthDesc.Height);

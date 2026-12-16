@@ -12,11 +12,13 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace TheosRenderPipeline::Reflex2
@@ -78,6 +80,108 @@ namespace TheosRenderPipeline::Reflex2
                 return true;
             }
             return false;
+        }
+    };
+
+    // Classifies untagged Present cadence (DLSS-G / XeFG) into hardware-burst mode
+    // (RTX 50 DLSS-G HFM: 0.2-1.5 ms intra-burst flips followed by an 8-100 ms gap)
+    // vs paced mode (XeFG with or without Flip Metering, DLSS-G Flip Metering OFF:
+    // every individual flip paced >= 3.5 ms apart). Unit-tested directly.
+    struct BurstCadenceTracker
+    {
+        std::int64_t prevPresentQpc{ 0 };
+        std::int64_t lastBurstStartQpc{ 0 };
+        std::int64_t smoothedBurstQpc{ 0 };
+        bool inBurstMode{ false };
+        unsigned intraBurstCount{ 0 };
+        unsigned pacedFlipsWithoutBurst{ 0 };
+
+        struct Result
+        {
+            double dtMs{ 0.0 };
+            bool burstStart{ false };
+            bool inBurstMode{ false };
+        };
+
+        void Reset() noexcept
+        {
+            prevPresentQpc = 0;
+            lastBurstStartQpc = 0;
+            smoothedBurstQpc = 0;
+            inBurstMode = false;
+            intraBurstCount = 0;
+            pacedFlipsWithoutBurst = 0;
+        }
+
+        Result Observe(std::int64_t nowQpc, std::int64_t qpcFreq) noexcept
+        {
+            Result out{};
+            out.dtMs = (prevPresentQpc > 0 && qpcFreq > 0 && nowQpc >= prevPresentQpc)
+                ? (static_cast<double>(nowQpc - prevPresentQpc) * 1000.0 / static_cast<double>(qpcFreq))
+                : 0.0;
+            prevPresentQpc = nowQpc;
+
+            constexpr double kIntraBurstMaxMs = 2.2;
+            constexpr double kBurstGapMinMs = 4.0;
+
+            if (lastBurstStartQpc == 0) {
+                lastBurstStartQpc = nowQpc;
+                out.burstStart = true;
+                out.inBurstMode = false;
+                return out;
+            }
+
+            if (out.dtMs < kIntraBurstMaxMs) {
+                ++intraBurstCount;
+                pacedFlipsWithoutBurst = 0;
+                inBurstMode = true;
+                out.burstStart = false;
+                out.inBurstMode = true;
+                return out;
+            }
+
+            if (out.dtMs >= kBurstGapMinMs) {
+                if (intraBurstCount > 0) {
+                    if (qpcFreq > 0 && nowQpc > lastBurstStartQpc) {
+                        const std::int64_t burstDeltaQpc = nowQpc - lastBurstStartQpc;
+                        const double burstMs = static_cast<double>(burstDeltaQpc) * 1000.0 / static_cast<double>(qpcFreq);
+                        if (burstMs >= 8.0 && burstMs <= 100.0) {
+                            smoothedBurstQpc = (smoothedBurstQpc > 0)
+                                ? ((smoothedBurstQpc * 7 + burstDeltaQpc) / 8)
+                                : burstDeltaQpc;
+                        }
+                    }
+                    lastBurstStartQpc = nowQpc;
+                    intraBurstCount = 0;
+                    pacedFlipsWithoutBurst = 0;
+                    inBurstMode = true;
+                    out.burstStart = true;
+                    out.inBurstMode = true;
+                    return out;
+                }
+
+                // No intra-burst flips occurred since the last gap: paced flip (e.g. XeFG).
+                lastBurstStartQpc = nowQpc;
+                ++pacedFlipsWithoutBurst;
+                if (pacedFlipsWithoutBurst >= 2) {
+                    inBurstMode = false;
+                    smoothedBurstQpc = 0;
+                }
+                out.burstStart = false;
+                out.inBurstMode = inBurstMode;
+                return out;
+            }
+
+            // Middle band [2.2 ms, 4.0 ms): stay in current mode without forcing burst start.
+            if (inBurstMode) {
+                ++intraBurstCount;
+                pacedFlipsWithoutBurst = 0;
+            } else {
+                ++pacedFlipsWithoutBurst;
+            }
+            out.burstStart = false;
+            out.inBurstMode = inBurstMode;
+            return out;
         }
     };
 
@@ -233,9 +337,46 @@ namespace TheosRenderPipeline::Reflex2
             ID3D12Resource* depth, ID3D12Resource* ui, ID3D12Resource* clean, ID3D12Resource* objects);
         bool WaitForFenceValue(UINT64 target);
         void RetainUnretired(Microsoft::WRL::ComPtr<IUnknown> obj);
+        void StartJitThreadLocked();
+        void FlushPendingJitGates();
+        void StopJitThread();
 
         static constexpr std::size_t kCommandRingSlots = LatewarpPass::kWarpSlots; // 8 slots
         static constexpr std::size_t kSnapshotSlots = 8;
+
+        struct JitJob
+        {
+            std::size_t slot{};
+            UINT64 gateValue{};
+            std::int64_t releaseQpc{};
+            bool updateMatrixBuffer{ false };
+            bool updateShaderCB{ false };
+            bool hasNextDonor{ false };
+            bool hasPrevDonor{ false };
+            bool isGenerated{ false };
+            bool inFirstPerson{ true };
+            bool overlayVisible{ false };
+            float phase{ 1.0f };
+            Settings settings{};
+            SensitivityCalibrator::Snapshot calibration{};
+            std::int64_t prevPolledX{};
+            std::int64_t prevPolledY{};
+            std::int64_t prevPolledQpc{};
+            bool prevPolledValid{};
+            std::int64_t polledX{};
+            std::int64_t polledY{};
+            std::int64_t polledQpc{};
+            std::int64_t floorQpc{};
+            sl::Constants renderedConst{};
+            OrbitArm activeArm{};
+            DirectX::XMFLOAT4X4 renderedWorldToView{};
+            DirectX::XMFLOAT4X4 renderedViewToClip{};
+            sl::Constants nextDonorCam{};
+            sl::Constants prevDonorCam{};
+        };
+
+        void ExecuteJitJob(const JitJob& job);
+        void JitThreadMain();
 
         struct SnapshotSlot
         {
@@ -326,16 +467,29 @@ namespace TheosRenderPipeline::Reflex2
         std::uint32_t failWindowMask_{ 0 };
         std::int64_t circuitBreakUntilQpc_{ 0 };
 
-        // Per-Present QPC cadence tracking (detects HFM burst boundaries & staggers mouse timestamps).
+        // Per-Present QPC cadence tracking (detects HFM burst boundaries vs paced providers).
         std::int64_t qpcFreq_{ 0 };
-        std::int64_t prevPresentQpc_{ 0 };
-        std::int64_t lastBurstStartQpc_{ 0 };
-        std::int64_t smoothedBurstQpc_{ 0 };
-        bool inBurstMode_{ false };
-        unsigned prevIntraBurstCount_{ 0 };
+        BurstCadenceTracker cadence_{};
         std::uint64_t totalNativePresents_{ 0 };
         std::uint32_t qpcBurstLogged_{ 0 };
         std::string qpcBurstLine_;
+
+        // Just-In-Time HFM GPU fence gate: delays GPU execution of burst frames k>=1 until
+        // ~1.5 ms before their HFM scanout target, updating their warp matrices with live
+        // 1000 Hz mouse input right before signaling jitGateFence_.
+        // Locking invariant: jitThread_ NEVER acquires gpuMutex_ or fifoMutex_.
+        Microsoft::WRL::ComPtr<ID3D12Fence> jitGateFence_;
+        UINT64 jitGateValue_{ 0 };
+        std::int64_t lastJitReleaseQpc_{ 0 };
+        std::mutex jitMutex_;
+        std::condition_variable jitCv_;
+        std::deque<JitJob> jitQueue_;
+        bool jitBusy_{ false };
+        bool jitStop_{ false };
+        std::atomic<bool> jitWakeFlag_{ false };
+        HANDLE jitWakeEvent_{ nullptr };
+        HANDLE jitTimer_{ nullptr };
+        std::thread jitThread_;
 
         // Process-retained objects if a fence wait ever times out (never free GPU-referenced memory).
         std::vector<Microsoft::WRL::ComPtr<IUnknown>> retainedOnFault_;

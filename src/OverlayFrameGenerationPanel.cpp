@@ -512,14 +512,14 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                 SettingRow(TR("1P weapon mask"), nullptr, false, !r2.enabled, [&] {
                     const bool changed = ImGui::SliderFloat("##r2WeaponMask", &r2.noWarpDistance, 0.0f, 200.0f,
                         r2.noWarpDistance < 0.5f ? TR("Off") : TR("%.0f units"));
-                    DrawSettingsHelp(TR("Depth threshold (Skyrim units; ~55 = 0.8 m) keeping 1st-person arms and weapons unwarped. 0 turns it off."));
+                    DrawSettingsHelp(TR("Depth threshold (Skyrim units; ~85 = 1.2 m) keeping 1st-person arms, weapons, and wands unwarped. 0 turns it off."));
                     r2LiveChanged |= changed;
                     return changed;
                 });
                 SettingRow(TR("Max lead (1P)"), nullptr, false, !r2.enabled, [&] {
                     const bool changed = ImGui::SliderInt("##r2MaxLead", &r2.maxLeadMs, 0, 60,
                         r2.maxLeadMs == 0 ? TR("Unlimited") : TR("%d ms"));
-                    DrawSettingsHelp(TR("Maximum mouse latency taken back per frame in 1st person (default 20 ms). Lower values shrink uncovered screen edges during fast turns."));
+                    DrawSettingsHelp(TR("Maximum mouse latency taken back per frame in 1st person (default Unlimited). Lower values shrink uncovered screen edges during fast turns."));
                     r2LiveChanged |= changed;
                     return changed;
                 });
@@ -535,7 +535,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                 SettingRow(TR("Max lead (3P)"), nullptr, false, !r2.enabled || !r2.allowThirdPerson, [&] {
                     const bool changed = ImGui::SliderInt("##r2ThirdPersonLead", &r2.thirdPersonLeadMs, 0, 40,
                         r2.thirdPersonLeadMs == 0 ? TR("Unlimited") : TR("%d ms"));
-                    DrawSettingsHelp(TR("Shorter lead cap in 3rd person (default 8 ms) to keep orbit parallax and halos around the player character small."));
+                    DrawSettingsHelp(TR("Lead cap in 3rd person (default 20 ms) to balance snappy responsiveness with small orbit parallax around the player character."));
                     r2LiveChanged |= changed;
                     return changed;
                 });
@@ -551,6 +551,8 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                 DrawSettingsHelp(TR("Samples a slightly older mouse report to shrink uncovered screen borders on lower base FPS or wide displays."));
                 if (ImGui::Checkbox(TR("Fill edges & holes from real frames"), &r2.fillEdgesAndHoles)) { r2LiveChanged = true; }
                 DrawSettingsHelp(TR("Reprojects real frames and a rolling unoccluded background cache to fill uncovered screen edges and disocclusion holes behind weapons or the 3rd-person player."));
+                if (ImGui::Checkbox(TR("Just-in-time HFM warp"), &r2.jitHfmWarp)) { r2LiveChanged = true; }
+                DrawSettingsHelp(TR("Gates queued RTX 50 Hardware Flip Metering burst frames on a GPU fence and updates their warp matrices with live mouse input right before display scanout."));
                 if (ImGui::SliderInt(TR("Mask margin"), &r2.maskMarginPx, 0, 8, TR("%d px"))) { r2LiveChanged = true; }
                 DrawSettingsHelp(TR("Expands the held 1st-person weapon and 3rd-person player mask in render pixels (default 3 px) to catch DLSS edges, hair, and weapon glows."));
                 if (ImGui::Checkbox(TR("Smooth uncovered edges"), &r2.edgeBlend)) { r2LiveChanged = true; }

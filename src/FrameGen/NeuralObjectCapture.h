@@ -25,7 +25,7 @@ namespace TheosRenderPipeline::NeuralRendering
         UINT LastViewportCount() const { return lastViewportCount_; }
         HRESULT Record(ID3D11DeviceContext* context, ObjectGroup group, std::uint64_t frame,
             FrameExtent active, ID3D11Resource* mainDepth, ID3D11Resource* copiedDepth,
-            const std::function<void()>& draw);
+            const std::function<void()>& draw, bool allowAlphaToCoverage = false);
         ID3D11Texture2D* Current(std::uint64_t frame) const { return frame == frame_ && draws_ ? mask_.Get() : nullptr; }
         void Reset();
         std::uint64_t Draws() const { return draws_; }

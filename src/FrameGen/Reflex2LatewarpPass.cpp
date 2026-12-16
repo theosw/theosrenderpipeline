@@ -319,6 +319,9 @@ void main(uint3 id : SV_DispatchThreadID)
             std::uint32_t debugView{};
             std::uint32_t padding{};
         };
+        static_assert(offsetof(BuiltinWarpCB, targetToRendered) == 0);
+        static_assert(offsetof(BuiltinWarpCB, targetToNext) == sizeof(float) * 16);
+        static_assert(offsetof(BuiltinWarpCB, targetToPrev) == sizeof(float) * 32);
         constexpr UINT kBuiltinCBAlignedSize = (sizeof(BuiltinWarpCB) + 255u) & ~255u;
 
         // Depth-aware camera reprojection compute shader + post-NGX finish pass:
@@ -1650,6 +1653,45 @@ void main(uint3 id : SV_DispatchThreadID)
         return ok;
     }
 
+    bool LatewarpPass::UpdateShaderMatricesForSlot(std::size_t slot,
+        const DirectX::XMFLOAT4X4& targetWorldToView,
+        const DirectX::XMFLOAT4X4& targetViewToClip,
+        const DirectX::XMFLOAT4X4& renderedWorldToView,
+        const DirectX::XMFLOAT4X4& renderedViewToClip,
+        const sl::Constants* renderedCamera,
+        const sl::Constants* nextDonorCamera,
+        const sl::Constants* prevDonorCamera) noexcept
+    {
+        if (slot >= shaderCBMapped_.size() || !shaderCBMapped_[slot]) { return false; }
+        float mats[32]{};
+        if (!BuildLatewarpMatrixBuffer(mats, targetWorldToView, targetViewToClip,
+                renderedWorldToView, renderedViewToClip)) {
+            return false;
+        }
+        auto* dst = static_cast<float*>(shaderCBMapped_[slot]);
+        std::memcpy(dst, mats, sizeof(float) * 16);
+
+        if (renderedCamera && (nextDonorCamera || prevDonorCamera)) {
+            CameraMatrices targetCam{};
+            targetCam.worldToView = targetWorldToView;
+            targetCam.viewToClip = targetViewToClip;
+            targetCam.valid = true;
+            if (nextDonorCamera) {
+                float nextMat[16]{};
+                if (BuildClipToDonorMatrix(*renderedCamera, targetCam, *nextDonorCamera, nextMat)) {
+                    std::memcpy(dst + 16, nextMat, sizeof(nextMat));
+                }
+            }
+            if (prevDonorCamera) {
+                float prevMat[16]{};
+                if (BuildClipToDonorMatrix(*renderedCamera, targetCam, *prevDonorCamera, prevMat)) {
+                    std::memcpy(dst + 32, prevMat, sizeof(prevMat));
+                }
+            }
+        }
+        return true;
+    }
+
     HRESULT LatewarpPass::RecordNvidia([[maybe_unused]] ID3D12Device* device,
         [[maybe_unused]] ID3D12GraphicsCommandList* list,
         [[maybe_unused]] std::size_t slot,
@@ -1760,8 +1802,8 @@ void main(uint3 id : SV_DispatchThreadID)
 
         // Restore input states to COMMON; run finish pass (donor edge/hole fill + crisp UI) or copy.
         if (NVSDK_NGX_SUCCEED(evalRes)) {
-            const bool wantEdgeBlend = inputs.edgeBlend && !inputs.useMatrixBuffer;
-            const bool wantDonorFill = inputs.fillEdgesAndHoles && !inputs.useMatrixBuffer &&
+            const bool wantEdgeBlend = inputs.edgeBlend;
+            const bool wantDonorFill = inputs.fillEdgesAndHoles &&
                 ((inputs.hasNextReal && inputs.nextRealColor && inputs.nextRealDepth) ||
                  (inputs.hasPrevReal && inputs.prevRealColor && inputs.prevRealDepth));
             const bool wantFinish = (inputs.ui != nullptr) || wantEdgeBlend || wantDonorFill || inputs.debugView;
@@ -1896,12 +1938,12 @@ void main(uint3 id : SV_DispatchThreadID)
         cb.premultipliedUI = inputs.premultipliedUI ? 1u : 0u;
         cb.hasNoWarpMask = activeMask ? 1u : 0u;
         cb.hasBackbuffer = inputs.backbuffer ? 1u : 0u;
-        cb.edgeBlend = (inputs.edgeBlend && !(finishNgx && source.useMatrixBuffer)) ? 1u : 0u;
+        cb.edgeBlend = inputs.edgeBlend ? 1u : 0u;
         cb.finishNgx = finishNgx ? 1u : 0u;
         cb.depthInverted = inputs.depthInverted ? 1u : 0u;
         cb.hasNextReal = validNextReal ? 1u : 0u;
         cb.hasPrevReal = validPrevReal ? 1u : 0u;
-        cb.fillEdgesAndHoles = (inputs.fillEdgesAndHoles && !(finishNgx && source.useMatrixBuffer)) ? 1u : 0u;
+        cb.fillEdgesAndHoles = inputs.fillEdgesAndHoles ? 1u : 0u;
         cb.debugView = inputs.debugView ? 1u : 0u;
         std::memcpy(shaderCBMapped_[slot], &cb, sizeof(cb));
 

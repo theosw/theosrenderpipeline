@@ -39,19 +39,22 @@ namespace TheosRenderPipeline::Reflex2
         bool useMatrixBuffer{ false };
         bool edgeBlend{ false };
         bool fillEdgesAndHoles{ true };
+        // Holds burst-submitted RTX 50 HFM frames (k >= 1) behind a GPU fence until just
+        // before their scheduled scanout, updating Latewarp.MatrixBuffer + finish shader
+        // matrices with fresh 1000 Hz mouse input right before GPU execution.
+        bool jitHfmWarp{ true };
         int inputDelayMs{ 0 };
         // Maximum mouse lead time taken back per frame (ms; 0 = unlimited).
-        // Separate 3rd-person cap keeps orbit parallax & character halos tight.
-        int maxLeadMs{ 20 };
-        int thirdPersonLeadMs{ 8 };
+        int maxLeadMs{ 0 };
+        int thirdPersonLeadMs{ 20 };
         float strength{ 1.0f };
         float maxWarpDegrees{ 12.0f };
         // Per-flip warp cap under frame generation. 8 deg leaves room for normal
         // 30-60 FPS turns (~3-6 deg/frame) without plateauing while bounding extreme flicks.
         float fgMaxWarpDegrees{ 8.0f };
         // Depth-based 1st-person no-warp mask distance in Skyrim world units (~1.43 cm/unit;
-        // 55 units ~ 78 cm covers first-person arms and held weapons). 0 disables the mask.
-        float noWarpDistance{ 55.0f };
+        // 85 units ~ 1.2 m covers arms, swords, wands, and staves). 0 disables the mask.
+        float noWarpDistance{ 85.0f };
         // Dilation margin around the held weapon / 3rd-person player mask in render pixels
         // (default 3 px covers DLSS upscale anti-aliasing edges and thin alpha hair/enchants).
         int maskMarginPx{ 3 };
@@ -72,7 +75,7 @@ namespace TheosRenderPipeline::Reflex2
         s.strength = std::clamp(std::isfinite(s.strength) ? s.strength : 1.0f, 0.0f, 2.5f);
         s.maxWarpDegrees = std::clamp(std::isfinite(s.maxWarpDegrees) ? s.maxWarpDegrees : 12.0f, 0.5f, 25.0f);
         s.fgMaxWarpDegrees = std::clamp(std::isfinite(s.fgMaxWarpDegrees) ? s.fgMaxWarpDegrees : 8.0f, 0.5f, 25.0f);
-        s.noWarpDistance = std::clamp(std::isfinite(s.noWarpDistance) ? s.noWarpDistance : 55.0f, 0.0f, 250.0f);
+        s.noWarpDistance = std::clamp(std::isfinite(s.noWarpDistance) ? s.noWarpDistance : 85.0f, 0.0f, 250.0f);
         s.maskMarginPx = std::clamp(s.maskMarginPx, 0, 8);
         s.testYawDegrees = std::clamp(std::isfinite(s.testYawDegrees) ? s.testYawDegrees : 0.0f, -15.0f, 15.0f);
         s.testPitchDegrees = std::clamp(std::isfinite(s.testPitchDegrees) ? s.testPitchDegrees : 0.0f, -15.0f, 15.0f);
@@ -94,13 +97,14 @@ namespace TheosRenderPipeline::Reflex2
         s.useMatrixBuffer = ini.GetBoolValue(section, "UseMatrixBuffer", false);
         s.edgeBlend = ini.GetBoolValue(section, "EdgeBlend", false);
         s.fillEdgesAndHoles = ini.GetBoolValue(section, "FillEdgesAndHoles", true);
+        s.jitHfmWarp = ini.GetBoolValue(section, "JitHfmWarp", true);
         s.inputDelayMs = static_cast<int>(ini.GetLongValue(section, "InputDelayMs", 0));
-        s.maxLeadMs = static_cast<int>(ini.GetLongValue(section, "MaxLeadMs", 20));
-        s.thirdPersonLeadMs = static_cast<int>(ini.GetLongValue(section, "ThirdPersonLeadMs", 8));
+        s.maxLeadMs = static_cast<int>(ini.GetLongValue(section, "MaxLeadMs", 0));
+        s.thirdPersonLeadMs = static_cast<int>(ini.GetLongValue(section, "ThirdPersonLeadMs", 20));
         s.strength = static_cast<float>(ini.GetDoubleValue(section, "Strength", 1.0));
         s.maxWarpDegrees = static_cast<float>(ini.GetDoubleValue(section, "MaxWarpDegrees", 12.0));
         s.fgMaxWarpDegrees = static_cast<float>(ini.GetDoubleValue(section, "FGMaxWarpDegrees", 8.0));
-        s.noWarpDistance = static_cast<float>(ini.GetDoubleValue(section, "NoWarpDistance", 55.0));
+        s.noWarpDistance = static_cast<float>(ini.GetDoubleValue(section, "NoWarpDistance", 85.0));
         s.maskMarginPx = static_cast<int>(ini.GetLongValue(section, "MaskMarginPx", 3));
         return SanitizeSettings(std::move(s));
     }
@@ -122,6 +126,7 @@ namespace TheosRenderPipeline::Reflex2
         ini.SetBoolValue(section, "UseMatrixBuffer", value.useMatrixBuffer);
         ini.SetBoolValue(section, "EdgeBlend", value.edgeBlend);
         ini.SetBoolValue(section, "FillEdgesAndHoles", value.fillEdgesAndHoles);
+        ini.SetBoolValue(section, "JitHfmWarp", value.jitHfmWarp);
         ini.SetLongValue(section, "InputDelayMs", value.inputDelayMs);
         ini.SetLongValue(section, "MaxLeadMs", value.maxLeadMs);
         ini.SetLongValue(section, "ThirdPersonLeadMs", value.thirdPersonLeadMs);

@@ -2847,6 +2847,9 @@ namespace TheosRenderPipeline::SourceDLSSG
 		if (reflex2Pass_->UpdateMatrixBufferForSlot(update.slot,
 				targetCam.worldToView, targetCam.viewToClip,
 				update.renderedWorldToView, update.renderedViewToClip)) {
+			reflex2Pass_->UpdateShaderMatricesForSlot(update.slot,
+				targetCam.worldToView, targetCam.viewToClip,
+				update.renderedWorldToView, update.renderedViewToClip);
 			std::scoped_lock lock(reflex2Mutex_);
 			reflex2Telemetry_.lastYawDegrees = yawRad * Reflex2::kRadToDeg;
 			reflex2Telemetry_.lastPitchDegrees = pitchRad * Reflex2::kRadToDeg;

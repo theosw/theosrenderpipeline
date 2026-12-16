@@ -87,8 +87,20 @@ namespace TheosRenderPipeline::NeuralObjects
         {
             const auto previous = currentGroup;
             const bool on = enabled.load(std::memory_order_relaxed);
-            const bool eligible = on && pass && pass->shader && pass->shader->shaderType == RE::BSShader::Type::Lighting && !alphaTest;
-            currentGroup = eligible ? Classify(pass->geometry) : Group::World;
+            const bool wantWarp = warpFirstPerson.load(std::memory_order_relaxed) || warpThirdPerson.load(std::memory_order_relaxed);
+            const auto shaderType = (pass && pass->shader) ? pass->shader->shaderType.get() : RE::BSShader::Type::None;
+            const bool lighting = shaderType == RE::BSShader::Type::Lighting;
+            // For Reflex 2 masks, also admit alpha-tested hair/weapons and effect-shaded
+            // 1P/3P player attachments: ObjectCapture replays with D3D11_COMPARISON_EQUAL
+            // against Skyrim's Z-prepass so only exact hair/weapon strand depths pass.
+            const bool eligible = on && pass && pass->shader &&
+                ((lighting && !alphaTest) ||
+                 (wantWarp && (lighting || shaderType == RE::BSShader::Type::Effect)));
+            Group classified = eligible ? Classify(pass->geometry) : Group::World;
+            if (classified != Group::FirstPerson && classified != Group::Player && (!lighting || alphaTest)) {
+                classified = Group::World;
+            }
+            currentGroup = classified;
             if (on) {
                 counters.passes.fetch_add(1, std::memory_order_relaxed);
                 if (eligible) {
@@ -187,8 +199,12 @@ namespace TheosRenderPipeline::NeuralObjects
         if (!renderer) { counters.hostSkipped.fetch_add(1, std::memory_order_relaxed); return; }
         const auto& targets = renderer->GetDepthStencilData().depthStencils;
         const FrameExtent active{host->RenderWidth(), host->RenderHeight()};
+        const bool allowAlphaToCoverage =
+            (currentGroup == Group::FirstPerson && warpFirstPerson.load(std::memory_order_relaxed)) ||
+            (currentGroup == Group::Player && warpThirdPerson.load(std::memory_order_relaxed));
         const auto hr = capture.Record(context, currentGroup, host->PresentCount(), active,
-            reinterpret_cast<ID3D11Resource*>(targets[0].texture), reinterpret_cast<ID3D11Resource*>(targets[7].texture), draw);
+            reinterpret_cast<ID3D11Resource*>(targets[0].texture), reinterpret_cast<ID3D11Resource*>(targets[7].texture),
+            draw, allowAlphaToCoverage);
         if (hr == S_OK) { counters.captured.fetch_add(1, std::memory_order_relaxed); }
         else if (hr == S_FALSE) {
             const auto skip = static_cast<std::size_t>(capture.LastSkip());
