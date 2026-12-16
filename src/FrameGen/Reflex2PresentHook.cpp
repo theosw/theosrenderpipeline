@@ -473,7 +473,9 @@ void main(uint3 id : SV_DispatchThreadID)
             failWindowMask_ = 0;
             circuitBreakUntilQpc_ = 0;
             qpcFreq_ = freq.QuadPart;
+            providerAllowsBurst_.store(true, std::memory_order_release);
             cadence_.Reset();
+            pacedClock_.Reset();
             lastJitReleaseQpc_ = 0;
             totalNativePresents_ = 0;
             qpcBurstLogged_ = 0;
@@ -1104,6 +1106,7 @@ void main(uint3 id : SV_DispatchThreadID)
         s.readyFenceValue = readyFenceValue;
         s.seq = ++nextSnapshotSeq_;
         s.valid = true;
+        providerAllowsBurst_.store(s.params.allowBurstMode, std::memory_order_release);
         batchFifo_.push_back(snapshotSlot);
         warpArmed_.store(true, std::memory_order_release);
     }
@@ -1123,6 +1126,7 @@ void main(uint3 id : SV_DispatchThreadID)
             for (auto& s : snapshots_) { s.valid = false; }
         }
         FlushPendingJitGates();
+        pacedClock_.Reset();
         return WaitForFenceValue(fenceValue_);
     }
 
@@ -1217,6 +1221,7 @@ void main(uint3 id : SV_DispatchThreadID)
         jitGateFence_.Reset();
         jitGateValue_ = 0;
         lastJitReleaseQpc_ = 0;
+        pacedClock_.Reset();
         slotFenceValues_.fill(0);
         queue_.Reset();
         device_.Reset();
@@ -1323,7 +1328,8 @@ void main(uint3 id : SV_DispatchThreadID)
         bool burstStart = false;
         bool inBurstMode = false;
         if (!tag) {
-            const auto cadenceRes = cadence_.Observe(nowQpc.QuadPart, qpcFreq_);
+            const bool allowBurst = providerAllowsBurst_.load(std::memory_order_acquire);
+            const auto cadenceRes = cadence_.Observe(nowQpc.QuadPart, qpcFreq_, allowBurst);
             dtMs = cadenceRes.dtMs;
             burstStart = cadenceRes.burstStart;
             inBurstMode = cadenceRes.inBurstMode;
@@ -1484,16 +1490,29 @@ void main(uint3 id : SV_DispatchThreadID)
             snap.params.polledQpc >= snap.params.prevPolledQpc)
             ? (snap.params.prevPolledQpc + ((snap.params.polledQpc - snap.params.prevPolledQpc) * static_cast<std::int64_t>(k + 1u)) / static_cast<std::int64_t>(mult))
             : snap.params.polledQpc;
+        std::int64_t baseSampleQpc = nowQpc.QuadPart;
+        if (!inBurstMode && !tag && snap.params.flipMeteringActive && qpcFreq_ > 0) {
+            // XeFG with NVIDIA Flip Metering ON: smooth out uneven CPU submit timing
+            // (e.g. 7.1 / 7.9 / 9.3 / 2.2 ms) into uniform scanout-paced real mouse timestamps.
+            baseSampleQpc = pacedClock_.Advance(nowQpc.QuadPart, qpcFreq_);
+        } else {
+            pacedClock_.Reset();
+        }
         std::int64_t totalBackQpc = 0;
         if (settings.inputDelayMs > 0 && qpcFreq_ > 0) {
             totalBackQpc += (qpcFreq_ * static_cast<std::int64_t>(settings.inputDelayMs)) / 1000;
         }
-        // Only stagger burst frames into the past when JIT HFM gating is disabled; with JIT
-        // enabled, k=0 runs immediately at t=0 and k=1..N-1 sample live mouse right before scanout.
-        if (!settings.jitHfmWarp && isGenerated && inBurstMode && !tag && cadence_.smoothedBurstQpc > 0) {
-            totalBackQpc += (cadence_.smoothedBurstQpc * static_cast<std::int64_t>(mult - 1u - k)) / static_cast<std::int64_t>(mult);
+        // On RTX 50 DLSS-G HFM bursts (when JIT is off), anchor k=0..N-1 to lastBurstStartQpc
+        // with exact smoothedBurst / mult spacing so motion stays uniform across burst boundaries.
+        std::int64_t targetSampleQpc = baseSampleQpc - totalBackQpc;
+        if (!settings.jitHfmWarp && inBurstMode && !tag && cadence_.smoothedBurstQpc > 0 &&
+            cadence_.lastBurstStartQpc > 0) {
+            const std::int64_t burstAnchor = (std::min)(cadence_.lastBurstStartQpc, nowQpc.QuadPart);
+            const std::int64_t staggerBack = isGenerated
+                ? ((cadence_.smoothedBurstQpc * static_cast<std::int64_t>(mult - 1u - k)) / static_cast<std::int64_t>(mult))
+                : 0;
+            targetSampleQpc = burstAnchor - staggerBack - totalBackQpc;
         }
-        std::int64_t targetSampleQpc = nowQpc.QuadPart - totalBackQpc;
         const int activeLeadMs = snap.params.inFirstPerson ? settings.maxLeadMs : settings.thirdPersonLeadMs;
         if (activeLeadMs > 0 && qpcFreq_ > 0 && floorQpc > 0) {
             targetSampleQpc = ClampLeadQpc(targetSampleQpc, floorQpc, activeLeadMs, qpcFreq_);
@@ -1700,6 +1719,7 @@ void main(uint3 id : SV_DispatchThreadID)
         // Use GPU MatrixBuffer whenever JIT HFM gating will update the warp matrices right
         // before scanout; otherwise pointer matrices give zero overhead on immediate warps.
         inputs.useMatrixBuffer = useJitGate;
+        inputs.snapshotSeq = snap.seq;
         inputs.noWarpDistance = snap.params.inFirstPerson ? settings.noWarpDistance : 0.0f;
         inputs.maskMarginPx = settings.maskMarginPx;
         inputs.renderedCamera = renderedConst;
@@ -1708,11 +1728,17 @@ void main(uint3 id : SV_DispatchThreadID)
         inputs.targetWorldToView = targetCam.worldToView;
         inputs.targetViewToClip = targetCam.viewToClip;
         if (isGenerated && snap.params.prevCameraValid) {
-            const auto depthSrcCam = ReconstructCameraRelativeMatrices(snap.params.curCamera);
-            if (depthSrcCam.valid) {
-                inputs.reprojectDepthFromSource = true;
-                inputs.depthSourceWorldToView = depthSrcCam.worldToView;
-                inputs.depthSourceViewToClip = depthSrcCam.viewToClip;
+            const float fwdDot =
+                snap.params.prevCamera.cameraFwd.x * snap.params.curCamera.cameraFwd.x +
+                snap.params.prevCamera.cameraFwd.y * snap.params.curCamera.cameraFwd.y +
+                snap.params.prevCamera.cameraFwd.z * snap.params.curCamera.cameraFwd.z;
+            if (fwdDot < 0.999985f) {
+                const auto depthSrcCam = ReconstructCameraRelativeMatrices(snap.params.curCamera);
+                if (depthSrcCam.valid) {
+                    inputs.reprojectDepthFromSource = true;
+                    inputs.depthSourceWorldToView = depthSrcCam.worldToView;
+                    inputs.depthSourceViewToClip = depthSrcCam.viewToClip;
+                }
             }
         }
         bool usedPrevDonor = false;

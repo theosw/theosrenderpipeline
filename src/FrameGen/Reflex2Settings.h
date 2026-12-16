@@ -39,14 +39,13 @@ namespace TheosRenderPipeline::Reflex2
         bool useMatrixBuffer{ false };
         bool edgeBlend{ false };
         bool fillEdgesAndHoles{ true };
-        // Holds burst-submitted RTX 50 HFM frames (k >= 1) behind a GPU fence until just
-        // before their scheduled scanout, updating Latewarp.MatrixBuffer + finish shader
-        // matrices with fresh 1000 Hz mouse input right before GPU execution.
-        bool jitHfmWarp{ true };
+        // Experimental (off by default): holds burst-submitted RTX 50 HFM frames (k >= 1)
+        // behind a GPU fence until before scanout. Can stall DLSS-G's shared Direct queue.
+        bool jitHfmWarp{ false };
         int inputDelayMs{ 0 };
         // Maximum mouse lead time taken back per frame (ms; 0 = unlimited).
-        int maxLeadMs{ 0 };
-        int thirdPersonLeadMs{ 20 };
+        int maxLeadMs{ 20 };
+        int thirdPersonLeadMs{ 10 };
         float strength{ 1.0f };
         float maxWarpDegrees{ 12.0f };
         // Per-flip warp cap under frame generation. 8 deg leaves room for normal
@@ -97,10 +96,10 @@ namespace TheosRenderPipeline::Reflex2
         s.useMatrixBuffer = ini.GetBoolValue(section, "UseMatrixBuffer", false);
         s.edgeBlend = ini.GetBoolValue(section, "EdgeBlend", false);
         s.fillEdgesAndHoles = ini.GetBoolValue(section, "FillEdgesAndHoles", true);
-        s.jitHfmWarp = ini.GetBoolValue(section, "JitHfmWarp", true);
+        s.jitHfmWarp = ini.GetBoolValue(section, "JitHfmWarp", false);
         s.inputDelayMs = static_cast<int>(ini.GetLongValue(section, "InputDelayMs", 0));
-        s.maxLeadMs = static_cast<int>(ini.GetLongValue(section, "MaxLeadMs", 0));
-        s.thirdPersonLeadMs = static_cast<int>(ini.GetLongValue(section, "ThirdPersonLeadMs", 20));
+        s.maxLeadMs = static_cast<int>(ini.GetLongValue(section, "MaxLeadMs", 20));
+        s.thirdPersonLeadMs = static_cast<int>(ini.GetLongValue(section, "ThirdPersonLeadMs", 10));
         s.strength = static_cast<float>(ini.GetDoubleValue(section, "Strength", 1.0));
         s.maxWarpDegrees = static_cast<float>(ini.GetDoubleValue(section, "MaxWarpDegrees", 12.0));
         s.fgMaxWarpDegrees = static_cast<float>(ini.GetDoubleValue(section, "FGMaxWarpDegrees", 8.0));

@@ -73,10 +73,19 @@ RWTexture2D<float> MaskOut : register(u0);
 bool IsTargetObject(int2 p)
 {
     const uint packed = asuint(ObjectsTex.Load(int3(p, 0)));
+    const uint grp = packed & 7u;
     const float z = asfloat(packed & ~7u);
     const float d = DepthTex.Load(int3(p, 0));
-    return (packed & 7u) == TargetGroup && isfinite(z) && isfinite(d) &&
-        abs(z - d) <= max(0.00000024, abs(d) * 0.000002);
+    if (!isfinite(z) || !isfinite(d)) { return false; }
+    if (grp == TargetGroup) {
+        return abs(z - d) <= max(0.00000024, abs(d) * 0.000002);
+    }
+    // Group TargetGroup+4 marks alpha-blended BSLighting hair/fur outer shells that already
+    // passed the hardware depth test against the Z-prepass without writing scene depth.
+    if (grp == TargetGroup + 4u) {
+        return (DepthInverted != 0) ? (z >= d - 0.00001) : (z <= d + 0.00001);
+    }
+    return false;
 }
 
 bool IsFixedPixel(int2 p)
@@ -901,6 +910,8 @@ void main(uint3 id : SV_DispatchThreadID)
         maskTex_.Reset();
         maskWidth_ = 0;
         maskHeight_ = 0;
+        maskCacheSeq_ = 0;
+        maskCacheDepth_ = nullptr;
         const HRESULT hr = D3D12Helpers::CreateDefaultTexture2D(
             device, width, height, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &maskTex_);
         if (FAILED(hr)) { return hr; }
@@ -934,6 +945,18 @@ void main(uint3 id : SV_DispatchThreadID)
         if (!useObjects && !hasDepthThreshold) { return nullptr; }
         if (FAILED(EnsureMaskResources(device, width, height))) { return nullptr; }
 
+        const int clampedMargin = std::clamp(inputs.maskMarginPx, 0, 8);
+        const float effectiveThreshold = hasDepthThreshold ? threshold : -1.0f;
+        if (inputs.snapshotSeq != 0 && maskTex_ &&
+            maskCacheSeq_ == inputs.snapshotSeq &&
+            maskCacheGroup_ == targetGroup &&
+            maskCacheMargin_ == clampedMargin &&
+            maskCacheUsedObjects_ == useObjects &&
+            maskCacheDepth_ == inputs.depth &&
+            std::abs(maskCacheThreshold_ - effectiveThreshold) <= 1e-6f) {
+            return maskTex_.Get();
+        }
+
         DepthMaskCB cb{};
         cb.width = width;
         cb.height = height;
@@ -942,7 +965,7 @@ void main(uint3 id : SV_DispatchThreadID)
         cb.useObjects = useObjects ? 1u : 0u;
         cb.useDepthFallback = hasDepthThreshold ? 1u : 0u;
         cb.targetGroup = targetGroup;
-        cb.band = static_cast<std::uint32_t>(std::clamp(inputs.maskMarginPx, 0, 8));
+        cb.band = static_cast<std::uint32_t>(clampedMargin);
         std::memcpy(maskCBMapped_[slot], &cb, sizeof(cb));
 
         const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -991,6 +1014,14 @@ void main(uint3 id : SV_DispatchThreadID)
         exit.Add(maskTex_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
         exit.Flush();
 
+        if (inputs.snapshotSeq != 0) {
+            maskCacheSeq_ = inputs.snapshotSeq;
+            maskCacheGroup_ = targetGroup;
+            maskCacheMargin_ = clampedMargin;
+            maskCacheThreshold_ = effectiveThreshold;
+            maskCacheUsedObjects_ = useObjects;
+            maskCacheDepth_ = inputs.depth;
+        }
         return maskTex_.Get();
     }
 
@@ -2169,6 +2200,12 @@ void main(uint3 id : SV_DispatchThreadID)
         maskTex_.Reset();
         maskWidth_ = 0;
         maskHeight_ = 0;
+        maskCacheSeq_ = 0;
+        maskCacheGroup_ = 0;
+        maskCacheMargin_ = -1;
+        maskCacheThreshold_ = -1.0f;
+        maskCacheUsedObjects_ = false;
+        maskCacheDepth_ = nullptr;
         maskPso_.Reset();
         maskRoot_.Reset();
 

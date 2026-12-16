@@ -113,7 +113,7 @@ namespace TheosRenderPipeline::Reflex2
             pacedFlipsWithoutBurst = 0;
         }
 
-        Result Observe(std::int64_t nowQpc, std::int64_t qpcFreq) noexcept
+        Result Observe(std::int64_t nowQpc, std::int64_t qpcFreq, bool allowBurstMode = true) noexcept
         {
             Result out{};
             out.dtMs = (prevPresentQpc > 0 && qpcFreq > 0 && nowQpc >= prevPresentQpc)
@@ -121,8 +121,21 @@ namespace TheosRenderPipeline::Reflex2
                 : 0.0;
             prevPresentQpc = nowQpc;
 
+            if (!allowBurstMode) {
+                const bool first = (lastBurstStartQpc == 0);
+                lastBurstStartQpc = nowQpc;
+                inBurstMode = false;
+                intraBurstCount = 0;
+                smoothedBurstQpc = 0;
+                ++pacedFlipsWithoutBurst;
+                out.burstStart = first;
+                out.inBurstMode = false;
+                return out;
+            }
+
             constexpr double kIntraBurstMaxMs = 2.2;
             constexpr double kBurstGapMinMs = 4.0;
+            constexpr double kFullFrameGapMinMs = 10.0;
 
             if (lastBurstStartQpc == 0) {
                 lastBurstStartQpc = nowQpc;
@@ -160,14 +173,17 @@ namespace TheosRenderPipeline::Reflex2
                     return out;
                 }
 
-                // No intra-burst flips occurred since the last gap: paced flip (e.g. XeFG).
+                // No intra-burst flips occurred since the last gap. If we were already in burst
+                // mode and see a full real-frame gap (>= 10 ms, e.g. after a 1-flip burst),
+                // keep k=0 aligned while counting toward paced-mode exit after 2 gaps.
+                const bool singleFlipBurstGap = inBurstMode && out.dtMs >= kFullFrameGapMinMs;
                 lastBurstStartQpc = nowQpc;
                 ++pacedFlipsWithoutBurst;
                 if (pacedFlipsWithoutBurst >= 2) {
                     inBurstMode = false;
                     smoothedBurstQpc = 0;
                 }
-                out.burstStart = false;
+                out.burstStart = singleFlipBurstGap;
                 out.inBurstMode = inBurstMode;
                 return out;
             }
@@ -182,6 +198,59 @@ namespace TheosRenderPipeline::Reflex2
             out.burstStart = false;
             out.inBurstMode = inBurstMode;
             return out;
+        }
+    };
+
+    // Phase-locked virtual scanout mouse clock for Flip Metering paced providers (e.g. XeFG).
+    // Smooths out uneven CPU Present1 submit intervals (e.g. 7.1 / 7.9 / 9.3 / 2.2 ms) into
+    // constant-step real mouse timestamps matching Hardware Flip Metering's uniform scanout
+    // cadence, while staying strictly <= nowQpc (never extrapolating into the future).
+    struct PacedMouseClock
+    {
+        std::int64_t prevNowQpc{ 0 };
+        std::int64_t smoothedStepQpc{ 0 };
+        std::int64_t clockQpc{ 0 };
+
+        void Reset() noexcept
+        {
+            prevNowQpc = 0;
+            smoothedStepQpc = 0;
+            clockQpc = 0;
+        }
+
+        std::int64_t Advance(std::int64_t nowQpc, std::int64_t qpcFreq) noexcept
+        {
+            if (qpcFreq <= 0 || nowQpc <= 0) { return nowQpc; }
+            const std::int64_t dtQpc = (prevNowQpc > 0 && nowQpc >= prevNowQpc)
+                ? (nowQpc - prevNowQpc) : 0;
+            prevNowQpc = nowQpc;
+            const double dtMs = static_cast<double>(dtQpc) * 1000.0 / static_cast<double>(qpcFreq);
+
+            if (dtMs >= 1.5 && dtMs <= 35.0) {
+                smoothedStepQpc = (smoothedStepQpc > 0)
+                    ? ((smoothedStepQpc * 7 + dtQpc) / 8)
+                    : dtQpc;
+            }
+
+            const std::int64_t defaultStep = (qpcFreq * 6) / 1000;
+            const std::int64_t stepQpc = smoothedStepQpc > 0 ? smoothedStepQpc : defaultStep;
+            const std::int64_t maxTargetLag = (qpcFreq * 45) / 10000; // 4.5 ms
+            const std::int64_t targetLag = (std::min)(maxTargetLag, (stepQpc * 3) / 4);
+            const std::int64_t targetClock = nowQpc - targetLag;
+
+            if (clockQpc <= 0 || dtMs <= 0.0 || dtMs > 50.0) {
+                clockQpc = targetClock;
+                return clockQpc;
+            }
+
+            clockQpc += stepQpc;
+            clockQpc += (targetClock - clockQpc) / 16;
+
+            const std::int64_t maxDriftLag = (std::max)((qpcFreq * 12) / 1000, stepQpc * 2);
+            const std::int64_t minClock = nowQpc - maxDriftLag;
+            if (clockQpc > nowQpc) { clockQpc = nowQpc; }
+            if (clockQpc < minClock) { clockQpc = minClock; }
+            return clockQpc;
         }
     };
 
@@ -248,6 +317,8 @@ namespace TheosRenderPipeline::Reflex2
         unsigned expectedMultiplier{ 1 };
         unsigned source{};
         bool tagged{};
+        bool allowBurstMode{ true };
+        bool flipMeteringActive{ false };
         bool inFirstPerson{};
         bool overlayVisible{};
         bool depthInverted{};
@@ -469,7 +540,9 @@ namespace TheosRenderPipeline::Reflex2
 
         // Per-Present QPC cadence tracking (detects HFM burst boundaries vs paced providers).
         std::int64_t qpcFreq_{ 0 };
+        std::atomic<bool> providerAllowsBurst_{ true };
         BurstCadenceTracker cadence_{};
+        PacedMouseClock pacedClock_{};
         std::uint64_t totalNativePresents_{ 0 };
         std::uint32_t qpcBurstLogged_{ 0 };
         std::string qpcBurstLine_;

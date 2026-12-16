@@ -20,6 +20,7 @@ namespace TheosRenderPipeline::NeuralObjects
         std::atomic<std::uint64_t> firstPersonFrame{ UINT64_MAX };
         std::atomic<std::uint64_t> playerFrame{ UINT64_MAX };
         thread_local Group currentGroup{};
+        thread_local bool currentLighting{};
         NeuralRendering::ObjectCapture capture;
         std::array<bool,4> loggedGroups{};
         std::atomic<const char*> status{"Object capture is unavailable on this Skyrim version"};
@@ -86,6 +87,7 @@ namespace TheosRenderPipeline::NeuralObjects
         void Pass(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest, std::uint32_t flags)
         {
             const auto previous = currentGroup;
+            const bool prevLighting = currentLighting;
             const bool on = enabled.load(std::memory_order_relaxed);
             const bool wantWarp = warpFirstPerson.load(std::memory_order_relaxed) || warpThirdPerson.load(std::memory_order_relaxed);
             const auto shaderType = (pass && pass->shader) ? pass->shader->shaderType.get() : RE::BSShader::Type::None;
@@ -101,6 +103,7 @@ namespace TheosRenderPipeline::NeuralObjects
                 classified = Group::World;
             }
             currentGroup = classified;
+            currentLighting = lighting;
             if (on) {
                 counters.passes.fetch_add(1, std::memory_order_relaxed);
                 if (eligible) {
@@ -110,6 +113,7 @@ namespace TheosRenderPipeline::NeuralObjects
             }
             original(pass, technique, alphaTest, flags);
             currentGroup = previous;
+            currentLighting = prevLighting;
         }
     }
     void Install()
@@ -202,9 +206,13 @@ namespace TheosRenderPipeline::NeuralObjects
         const bool allowAlphaToCoverage =
             (currentGroup == Group::FirstPerson && warpFirstPerson.load(std::memory_order_relaxed)) ||
             (currentGroup == Group::Player && warpThirdPerson.load(std::memory_order_relaxed));
+        // Capture alpha-blended BSLightingShaderProperty hair/fur outer shells into
+        // unused group slots 5/6 when NR Object Controls are off (avoids big Effect auras).
+        const bool allowBlended = allowAlphaToCoverage && currentLighting &&
+            !nrRequested.load(std::memory_order_relaxed);
         const auto hr = capture.Record(context, currentGroup, host->PresentCount(), active,
             reinterpret_cast<ID3D11Resource*>(targets[0].texture), reinterpret_cast<ID3D11Resource*>(targets[7].texture),
-            draw, allowAlphaToCoverage);
+            draw, allowAlphaToCoverage, allowBlended);
         if (hr == S_OK) { counters.captured.fetch_add(1, std::memory_order_relaxed); }
         else if (hr == S_FALSE) {
             const auto skip = static_cast<std::size_t>(capture.LastSkip());

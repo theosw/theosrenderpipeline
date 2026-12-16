@@ -60,6 +60,8 @@ namespace TheosRenderPipeline::Reflex2
         bool reprojectDepthFromSource{ false };
         DirectX::XMFLOAT4X4 depthSourceWorldToView{};
         DirectX::XMFLOAT4X4 depthSourceViewToClip{};
+        // Optional monotonic snapshot sequence (reuses cached NoWarpMask across all flips of a batch).
+        std::uint64_t snapshotSeq{ 0 };
         // Optional depth-based 1st-person no-warp mask (unioned with 1P object mask) and dilation margin.
         float noWarpDistance{};
         int maskMarginPx{ 3 };
@@ -194,6 +196,12 @@ namespace TheosRenderPipeline::Reflex2
         Microsoft::WRL::ComPtr<ID3D12Resource> maskTex_;
         UINT maskWidth_{};
         UINT maskHeight_{};
+        std::uint64_t maskCacheSeq_{ 0 };
+        std::uint32_t maskCacheGroup_{ 0 };
+        int maskCacheMargin_{ -1 };
+        float maskCacheThreshold_{ -1.0f };
+        bool maskCacheUsedObjects_{ false };
+        ID3D12Resource* maskCacheDepth_{ nullptr };
         std::array<Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>, kWarpSlots> maskHeaps_;
         std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kWarpSlots> maskCBs_;
         std::array<void*, kWarpSlots> maskCBMapped_{};

@@ -114,10 +114,10 @@ namespace
         CSimpleIniA ini;
         ini.SetUnicode();
         const Settings defaults = LoadSettings(ini);
-        CHECK(defaults.maxLeadMs == 0);
-        CHECK(defaults.thirdPersonLeadMs == 20);
+        CHECK(defaults.maxLeadMs == 20);
+        CHECK(defaults.thirdPersonLeadMs == 10);
         CHECK(std::abs(defaults.noWarpDistance - 85.0f) < 1e-4f);
-        CHECK(defaults.jitHfmWarp == true);
+        CHECK(defaults.jitHfmWarp == false);
 
         Settings orig{};
         orig.enabled = true;
@@ -128,7 +128,7 @@ namespace
         orig.useMatrixBuffer = true;
         orig.edgeBlend = true;
         orig.fillEdgesAndHoles = false;
-        orig.jitHfmWarp = false;
+        orig.jitHfmWarp = true;
         orig.inputDelayMs = 12;
         orig.maxLeadMs = 28;
         orig.thirdPersonLeadMs = 11;
@@ -151,7 +151,7 @@ namespace
         CHECK(loaded.useMatrixBuffer == true);
         CHECK(loaded.edgeBlend == true);
         CHECK(loaded.fillEdgesAndHoles == false);
-        CHECK(loaded.jitHfmWarp == false);
+        CHECK(loaded.jitHfmWarp == true);
         CHECK(loaded.inputDelayMs == 12);
         CHECK(loaded.maxLeadMs == 28);
         CHECK(loaded.thirdPersonLeadMs == 11);
@@ -1276,6 +1276,259 @@ namespace
         const auto rExit = dlssg.Observe(t, kFreq);
         CHECK(!rExit.inBurstMode);
         CHECK(dlssg.smoothedBurstQpc == 0);
+
+        // 4. XeFG with allowBurstMode=false NEVER enters burst mode even on a 2.17 ms flip.
+        BurstCadenceTracker xefgFast;
+        const double xefgFastDts[] = { 0.0, 7.13, 7.89, 9.34, 2.17, 6.99, 7.87, 8.30, 2.92 };
+        t = msToQpc(9000.0);
+        for (std::size_t i = 0; i < std::size(xefgFastDts); ++i) {
+            t += msToQpc(xefgFastDts[i]);
+            const auto r = xefgFast.Observe(t, kFreq, false);
+            CHECK(!r.inBurstMode);
+            if (i > 0) { CHECK(!r.burstStart); }
+        }
+
+        // 5. DLSS-G 1-flip burst slip (21.31 ms gap -> 21.97 ms gap -> 0.76 ms intra-burst)
+        //    must still emit burstStart=true on the 21.97 ms gap so k resets to 0.
+        BurstCadenceTracker dlssgSlip;
+        t = msToQpc(12000.0);
+        (void)dlssgSlip.Observe(t, kFreq, true);
+        t += msToQpc(0.5); (void)dlssgSlip.Observe(t, kFreq, true);
+        t += msToQpc(21.31);
+        const auto rGap1 = dlssgSlip.Observe(t, kFreq, true);
+        CHECK(rGap1.burstStart && rGap1.inBurstMode);
+        t += msToQpc(21.97);
+        const auto rGap2 = dlssgSlip.Observe(t, kFreq, true);
+        CHECK(rGap2.burstStart);
+        t += msToQpc(0.76);
+        const auto rRecover = dlssgSlip.Observe(t, kFreq, true);
+        CHECK(!rRecover.burstStart && rRecover.inBurstMode);
+    }
+
+    // Verifies PacedMouseClock smooths uneven XeFG Flip Metering CPU submit intervals
+    // (2.17 - 9.34 ms) into uniform scanout-paced mouse timestamps strictly <= nowQpc.
+    void TestPacedMouseClock()
+    {
+        constexpr std::int64_t kFreq = 10'000'000;
+        const auto msToQpc = [](double ms) -> std::int64_t {
+            return static_cast<std::int64_t>(std::llround(ms * 10'000.0));
+        };
+        PacedMouseClock clock;
+        // Real logged XeFG x4 Flip Metering CPU submit spacings (ms).
+        const double dts[] = {
+            0.0, 7.13, 7.89, 9.34, 2.17, 6.99, 7.87, 8.30, 2.92,
+            6.86, 6.62, 7.60, 3.51, 6.80, 7.65, 7.28, 3.59
+        };
+        std::int64_t t = msToQpc(2000.0);
+        std::int64_t prevClk = 0;
+        double minStepMs = 1e9;
+        double maxStepMs = 0.0;
+        for (std::size_t i = 0; i < std::size(dts); ++i) {
+            t += msToQpc(dts[i]);
+            const std::int64_t clk = clock.Advance(t, kFreq);
+            CHECK(clk <= t); // Never extrapolate into the future.
+            if (i >= 5) {
+                const double stepMs = static_cast<double>(clk - prevClk) * 1000.0 / static_cast<double>(kFreq);
+                minStepMs = (std::min)(minStepMs, stepMs);
+                maxStepMs = (std::max)(maxStepMs, stepMs);
+            }
+            prevClk = clk;
+        }
+        // Raw submit jitter was 7.17 ms (2.17 - 9.34 ms); PLL step spread must be tiny (< 1.5 ms).
+        CHECK(minStepMs > 4.5 && maxStepMs < 8.0);
+        CHECK((maxStepMs - minStepMs) < 1.5);
+    }
+
+    // Verifies blended hair object group (TargetGroup + 4 = 6) masks visible outer hair
+    // in front of background while ignoring occluded entries behind scene depth, and
+    // verifies snapshotSeq mask caching reuses the mask cleanly on subsequent flips.
+    void TestBlendedHairMaskAndCacheReuse()
+    {
+        ComPtr<IDXGIFactory4> factory;
+        if (FAILED(::CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) { return; }
+        ComPtr<IDXGIAdapter> warpAdapter;
+        if (FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warpAdapter)))) { return; }
+        ComPtr<ID3D12Device> device;
+        if (FAILED(::D3D12CreateDevice(warpAdapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device)))) { return; }
+
+        D3D12_COMMAND_QUEUE_DESC qd{};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        ComPtr<ID3D12CommandQueue> queue;
+        CHECK(SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))));
+        ComPtr<ID3D12CommandAllocator> alloc;
+        CHECK(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))));
+        ComPtr<ID3D12GraphicsCommandList> list;
+        CHECK(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list))));
+        ComPtr<ID3D12Fence> fence;
+        CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
+        HANDLE fenceEvent = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+        constexpr UINT kW = 128, kH = 128;
+        auto createTex = [&](DXGI_FORMAT fmt, ComPtr<ID3D12Resource>& out) {
+            D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
+            D3D12_RESOURCE_DESC rd{};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            rd.Width = kW; rd.Height = kH; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+            rd.Format = fmt; rd.SampleDesc.Count = 1;
+            return SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&out)));
+        };
+        auto uploadTex = [&](ID3D12Resource* dst, const void* srcData, UINT bpp, ComPtr<ID3D12Resource>& staging) {
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+            UINT rows{}; UINT64 rowBytes{}, totalBytes{};
+            const auto desc = dst->GetDesc();
+            device->GetCopyableFootprints(&desc, 0, 1, 0, &fp, &rows, &rowBytes, &totalBytes);
+            D3D12_HEAP_PROPERTIES up{ D3D12_HEAP_TYPE_UPLOAD };
+            D3D12_RESOURCE_DESC bd{};
+            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = totalBytes; bd.Height = 1;
+            bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            CHECK(SUCCEEDED(device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd,
+                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&staging))));
+            void* mapped = nullptr; D3D12_RANGE r{ 0, 0 };
+            CHECK(SUCCEEDED(staging->Map(0, &r, &mapped)));
+            for (UINT y = 0; y < rows; ++y) {
+                std::memcpy(static_cast<std::uint8_t*>(mapped) + fp.Offset + static_cast<std::size_t>(y) * fp.Footprint.RowPitch,
+                    static_cast<const std::uint8_t*>(srcData) + static_cast<std::size_t>(y) * kW * bpp, kW * bpp);
+            }
+            staging->Unmap(0, nullptr);
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition = { dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST };
+            list->ResourceBarrier(1, &b);
+            D3D12_TEXTURE_COPY_LOCATION dloc{ dst, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+            D3D12_TEXTURE_COPY_LOCATION sloc{ staging.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, fp };
+            list->CopyTextureRegion(&dloc, 0, 0, 0, &sloc, nullptr);
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            list->ResourceBarrier(1, &b);
+        };
+
+        auto packObj = [](float z, std::uint32_t grp) -> float {
+            std::uint32_t bits = 0;
+            std::memcpy(&bits, &z, sizeof(bits));
+            bits = (bits & ~7u) | (grp & 7u);
+            float out = 0.0f;
+            std::memcpy(&out, &bits, sizeof(out));
+            return out;
+        };
+
+        ComPtr<ID3D12Resource> hudless, depth, objects, dest;
+        CHECK(createTex(DXGI_FORMAT_R8G8B8A8_UNORM, hudless));
+        CHECK(createTex(DXGI_FORMAT_R32_FLOAT, depth));
+        CHECK(createTex(DXGI_FORMAT_R32_FLOAT, objects));
+        CHECK(createTex(DXGI_FORMAT_R8G8B8A8_UNORM, dest));
+
+        std::vector<std::uint8_t> hudPixels(kW * kH * 4, 0);
+        for (UINT y = 0; y < kH; ++y) {
+            for (UINT x = 0; x < kW; ++x) {
+                const std::size_t idx = (static_cast<std::size_t>(y) * kW + x) * 4;
+                hudPixels[idx + 3] = 255;
+                if (x >= 62 && x <= 66) { hudPixels[idx + 0] = 255; }
+            }
+        }
+        // Standard non-inverted depth: smaller Z is closer.
+        std::vector<float> depthPixels(kW * kH, 0.99f);
+        std::vector<float> objPixels(kW * kH, 0.0f);
+        for (UINT y = 20; y <= 30; ++y) {
+            for (UINT x = 58; x <= 70; ++x) {
+                // Visible blended 3P hair (group 6 = Player+4) at z=0.50 in front of background 0.99.
+                objPixels[static_cast<std::size_t>(y) * kW + x] = packObj(0.50f, 6u);
+            }
+        }
+        for (UINT y = 70; y <= 80; ++y) {
+            for (UINT x = 58; x <= 70; ++x) {
+                // Occluded blended 3P entry at z=0.995 behind scene depth 0.90 -> must NOT mask!
+                depthPixels[static_cast<std::size_t>(y) * kW + x] = 0.90f;
+                objPixels[static_cast<std::size_t>(y) * kW + x] = packObj(0.995f, 6u);
+            }
+        }
+
+        ComPtr<ID3D12Resource> s1, s2, s3;
+        uploadTex(hudless.Get(), hudPixels.data(), 4, s1);
+        uploadTex(depth.Get(), depthPixels.data(), 4, s2);
+        uploadTex(objects.Get(), objPixels.data(), 4, s3);
+
+        const auto cam = MakeTestCamera(false, false);
+        const auto rendered = ReconstructCameraRelativeMatrices(cam);
+        const auto target = BuildRotatedCamera(cam, 5.0f * kDegToRad, 0.0f);
+
+        WarpInputs in{};
+        in.hudless = hudless.Get();
+        in.depth = depth.Get();
+        in.objects = objects.Get();
+        in.objectMaskGroup = 2u; // 3P player
+        in.destination = dest.Get();
+        in.depthInverted = false;
+        in.fillEdgesAndHoles = false;
+        in.snapshotSeq = 42;
+        in.noWarpDistance = 0.0f;
+        in.maskMarginPx = 0;
+        in.renderedCamera = cam;
+        in.renderedWorldToView = rendered.worldToView;
+        in.renderedViewToClip = rendered.viewToClip;
+        in.targetWorldToView = target.worldToView;
+        in.targetViewToClip = target.viewToClip;
+
+        LatewarpPass pass;
+        BackendMode used{};
+        CHECK(pass.Record(device.Get(), list.Get(), 0, BackendMode::BuiltinShader, in, &used) == S_OK);
+        // Second call with identical snapshotSeq=42 reuses cached maskTex_ without re-running mask pass.
+        CHECK(pass.Record(device.Get(), list.Get(), 1, BackendMode::BuiltinShader, in, &used) == S_OK);
+
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        UINT rows{}; UINT64 rowBytes{}, totalBytes{};
+        const auto dstDesc = dest->GetDesc();
+        device->GetCopyableFootprints(&dstDesc, 0, 1, 0, &fp, &rows, &rowBytes, &totalBytes);
+        D3D12_HEAP_PROPERTIES rbHeap{ D3D12_HEAP_TYPE_READBACK };
+        D3D12_RESOURCE_DESC rbDesc{};
+        rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rbDesc.Width = totalBytes; rbDesc.Height = 1;
+        rbDesc.DepthOrArraySize = 1; rbDesc.MipLevels = 1; rbDesc.SampleDesc.Count = 1; rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ComPtr<ID3D12Resource> readback;
+        CHECK(SUCCEEDED(device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))));
+        D3D12_RESOURCE_BARRIER toSrc{};
+        toSrc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toSrc.Transition = { dest.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE };
+        list->ResourceBarrier(1, &toSrc);
+        D3D12_TEXTURE_COPY_LOCATION srcLoc{ dest.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+        D3D12_TEXTURE_COPY_LOCATION dstLoc{ readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, fp };
+        list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+        CHECK(SUCCEEDED(list->Close()));
+
+        ID3D12CommandList* lists[] = { list.Get() };
+        queue->ExecuteCommandLists(1, lists);
+        CHECK(SUCCEEDED(queue->Signal(fence.Get(), 1)));
+        if (fence->GetCompletedValue() < 1) {
+            CHECK(SUCCEEDED(fence->SetEventOnCompletion(1, fenceEvent)));
+            ::WaitForSingleObject(fenceEvent, 10000);
+        }
+        ::CloseHandle(fenceEvent);
+
+        const std::uint8_t* mapped = nullptr;
+        D3D12_RANGE readRange{ 0, static_cast<SIZE_T>(totalBytes) };
+        CHECK(SUCCEEDED(readback->Map(0, &readRange, reinterpret_cast<void**>(const_cast<std::uint8_t**>(&mapped)))));
+        const auto pixelAt = [&](UINT x, UINT y) {
+            return mapped + fp.Offset + static_cast<std::size_t>(y) * fp.Footprint.RowPitch + static_cast<std::size_t>(x) * 4;
+        };
+
+        auto rowRedCentroid = [&](UINT y) {
+            double cx = 0.0, w = 0.0;
+            for (UINT x = 0; x < kW; ++x) {
+                const double r = pixelAt(x, y)[0];
+                cx += static_cast<double>(x) * r;
+                w += r;
+            }
+            return w > 200.0 ? (cx / w) : -1.0;
+        };
+
+        // Visible blended hair (y=25) must stay UNWARPED at x=64.
+        CHECK(std::abs(rowRedCentroid(25) - 64.0) < 0.5);
+        // Occluded blended entry (y=75) must WARP left with the world.
+        const double expectedShiftPx = 0.5 * kW * std::tan(5.0f * kDegToRad) * rendered.viewToClip._11;
+        CHECK(std::abs(rowRedCentroid(75) - (64.0 - expectedShiftPx)) < 1.5);
+
+        const D3D12_RANGE noWrite{ 0, 0 };
+        readback->Unmap(0, &noWrite);
+        pass.ResetAfterRetirement();
     }
 
     // Verifies UpdateShaderMatricesForSlot updates TargetToRendered and TargetToNext in the
@@ -1496,6 +1749,8 @@ int main()
     TestDonorMatrixLeadCapAndSteamVdf();
     TestVtableRehookNoCycle();
     TestBurstCadenceTracker();
+    TestPacedMouseClock();
+    TestBlendedHairMaskAndCacheReuse();
     TestJitDeferredShaderMatrixUpdate();
 
     if (gFailures) {

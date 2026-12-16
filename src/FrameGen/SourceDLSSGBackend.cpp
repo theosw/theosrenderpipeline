@@ -2612,6 +2612,10 @@ namespace TheosRenderPipeline::SourceDLSSG
 			fgParams.expectedMultiplier = (std::max)(1u, EffectiveMultiplier());
 			fgParams.source = FrameIndex() + 1;
 			fgParams.tagged = UsesANR() && anr_.Active();
+			fgParams.allowBurstMode = (provider_ == FrameGenerationProvider::NVIDIA);
+			fgParams.flipMeteringActive = (provider_ == FrameGenerationProvider::XeFG)
+				? (XeFGFlipMetering() && (xefg_.PacingStats().flags & XeFGPacing::Metered) != 0)
+				: (provider_ == FrameGenerationProvider::NVIDIA);
 			fgParams.inFirstPerson = inFirstPerson;
 			fgParams.overlayVisible = overlayVisible || !lookingEnabled;
 			fgParams.depthInverted = frameConstants_.depthInverted == sl::eTrue;

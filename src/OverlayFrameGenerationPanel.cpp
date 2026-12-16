@@ -519,7 +519,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                 SettingRow(TR("Max lead (1P)"), nullptr, false, !r2.enabled, [&] {
                     const bool changed = ImGui::SliderInt("##r2MaxLead", &r2.maxLeadMs, 0, 60,
                         r2.maxLeadMs == 0 ? TR("Unlimited") : TR("%d ms"));
-                    DrawSettingsHelp(TR("Maximum mouse latency taken back per frame in 1st person (default Unlimited). Lower values shrink uncovered screen edges during fast turns."));
+                    DrawSettingsHelp(TR("Maximum mouse latency taken back per frame in 1st person (default 20 ms). Lower values shrink uncovered screen edges during fast turns."));
                     r2LiveChanged |= changed;
                     return changed;
                 });
@@ -535,7 +535,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                 SettingRow(TR("Max lead (3P)"), nullptr, false, !r2.enabled || !r2.allowThirdPerson, [&] {
                     const bool changed = ImGui::SliderInt("##r2ThirdPersonLead", &r2.thirdPersonLeadMs, 0, 40,
                         r2.thirdPersonLeadMs == 0 ? TR("Unlimited") : TR("%d ms"));
-                    DrawSettingsHelp(TR("Lead cap in 3rd person (default 20 ms) to balance snappy responsiveness with small orbit parallax around the player character."));
+                    DrawSettingsHelp(TR("Lead cap in 3rd person (default 10 ms) to balance snappy responsiveness with small orbit parallax around the player character."));
                     r2LiveChanged |= changed;
                     return changed;
                 });
@@ -552,7 +552,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                 if (ImGui::Checkbox(TR("Fill edges & holes from real frames"), &r2.fillEdgesAndHoles)) { r2LiveChanged = true; }
                 DrawSettingsHelp(TR("Reprojects real frames and a rolling unoccluded background cache to fill uncovered screen edges and disocclusion holes behind weapons or the 3rd-person player."));
                 if (ImGui::Checkbox(TR("Just-in-time HFM warp"), &r2.jitHfmWarp)) { r2LiveChanged = true; }
-                DrawSettingsHelp(TR("Gates queued RTX 50 Hardware Flip Metering burst frames on a GPU fence and updates their warp matrices with live mouse input right before display scanout."));
+                DrawSettingsHelp(TR("Experimental (off by default): gates queued RTX 50 Hardware Flip Metering burst frames on a GPU fence. Can add queue stalls on DLSS-G."));
                 if (ImGui::SliderInt(TR("Mask margin"), &r2.maskMarginPx, 0, 8, TR("%d px"))) { r2LiveChanged = true; }
                 DrawSettingsHelp(TR("Expands the held 1st-person weapon and 3rd-person player mask in render pixels (default 3 px) to catch DLSS edges, hair, and weapon glows."));
                 if (ImGui::Checkbox(TR("Smooth uncovered edges"), &r2.edgeBlend)) { r2LiveChanged = true; }
