@@ -2,8 +2,11 @@
 #include "D3D12Helpers.h"
 #include <PCH.h>
 
+#include <d3dcompiler.h>
+
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <mutex>
 #include <unordered_map>
 
@@ -13,6 +16,83 @@ namespace TheosRenderPipeline::Reflex2
     {
         using Microsoft::WRL::ComPtr;
         using D3D12Helpers::BarrierBatch;
+
+        struct alignas(16) CleanHudlessCB
+        {
+            std::uint32_t width{};
+            std::uint32_t height{};
+            std::uint32_t pad0{};
+            std::uint32_t pad1{};
+        };
+        constexpr UINT kCleanCBAlignedSize = (sizeof(CleanHudlessCB) + 255u) & ~255u;
+
+        // Un-composites premultiplied HUD out of the DLSS-G/XeFG/ANR backbuffer so
+        // Latewarp.HudlessColor contains clean world pixels (preventing HUD elements
+        // from smearing into neighboring world pixels when warping).
+        constexpr char kCleanHudlessShader[] = R"(
+cbuffer CleanConstants : register(b0)
+{
+    uint Width;
+    uint Height;
+    uint Pad0;
+    uint Pad1;
+};
+
+Texture2D<float4> BackbufferTex : register(t0);
+Texture2D<float4> UITex : register(t1);
+RWTexture2D<float4> CleanOut : register(u0);
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= Width || id.y >= Height) return;
+
+    const float4 bb = BackbufferTex.Load(int3(id.xy, 0));
+    const float4 ui = UITex.Load(int3(id.xy, 0));
+    const float a = saturate(ui.a);
+
+    if (a <= 0.005) {
+        CleanOut[id.xy] = bb;
+        return;
+    }
+
+    if (a < 0.85) {
+        const float3 world = saturate((bb.rgb - ui.rgb) / max(1.0 - a, 0.15));
+        CleanOut[id.xy] = float4(world, 1.0);
+        return;
+    }
+
+    static const int2 dirs[8] = {
+        int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1),
+        int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1)
+    };
+    const int2 maxCoord = int2(int(Width) - 1, int(Height) - 1);
+    float3 sumColor = float3(0.0, 0.0, 0.0);
+    float sumWeight = 0.0;
+
+    [unroll]
+    for (int d = 0; d < 8; ++d) {
+        for (int step = 2; step <= 24; step += 2) {
+            const int2 p = clamp(int2(id.xy) + dirs[d] * step, int2(0, 0), maxCoord);
+            const float4 nui = UITex.Load(int3(p, 0));
+            const float na = saturate(nui.a);
+            if (na < 0.5) {
+                const float4 nbb = BackbufferTex.Load(int3(p, 0));
+                const float3 nworld = (na > 0.005)
+                    ? saturate((nbb.rgb - nui.rgb) / max(1.0 - na, 0.5))
+                    : nbb.rgb;
+                const float w = 1.0 / float(step);
+                sumColor += nworld * w;
+                sumWeight += w;
+                break;
+            }
+        }
+    }
+
+    const float3 filled = (sumWeight > 0.0) ? (sumColor / sumWeight) : bb.rgb;
+    CleanOut[id.xy] = float4(filled, 1.0);
+}
+)";
 
         // ---- Passive USER32!GetRawInputData / GetRawInputBuffer observer ------------------------
         using FnGetRawInputData = UINT(WINAPI*)(HRAWINPUT, UINT, LPVOID, PUINT, UINT);
@@ -306,6 +386,9 @@ namespace TheosRenderPipeline::Reflex2
         probe_ = probe;
         logDir_ = logDir;
         pass_.ConfigureRuntime(probe, logDir);
+        batchFifo_.clear();
+        activeBatchSlot_ = -1;
+        flipInBatch_ = 0;
         nextSnapshotSeq_ = 0;
         loggedFirstActive_ = false;
         loggedFirstFailure_ = false;
@@ -354,23 +437,162 @@ namespace TheosRenderPipeline::Reflex2
         return S_OK;
     }
 
-    HRESULT PostFgPresentHook::EnsureBackbufferCopy(ID3D12Device* device, UINT width, UINT height, DXGI_FORMAT format)
+    HRESULT PostFgPresentHook::EnsureBackbufferTargets(ID3D12Device* device, UINT width, UINT height, DXGI_FORMAT format)
     {
         const DXGI_FORMAT typed = TypedColorFormat(format);
-        if (backbufferCopy_ && copyWidth_ == width && copyHeight_ == height && copyFormat_ == typed) {
+        if (backbufferCopy_ && cleanHudless_ && copyWidth_ == width && copyHeight_ == height && copyFormat_ == typed) {
             return S_OK;
         }
         WaitForFenceValue(fenceValue_);
         backbufferCopy_.Reset();
+        cleanHudless_.Reset();
         copyWidth_ = 0;
         copyHeight_ = 0;
         copyFormat_ = DXGI_FORMAT_UNKNOWN;
-        const HRESULT hr = D3D12Helpers::CreateDefaultTexture2D(
+        HRESULT hr = D3D12Helpers::CreateDefaultTexture2D(
             device, width, height, typed, D3D12_RESOURCE_FLAG_NONE, &backbufferCopy_);
         if (FAILED(hr)) { return hr; }
+        hr = D3D12Helpers::CreateDefaultTexture2D(
+            device, width, height, typed, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &cleanHudless_);
+        if (FAILED(hr)) { backbufferCopy_.Reset(); return hr; }
         copyWidth_ = width;
         copyHeight_ = height;
         copyFormat_ = typed;
+        return S_OK;
+    }
+
+    HRESULT PostFgPresentHook::EnsureCleanHudlessPipeline(ID3D12Device* device)
+    {
+        if (cleanRoot_ && cleanPso_) { return S_OK; }
+
+        ComPtr<ID3DBlob> csBlob;
+        ComPtr<ID3DBlob> errBlob;
+        HRESULT hr = ::D3DCompile(kCleanHudlessShader, std::strlen(kCleanHudlessShader),
+            "TRP_Reflex2CleanHudless.hlsl", nullptr, nullptr, "main", "cs_5_0",
+            D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &csBlob, &errBlob);
+        if (FAILED(hr)) { return hr; }
+
+        D3D12_DESCRIPTOR_RANGE srvRange{};
+        srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        srvRange.NumDescriptors = 2; // t0..t1
+        srvRange.BaseShaderRegister = 0;
+
+        D3D12_DESCRIPTOR_RANGE uavRange{};
+        uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        uavRange.NumDescriptors = 1; // u0
+        uavRange.BaseShaderRegister = 0;
+
+        std::array<D3D12_ROOT_PARAMETER, 3> params{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        params[0].Descriptor.ShaderRegister = 0;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable = { 1, &srvRange };
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[2].DescriptorTable = { 1, &uavRange };
+        params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+        rsDesc.NumParameters = static_cast<UINT>(params.size());
+        rsDesc.pParameters = params.data();
+
+        ComPtr<ID3DBlob> sigBlob;
+        hr = ::D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errBlob);
+        if (FAILED(hr)) { return hr; }
+        hr = device->CreateRootSignature(0, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(),
+            IID_PPV_ARGS(&cleanRoot_));
+        if (FAILED(hr)) { return hr; }
+
+        D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+        psoDesc.pRootSignature = cleanRoot_.Get();
+        psoDesc.CS = { csBlob->GetBufferPointer(), csBlob->GetBufferSize() };
+        hr = device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&cleanPso_));
+        if (FAILED(hr)) { cleanRoot_.Reset(); return hr; }
+
+        for (std::size_t i = 0; i < kCommandRingSlots; ++i) {
+            D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
+            heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            heapDesc.NumDescriptors = 3; // 2 SRVs + 1 UAV
+            heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+            hr = device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&cleanHeaps_[i]));
+            if (FAILED(hr)) { return hr; }
+
+            D3D12_HEAP_PROPERTIES uploadHeap{};
+            uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+            D3D12_RESOURCE_DESC cbDesc{};
+            cbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            cbDesc.Width = kCleanCBAlignedSize;
+            cbDesc.Height = 1;
+            cbDesc.DepthOrArraySize = 1;
+            cbDesc.MipLevels = 1;
+            cbDesc.SampleDesc.Count = 1;
+            cbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            hr = device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &cbDesc,
+                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&cleanCBs_[i]));
+            if (FAILED(hr)) { return hr; }
+            D3D12_RANGE readRange{ 0, 0 };
+            hr = cleanCBs_[i]->Map(0, &readRange, &cleanCBMapped_[i]);
+            if (FAILED(hr)) { return hr; }
+        }
+        return S_OK;
+    }
+
+    HRESULT PostFgPresentHook::RecordCleanHudless(ID3D12Device* device, ID3D12GraphicsCommandList* list,
+        std::size_t slot, ID3D12Resource* backbufferCopy, ID3D12Resource* uiTex, UINT width, UINT height)
+    {
+        if (!backbufferCopy || !uiTex || !cleanHudless_) { return E_INVALIDARG; }
+        HRESULT hr = EnsureCleanHudlessPipeline(device);
+        if (FAILED(hr)) { return hr; }
+
+        CleanHudlessCB cb{};
+        cb.width = width;
+        cb.height = height;
+        std::memcpy(cleanCBMapped_[slot], &cb, sizeof(cb));
+
+        const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        const auto cpuBase = cleanHeaps_[slot]->GetCPUDescriptorHandleForHeapStart();
+        const auto gpuBase = cleanHeaps_[slot]->GetGPUDescriptorHandleForHeapStart();
+        const auto cpuAt = [&](UINT idx) { return D3D12_CPU_DESCRIPTOR_HANDLE{ cpuBase.ptr + static_cast<SIZE_T>(idx) * stride }; };
+        const auto gpuAt = [&](UINT idx) { return D3D12_GPU_DESCRIPTOR_HANDLE{ gpuBase.ptr + static_cast<UINT64>(idx) * stride }; };
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Texture2D.MipLevels = 1;
+        srv.Format = copyFormat_;
+        device->CreateShaderResourceView(backbufferCopy, &srv, cpuAt(0));
+        srv.Format = TypedColorFormat(uiTex->GetDesc().Format);
+        device->CreateShaderResourceView(uiTex, &srv, cpuAt(1));
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+        uav.Format = copyFormat_;
+        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        device->CreateUnorderedAccessView(cleanHudless_.Get(), nullptr, &uav, cpuAt(2));
+
+        BarrierBatch enter(list);
+        enter.Add(backbufferCopy, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        enter.Add(uiTex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        enter.Add(cleanHudless_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        enter.Flush();
+
+        ID3D12DescriptorHeap* heaps[] = { cleanHeaps_[slot].Get() };
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetComputeRootSignature(cleanRoot_.Get());
+        list->SetPipelineState(cleanPso_.Get());
+        list->SetComputeRootConstantBufferView(0, cleanCBs_[slot]->GetGPUVirtualAddress());
+        list->SetComputeRootDescriptorTable(1, gpuAt(0));
+        list->SetComputeRootDescriptorTable(2, gpuAt(2));
+        list->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
+
+        BarrierBatch exit(list);
+        exit.Add(backbufferCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        exit.Add(uiTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        exit.Add(cleanHudless_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        exit.Flush();
+
         return S_OK;
     }
 
@@ -416,27 +638,30 @@ namespace TheosRenderPipeline::Reflex2
         std::scoped_lock lock(mutex_);
         if (!activeChain_.load(std::memory_order_acquire)) { return -1; }
 
-        // Keep the newest GPU-completed slot intact so the async pacer thread always has a ready slot.
-        int newestCompleted = -1;
-        std::uint64_t bestSeq = 0;
-        for (std::size_t i = 0; i < kSnapshotSlots; ++i) {
-            const auto& s = snapshots_[i];
-            if (!s.valid) { continue; }
-            const bool done = !s.readyFence ||
-                (s.readyFence->GetCompletedValue() != UINT64_MAX &&
-                 s.readyFence->GetCompletedValue() >= s.readyFenceValue);
-            if (done && s.seq > bestSeq) {
-                bestSeq = s.seq;
-                newestCompleted = static_cast<int>(i);
-            }
+        if (resetFifoPending_.exchange(false, std::memory_order_acq_rel)) {
+            batchFifo_.clear();
+            activeBatchSlot_ = -1;
+            flipInBatch_ = 0;
         }
 
-        // Pick a slot that is not the newest completed slot and has retired from both queues.
+        // Keep FIFO bounded (if consumer was stalled/occluded, drop oldest queued batches).
+        while (batchFifo_.size() >= 3) {
+            batchFifo_.pop_front();
+        }
+
+        auto slotInUse = [&](int idx) {
+            if (idx == activeBatchSlot_) { return true; }
+            for (int q : batchFifo_) {
+                if (q == idx) { return true; }
+            }
+            return false;
+        };
+
         int chosen = -1;
         const UINT64 presentCompleted = fence_ ? fence_->GetCompletedValue() : UINT64_MAX;
         for (std::size_t attempt = 0; attempt < kSnapshotSlots; ++attempt) {
             const std::size_t candidate = (recordCursor_ + attempt) % kSnapshotSlots;
-            if (static_cast<int>(candidate) == newestCompleted) { continue; }
+            if (slotInUse(static_cast<int>(candidate))) { continue; }
             const auto& s = snapshots_[candidate];
             if (s.lastReadFenceValue != 0 && presentCompleted != UINT64_MAX &&
                 presentCompleted < s.lastReadFenceValue) {
@@ -497,13 +722,18 @@ namespace TheosRenderPipeline::Reflex2
         s.readyFenceValue = readyFenceValue;
         s.seq = ++nextSnapshotSeq_;
         s.valid = true;
+        batchFifo_.push_back(snapshotSlot);
         warpArmed_.store(true, std::memory_order_release);
     }
 
     void PostFgPresentHook::Drain()
     {
         warpArmed_.store(false, std::memory_order_release);
+        resetFifoPending_.store(true, std::memory_order_release);
         std::scoped_lock lock(mutex_);
+        batchFifo_.clear();
+        activeBatchSlot_ = -1;
+        flipInBatch_ = 0;
         for (auto& s : snapshots_) { s.valid = false; }
         WaitForFenceValue(fenceValue_);
     }
@@ -515,6 +745,9 @@ namespace TheosRenderPipeline::Reflex2
         std::scoped_lock lock(mutex_);
         WaitForFenceValue(fenceValue_);
         pass_.ResetAfterRetirement();
+        batchFifo_.clear();
+        activeBatchSlot_ = -1;
+        flipInBatch_ = 0;
         for (auto& s : snapshots_) {
             s.depth.Reset();
             s.ui.Reset();
@@ -525,8 +758,20 @@ namespace TheosRenderPipeline::Reflex2
         }
         nextSnapshotSeq_ = 0;
         backbufferCopy_.Reset();
+        cleanHudless_.Reset();
         copyWidth_ = copyHeight_ = 0;
         copyFormat_ = DXGI_FORMAT_UNKNOWN;
+        const D3D12_RANGE emptyRange{ 0, 0 };
+        for (std::size_t i = 0; i < cleanCBs_.size(); ++i) {
+            if (cleanCBs_[i] && cleanCBMapped_[i]) {
+                cleanCBs_[i]->Unmap(0, &emptyRange);
+                cleanCBMapped_[i] = nullptr;
+            }
+            cleanCBs_[i].Reset();
+            cleanHeaps_[i].Reset();
+        }
+        cleanPso_.Reset();
+        cleanRoot_.Reset();
         list_.Reset();
         for (auto& a : allocators_) { a.Reset(); }
         fence_.Reset();
@@ -588,24 +833,47 @@ namespace TheosRenderPipeline::Reflex2
             return;
         }
 
-        // Pick the newest snapshot whose GPU copies have ALREADY completed on the GPU.
-        // This guarantees zero queue->Wait() calls and makes GPU fence deadlocks impossible.
-        int bestIdx = -1;
-        std::uint64_t bestSeq = 0;
-        for (std::size_t i = 0; i < kSnapshotSlots; ++i) {
-            const auto& s = snapshots_[i];
-            if (!s.valid || !s.depth) { continue; }
-            if (s.readyFence) {
-                const UINT64 done = s.readyFence->GetCompletedValue();
-                if (done == UINT64_MAX || done < s.readyFenceValue) { continue; }
+        // Pop the next GPU-completed batch from the FIFO when starting a new batch.
+        if (activeBatchSlot_ < 0) {
+            if (batchFifo_.empty()) { return; }
+            const int candidate = batchFifo_.front();
+            const auto& cs = snapshots_[static_cast<std::size_t>(candidate)];
+            if (!cs.valid || !cs.depth) {
+                batchFifo_.pop_front();
+                return;
             }
-            if (s.seq > bestSeq) {
-                bestSeq = s.seq;
-                bestIdx = static_cast<int>(i);
+            if (cs.readyFence) {
+                const UINT64 done = cs.readyFence->GetCompletedValue();
+                if (done == UINT64_MAX || done < cs.readyFenceValue) {
+                    return; // Not completed on GPU yet — never queue->Wait!
+                }
             }
+            batchFifo_.pop_front();
+            activeBatchSlot_ = candidate;
+            flipInBatch_ = 0;
         }
-        if (bestIdx < 0) { return; }
-        auto& snap = snapshots_[static_cast<std::size_t>(bestIdx)];
+
+        auto& snap = snapshots_[static_cast<std::size_t>(activeBatchSlot_)];
+        if (!snap.valid || !snap.depth) {
+            activeBatchSlot_ = -1;
+            flipInBatch_ = 0;
+            return;
+        }
+
+        const unsigned k = flipInBatch_++;
+        const unsigned mult = (std::max)(1u, snap.params.expectedMultiplier);
+        const bool isGenerated = (mult > 1u && k + 1u < mult);
+        const float remainingFrac = isGenerated
+            ? (1.0f - static_cast<float>(k + 1u) / static_cast<float>(mult))
+            : 0.0f;
+        const float phase = 1.0f - remainingFrac;
+
+        // Always retire the active batch on its final (real) flip, even if zero-angle
+        // bypass skips GPU work, so the FIFO stays 1:1 locked to physical display flips.
+        if (k + 1u >= mult) {
+            activeBatchSlot_ = -1;
+            flipInBatch_ = 0;
+        }
 
         const auto counts = RawMouseInput::Get().Snapshot();
         const std::int64_t lateDx = snap.params.overlayVisible ? 0 : (counts.totalX - snap.params.polledX);
@@ -613,8 +881,16 @@ namespace TheosRenderPipeline::Reflex2
 
         const auto& settings = snap.params.settings;
         const auto& cal = snap.params.calibration;
-        float totalYaw = static_cast<float>(lateDx) * cal.radPerCountX * settings.strength;
-        float totalPitch = static_cast<float>(lateDy) * cal.radPerCountY * settings.strength;
+        const float fgLagYaw = snap.params.prevCameraValid ? (snap.params.frameDeltaYawRad * remainingFrac) : 0.0f;
+        const float fgLagPitch = snap.params.prevCameraValid ? (snap.params.frameDeltaPitchRad * remainingFrac) : 0.0f;
+        const float lateYaw = static_cast<float>(lateDx) * cal.radPerCountX;
+        const float latePitch = static_cast<float>(lateDy) * cal.radPerCountY;
+
+        // Zero-sawtooth formula:
+        //   displayed = pic(phase) + (cur - pic(phase)) + lateMouse(now - polled_cur)
+        //             = cur + lateMouse(now - polled_cur) = exact live hand aim on every flip!
+        float totalYaw = (fgLagYaw + lateYaw) * settings.strength;
+        float totalPitch = (fgLagPitch + latePitch) * settings.strength;
         if (!std::isfinite(totalYaw)) { totalYaw = 0.0f; }
         if (!std::isfinite(totalPitch)) { totalPitch = 0.0f; }
 
@@ -638,8 +914,11 @@ namespace TheosRenderPipeline::Reflex2
             return;
         }
 
-        const auto renderedCam = ReconstructCameraRelativeMatrices(snap.params.curCamera);
-        const auto targetCam = BuildRotatedCamera(snap.params.curCamera, totalYaw, totalPitch);
+        const sl::Constants renderedConst = (isGenerated && snap.params.prevCameraValid)
+            ? InterpolateCameraConstants(snap.params.prevCamera, snap.params.curCamera, phase)
+            : snap.params.curCamera;
+        const auto renderedCam = ReconstructCameraRelativeMatrices(renderedConst);
+        const auto targetCam = BuildRotatedCamera(renderedConst, totalYaw, totalPitch);
         if (!renderedCam.valid || !targetCam.valid) {
             ++telemetry_.skippedPresents;
             return;
@@ -663,7 +942,7 @@ namespace TheosRenderPipeline::Reflex2
         if (!width || !height) { return; }
 
         if (FAILED(EnsureCommandRing(device_.Get())) ||
-            FAILED(EnsureBackbufferCopy(device_.Get(), width, height, dstDesc.Format))) {
+            FAILED(EnsureBackbufferTargets(device_.Get(), width, height, dstDesc.Format))) {
             ++telemetry_.skippedPresents;
             return;
         }
@@ -707,11 +986,17 @@ namespace TheosRenderPipeline::Reflex2
             }
         }
 
-        // Always source both Backbuffer and HudlessColor from backbufferCopy_ (the exact
-        // frame being flipped) so delta-blend never mixes pixels across different frames.
+        // Un-composite HUD out of backbufferCopy_ into cleanHudless_ so warped world
+        // pixels adjacent to HUD elements never drag baked HUD colors sideways.
+        ID3D12Resource* hudlessForWarp = backbufferCopy_.Get();
+        if (uiTex && SUCCEEDED(RecordCleanHudless(device_.Get(), list_.Get(), slot,
+                backbufferCopy_.Get(), uiTex, width, height))) {
+            hudlessForWarp = cleanHudless_.Get();
+        }
+
         WarpInputs inputs{};
         inputs.backbuffer = backbufferCopy_.Get();
-        inputs.hudless = backbufferCopy_.Get();
+        inputs.hudless = hudlessForWarp;
         inputs.ui = uiTex;
         inputs.depth = snap.depth.Get();
         inputs.destination = backbuffer.Get();
@@ -767,9 +1052,10 @@ namespace TheosRenderPipeline::Reflex2
 
         if (!loggedFirstActive_) {
             loggedFirstActive_ = true;
-            logger::info("[Reflex2] post-FG Frame Warp active: backend={} {}x{} ui={} mult=x{} matrixBuffer={} maskDist={:.0f}",
-                BackendModeName(usedBackend), width, height, uiTex != nullptr, snap.params.expectedMultiplier,
-                settings.useMatrixBuffer, inputs.noWarpDistance);
+            logger::info("[Reflex2] post-FG Frame Warp active: backend={} {}x{} ui={} cleanHudless={} mult=x{} matrixBuffer={} maskDist={:.0f}",
+                BackendModeName(usedBackend), width, height, uiTex != nullptr,
+                hudlessForWarp == cleanHudless_.Get(), mult,
+                inputs.useMatrixBuffer, inputs.noWarpDistance);
         }
     }
 }

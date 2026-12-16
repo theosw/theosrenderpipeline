@@ -275,6 +275,21 @@ namespace
                 CHECK(MeasureCameraRotation(cam, midC, midYaw, midPitch));
                 CHECK(std::abs(midYaw - 1.5f * kDegToRad) < 1e-3f);
                 CHECK(std::abs(midPitch - (-1.0f * kDegToRad)) < 1e-3f);
+
+                // Pitched camera (looking up 35 deg): MeasureCameraRotation recovers exact world-Z yaw.
+                const auto pitchedMat = BuildRotatedCamera(cam, 0.0f, 35.0f * kDegToRad);
+                sl::Constants pitchedC = cam;
+                pitchedC.cameraRight = { pitchedMat.worldToView._11, pitchedMat.worldToView._21, pitchedMat.worldToView._31 };
+                pitchedC.cameraUp = { pitchedMat.worldToView._12, pitchedMat.worldToView._22, pitchedMat.worldToView._32 };
+                pitchedC.cameraFwd = { dir * pitchedMat.worldToView._13, dir * pitchedMat.worldToView._23, dir * pitchedMat.worldToView._33 };
+                const auto pitchedYawMat = BuildRotatedCamera(pitchedC, 4.0f * kDegToRad, 0.0f);
+                sl::Constants pitchedYawC = pitchedC;
+                pitchedYawC.cameraRight = { pitchedYawMat.worldToView._11, pitchedYawMat.worldToView._21, pitchedYawMat.worldToView._31 };
+                pitchedYawC.cameraUp = { pitchedYawMat.worldToView._12, pitchedYawMat.worldToView._22, pitchedYawMat.worldToView._32 };
+                pitchedYawC.cameraFwd = { dir * pitchedYawMat.worldToView._13, dir * pitchedYawMat.worldToView._23, dir * pitchedYawMat.worldToView._33 };
+                float pitchedMeasYaw{}, pitchedMeasPitch{};
+                CHECK(MeasureCameraRotation(pitchedC, pitchedYawC, pitchedMeasYaw, pitchedMeasPitch));
+                CHECK(std::abs(pitchedMeasYaw - 4.0f * kDegToRad) < 2e-3f);
             }
         }
     }

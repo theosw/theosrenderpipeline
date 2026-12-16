@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -65,6 +66,10 @@ namespace TheosRenderPipeline::Reflex2
         Settings settings{};
         SensitivityCalibrator::Snapshot calibration{};
         sl::Constants curCamera{};
+        sl::Constants prevCamera{};
+        bool prevCameraValid{};
+        float frameDeltaYawRad{};
+        float frameDeltaPitchRad{};
         std::int64_t polledX{};
         std::int64_t polledY{};
         unsigned expectedMultiplier{ 1 };
@@ -92,9 +97,11 @@ namespace TheosRenderPipeline::Reflex2
 
     // Intercepts Present / Present1 on the real DXGI swapchain underneath DLSS-G,
     // XeFG, or ANR so every generated frame and every real frame is warped to the
-    // latest raw mouse orientation right before display flip, using private
-    // GPU-completed depth/UI snapshots (never calling queue->Wait, never stalling
-    // Streamline's async pacer thread).
+    // latest raw mouse orientation right before display flip:
+    //   - Uses a lock-free GPU-completed FIFO batch queue (zero queue->Wait deadlocks,
+    //     exact per-flip phase cancellation for zero sawtooth/double-counting).
+    //   - Un-composites baked HUD out of the flipped backbuffer into a clean HUD-less
+    //     texture before Latewarp so neighboring world pixels never smear HUD elements.
     class PostFgPresentHook final
     {
     public:
@@ -112,13 +119,16 @@ namespace TheosRenderPipeline::Reflex2
         int RecordFrameSnapshot(ID3D12Device* device, ID3D12GraphicsCommandList* list,
             const PostFgFrameParams& params);
 
-        // Publishes the recorded snapshot slot once the caller's command list has been
-        // submitted with (readyFence, readyFenceValue). OnBeforeNativePresent only
-        // consumes a slot after readyFence->GetCompletedValue() >= readyFenceValue.
+        // Publishes the recorded snapshot slot into the FIFO once the caller's command
+        // list has been submitted with (readyFence, readyFenceValue).
         void PublishFrameSnapshot(int snapshotSlot, ID3D12Fence* readyFence, UINT64 readyFenceValue);
 
         // Lock-free pause for upcoming presents (safe to call on Alt-Tab / menu open).
-        void Pause() noexcept { warpArmed_.store(false, std::memory_order_release); }
+        void Pause() noexcept
+        {
+            warpArmed_.store(false, std::memory_order_release);
+            resetFifoPending_.store(true, std::memory_order_release);
+        }
 
         // Drains all in-flight post-FG warp GPU work (must be called in Quiesce / Resize).
         void Drain();
@@ -141,13 +151,17 @@ namespace TheosRenderPipeline::Reflex2
 
         void OnBeforeNativePresent(IDXGISwapChain* chain, UINT flags);
         HRESULT EnsureCommandRing(ID3D12Device* device);
-        HRESULT EnsureBackbufferCopy(ID3D12Device* device, UINT width, UINT height, DXGI_FORMAT format);
+        HRESULT EnsureBackbufferTargets(ID3D12Device* device, UINT width, UINT height, DXGI_FORMAT format);
+        HRESULT EnsureCleanHudlessPipeline(ID3D12Device* device);
+        HRESULT RecordCleanHudless(ID3D12Device* device, ID3D12GraphicsCommandList* list,
+            std::size_t slot, ID3D12Resource* backbufferCopy, ID3D12Resource* uiTex,
+            UINT width, UINT height);
         HRESULT EnsureSnapshotTextures(ID3D12Device* device, std::size_t idx,
             ID3D12Resource* depth, ID3D12Resource* ui);
         void WaitForFenceValue(UINT64 target);
 
         static constexpr std::size_t kCommandRingSlots = LatewarpPass::kWarpSlots; // 8 slots (handles up to x6 FG)
-        static constexpr std::size_t kSnapshotSlots = 4;
+        static constexpr std::size_t kSnapshotSlots = 6;
 
         struct SnapshotSlot
         {
@@ -164,6 +178,7 @@ namespace TheosRenderPipeline::Reflex2
 
         std::atomic<IDXGISwapChain*> activeChain_{ nullptr };
         std::atomic<bool> warpArmed_{ false };
+        std::atomic<bool> resetFifoPending_{ false };
 
         mutable std::mutex mutex_;
         Microsoft::WRL::ComPtr<ID3D12Device> device_;
@@ -177,15 +192,26 @@ namespace TheosRenderPipeline::Reflex2
         std::size_t slotCursor_{ 0 };
 
         Microsoft::WRL::ComPtr<ID3D12Resource> backbufferCopy_;
+        Microsoft::WRL::ComPtr<ID3D12Resource> cleanHudless_;
         UINT copyWidth_{};
         UINT copyHeight_{};
         DXGI_FORMAT copyFormat_{ DXGI_FORMAT_UNKNOWN };
+
+        // HUD un-composite compute pass (removes baked HUD from backbufferCopy_ before Latewarp).
+        Microsoft::WRL::ComPtr<ID3D12RootSignature> cleanRoot_;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> cleanPso_;
+        std::array<Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>, kCommandRingSlots> cleanHeaps_;
+        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kCommandRingSlots> cleanCBs_;
+        std::array<void*, kCommandRingSlots> cleanCBMapped_{};
 
         LatewarpPass pass_;
         RuntimeProbeResult probe_{};
         std::filesystem::path logDir_;
 
         std::array<SnapshotSlot, kSnapshotSlots> snapshots_{};
+        std::deque<int> batchFifo_;
+        int activeBatchSlot_{ -1 };
+        unsigned flipInBatch_{ 0 };
         std::uint64_t nextSnapshotSeq_{ 0 };
         std::size_t recordCursor_{ 0 };
         bool loggedFirstActive_{ false };

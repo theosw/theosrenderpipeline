@@ -234,8 +234,10 @@ namespace TheosRenderPipeline::Reflex2
         }
         const float dotRight = XMVectorGetX(XMVector3Dot(cFwd, pRight));
         const float dotUp = XMVectorGetX(XMVector3Dot(cFwd, pUp));
-        // Account for cos(pitch) foreshortening of yaw when pitched up or down.
-        const float yaw = std::atan2(dotRight, dotFwd);
+        // Account for cos(pitch) foreshortening of world-Z yaw when pitched up or down,
+        // matching BuildRotatedCamera's world-Z yaw rotation axis.
+        const float cosPitch = (std::max)(std::sqrt((std::max)(0.0f, 1.0f - prev.cameraFwd.z * prev.cameraFwd.z)), 0.25f);
+        const float yaw = std::atan2(dotRight, dotFwd) / cosPitch;
         const float pitch = std::atan2(dotUp, dotFwd);
         if (!std::isfinite(yaw) || !std::isfinite(pitch)) {
             return false;

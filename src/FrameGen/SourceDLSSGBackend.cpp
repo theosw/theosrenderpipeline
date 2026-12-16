@@ -2500,6 +2500,16 @@ namespace TheosRenderPipeline::SourceDLSSG
 				fgParams.calibration = reflex2Calibrator_.State();
 			}
 			fgParams.curCamera = frameConstants_;
+			fgParams.prevCamera = reflex2FramePrevCamera_;
+			fgParams.prevCameraValid = reflex2FramePrevCameraValid_;
+			if (fgParams.prevCameraValid) {
+				if (!Reflex2::MeasureCameraRotation(fgParams.prevCamera, fgParams.curCamera,
+						fgParams.frameDeltaYawRad, fgParams.frameDeltaPitchRad)) {
+					fgParams.prevCameraValid = false;
+					fgParams.frameDeltaYawRad = 0.0f;
+					fgParams.frameDeltaPitchRad = 0.0f;
+				}
+			}
 			fgParams.polledX = reflex2FramePolledX_;
 			fgParams.polledY = reflex2FramePolledY_;
 			fgParams.expectedMultiplier = (std::max)(1u, EffectiveMultiplier());
