@@ -6,6 +6,8 @@ namespace TheosRenderPipeline::NeuralObjects
 {
     void Install();
     void Configure(bool enabled);
+    void ConfigureWarp(bool enabled);
+    bool CurrentFirstPerson();
     bool Active();
     void ResetAfterRetirement();
     void RecordDraw(ID3D11DeviceContext* context, const std::function<void()>& draw);

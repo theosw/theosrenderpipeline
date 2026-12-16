@@ -1,6 +1,7 @@
 #include "AnrAsyncPresenter.h"
 
 #include "AnrAsyncStats.h"
+#include "Reflex2Output.h"
 #include "AnrCompanionTransport.h"
 #include "AnrD3D12Primitives.h"
 #include "AnrDisplayWindow.h"
@@ -267,7 +268,7 @@ namespace TheosRenderPipeline::ANR
         };
 
         HRESULT PresentImage(ID3D12Resource* source, const Packet& packet, DisplayWindow::Kind kind,
-            PresentFlipRequest* flipReq = nullptr, UINT64* outCopyFence = nullptr)
+            Reflex2::OutputTag output, PresentFlipRequest* flipReq = nullptr, UINT64* outCopyFence = nullptr)
         {
             PollCopyCompletions();
             auto* target = Buffer(chain->GetCurrentBackBufferIndex());
@@ -306,6 +307,7 @@ namespace TheosRenderPipeline::ANR
             {
                 std::scoped_lock lock(presentMutex);
                 if (flipReq) { flipReq->anchor = Clock::now(); }
+                const Reflex2::ScopedOutput tag(output);
                 hr = chain->Present1(packet.sync, packet.flags, &params);
             }
             const auto end = Clock::now();
@@ -606,7 +608,8 @@ namespace TheosRenderPipeline::ANR
                 }
                 const bool real = i + 1 == count;
                 hr = PresentImage(real ? batch.inputs[0] : batch.outputs[i], packet,
-                    real ? DisplayWindow::Real : DisplayWindow::Generated, flipArg,
+                    real ? DisplayWindow::Real : DisplayWindow::Generated,
+                    { packet.frame.frameId, i, count, staleEpoch || flushDrop }, flipArg,
                     real ? nullptr : &outHeldRetire);
                 if (FAILED(hr)) { return hr; }
                 if (i == 0) {

@@ -26,6 +26,58 @@ namespace TheosRenderPipeline::Reflex2
         bool valid{};
     };
 
+    // Camera-basis boom arm (pivot -> camera eye) for 3rd-person orbit warping.
+    // When valid, turning the camera orbits its eye position around the player pivot
+    // so the player character stays anchored on screen instead of snapping back.
+    struct OrbitArm
+    {
+        float right{};
+        float fwd{};
+        float up{};
+        bool valid{};
+    };
+
+    inline OrbitArm ComputeOrbitArmLocal(const sl::Constants& c, const sl::float3& pivotWorld,
+        float minDist = 15.0f, float maxDist = 1500.0f) noexcept
+    {
+        using namespace DirectX;
+        OrbitArm out{};
+        if (!std::isfinite(pivotWorld.x) || !std::isfinite(pivotWorld.y) || !std::isfinite(pivotWorld.z) ||
+            !std::isfinite(c.cameraPos.x) || !std::isfinite(c.cameraPos.y) || !std::isfinite(c.cameraPos.z) ||
+            !std::isfinite(c.cameraRight.x) || !std::isfinite(c.cameraUp.x) || !std::isfinite(c.cameraFwd.x)) {
+            return out;
+        }
+        const XMVECTOR arm = XMVectorSet(
+            c.cameraPos.x - pivotWorld.x,
+            c.cameraPos.y - pivotWorld.y,
+            c.cameraPos.z - pivotWorld.z,
+            0.0f);
+        const float dist = XMVectorGetX(XMVector3Length(arm));
+        if (!std::isfinite(dist) || dist < minDist || dist > maxDist) {
+            return out;
+        }
+        const XMVECTOR r = XMVector3Normalize(XMVectorSet(c.cameraRight.x, c.cameraRight.y, c.cameraRight.z, 0.0f));
+        const XMVECTOR f = XMVector3Normalize(XMVectorSet(c.cameraFwd.x, c.cameraFwd.y, c.cameraFwd.z, 0.0f));
+        const XMVECTOR u = XMVector3Normalize(XMVectorSet(c.cameraUp.x, c.cameraUp.y, c.cameraUp.z, 0.0f));
+        out.right = XMVectorGetX(XMVector3Dot(arm, r));
+        out.fwd = XMVectorGetX(XMVector3Dot(arm, f));
+        out.up = XMVectorGetX(XMVector3Dot(arm, u));
+        out.valid = std::isfinite(out.right) && std::isfinite(out.fwd) && std::isfinite(out.up);
+        return out;
+    }
+
+    inline OrbitArm InterpolateOrbitArm(const OrbitArm& prev, const OrbitArm& cur, float phase) noexcept
+    {
+        if (!prev.valid || !cur.valid) { return cur; }
+        const float t = std::clamp(std::isfinite(phase) ? phase : 1.0f, 0.0f, 1.0f);
+        return OrbitArm{
+            prev.right + (cur.right - prev.right) * t,
+            prev.fwd + (cur.fwd - prev.fwd) * t,
+            prev.up + (cur.up - prev.up) * t,
+            true
+        };
+    }
+
     namespace detail
     {
         inline bool IsFiniteMatrix(const DirectX::XMFLOAT4X4& m) noexcept
@@ -56,18 +108,23 @@ namespace TheosRenderPipeline::Reflex2
         }
 
         inline DirectX::XMFLOAT4X4 PackCameraRelativeView(
-            DirectX::FXMVECTOR right, DirectX::FXMVECTOR up, DirectX::FXMVECTOR fwd, float zDirection) noexcept
+            DirectX::FXMVECTOR right, DirectX::FXMVECTOR up, DirectX::FXMVECTOR fwd, float zDirection,
+            DirectX::FXMVECTOR eyeDelta = DirectX::XMVectorZero()) noexcept
         {
             using namespace DirectX;
+            const XMVECTOR zAxis = XMVectorScale(fwd, zDirection);
             XMFLOAT3 r{}, u{}, f{};
             XMStoreFloat3(&r, right);
             XMStoreFloat3(&u, up);
-            XMStoreFloat3(&f, XMVectorScale(fwd, zDirection));
+            XMStoreFloat3(&f, zAxis);
             DirectX::XMFLOAT4X4 m{};
             m._11 = r.x; m._12 = u.x; m._13 = f.x; m._14 = 0.0f;
             m._21 = r.y; m._22 = u.y; m._23 = f.y; m._24 = 0.0f;
             m._31 = r.z; m._32 = u.z; m._33 = f.z; m._34 = 0.0f;
-            m._41 = 0.0f; m._42 = 0.0f; m._43 = 0.0f; m._44 = 1.0f;
+            m._41 = -XMVectorGetX(XMVector3Dot(eyeDelta, right));
+            m._42 = -XMVectorGetX(XMVector3Dot(eyeDelta, up));
+            m._43 = -XMVectorGetX(XMVector3Dot(eyeDelta, zAxis));
+            m._44 = 1.0f;
             return m;
         }
     }
@@ -104,7 +161,10 @@ namespace TheosRenderPipeline::Reflex2
     // Builds a camera-relative target view matrix rotated by (deltaYawRad, deltaPitchRad):
     //   +deltaYawRad   turns the camera RIGHT around world-Z (zero roll drift, consistent at all pitch angles).
     //   +deltaPitchRad tilts the camera UP around the new local right axis.
-    inline CameraMatrices BuildRotatedCamera(const sl::Constants& c, float deltaYawRad, float deltaPitchRad) noexcept
+    // When `orbitArm.valid` is true (3rd person), orbits the eye position around the pivot
+    // so the player character remains anchored on screen instead of snapping back on real frames.
+    inline CameraMatrices BuildRotatedCamera(const sl::Constants& c, float deltaYawRad, float deltaPitchRad,
+        const OrbitArm& orbitArm = {}) noexcept
     {
         using namespace DirectX;
         CameraMatrices out = ReconstructCameraRelativeMatrices(c);
@@ -116,9 +176,12 @@ namespace TheosRenderPipeline::Reflex2
             return out;
         }
         const float direction = out.viewToClip._34 > 0.0f ? 1.0f : -1.0f;
-        XMVECTOR right = XMVector3Normalize(XMVectorSet(c.cameraRight.x, c.cameraRight.y, c.cameraRight.z, 0.0f));
-        XMVECTOR up = XMVector3Normalize(XMVectorSet(c.cameraUp.x, c.cameraUp.y, c.cameraUp.z, 0.0f));
-        XMVECTOR fwd = XMVector3Normalize(XMVectorSet(c.cameraFwd.x, c.cameraFwd.y, c.cameraFwd.z, 0.0f));
+        const XMVECTOR origRight = XMVector3Normalize(XMVectorSet(c.cameraRight.x, c.cameraRight.y, c.cameraRight.z, 0.0f));
+        const XMVECTOR origUp = XMVector3Normalize(XMVectorSet(c.cameraUp.x, c.cameraUp.y, c.cameraUp.z, 0.0f));
+        const XMVECTOR origFwd = XMVector3Normalize(XMVectorSet(c.cameraFwd.x, c.cameraFwd.y, c.cameraFwd.z, 0.0f));
+        XMVECTOR right = origRight;
+        XMVECTOR up = origUp;
+        XMVECTOR fwd = origFwd;
 
         // 1. Yaw consistently around world-Z (aligned in sign with cross(fwd, right) so handedness
         //    is invariant, matching MeasureCameraRotation's world-Z heading decomposition).
@@ -151,7 +214,18 @@ namespace TheosRenderPipeline::Reflex2
             XMVectorSubtract(up, XMVectorScale(fwd, XMVectorGetX(XMVector3Dot(up, fwd)))),
             XMVectorScale(right, XMVectorGetX(XMVector3Dot(up, right)))));
 
-        out.worldToView = detail::PackCameraRelativeView(right, up, fwd, direction);
+        XMVECTOR eyeDelta = XMVectorZero();
+        if (orbitArm.valid) {
+            const XMVECTOR armOld = XMVectorAdd(
+                XMVectorAdd(XMVectorScale(origRight, orbitArm.right), XMVectorScale(origFwd, orbitArm.fwd)),
+                XMVectorScale(origUp, orbitArm.up));
+            const XMVECTOR armNew = XMVectorAdd(
+                XMVectorAdd(XMVectorScale(right, orbitArm.right), XMVectorScale(fwd, orbitArm.fwd)),
+                XMVectorScale(up, orbitArm.up));
+            eyeDelta = XMVectorSubtract(armNew, armOld);
+        }
+
+        out.worldToView = detail::PackCameraRelativeView(right, up, fwd, direction, eyeDelta);
         out.valid = detail::IsFiniteMatrix(out.worldToView);
         return out;
     }
@@ -512,7 +586,16 @@ namespace TheosRenderPipeline::Reflex2
             std::uint64_t rawPackets{};
             std::uint64_t gamePolls{};
             std::int64_t lastPacketQpc{};
+            std::int64_t polledQpc{};
         };
+
+        struct TimedSample
+        {
+            std::int64_t qpc{};
+            std::int64_t totalX{};
+            std::int64_t totalY{};
+        };
+        static constexpr std::size_t kMouseHistory = 512;
 
         static RawMouseInput& Get()
         {
@@ -582,6 +665,8 @@ namespace TheosRenderPipeline::Reflex2
                 counts_.totalY += dy;
                 ++counts_.rawPackets;
                 counts_.lastPacketQpc = qpc.QuadPart;
+                history_[historyWrite_ % kMouseHistory] = TimedSample{ qpc.QuadPart, counts_.totalX, counts_.totalY };
+                ++historyWrite_;
             });
             active_.store(true, std::memory_order_release);
         }
@@ -594,10 +679,15 @@ namespace TheosRenderPipeline::Reflex2
         // Called from Skyrim's BSInputDeviceManager event sink whenever Skyrim polls input.
         void OnGameInputPoll() noexcept
         {
+            LARGE_INTEGER qpc{};
+            ::QueryPerformanceCounter(&qpc);
             WriteSpin([&] {
                 counts_.polledX = counts_.totalX;
                 counts_.polledY = counts_.totalY;
+                counts_.polledQpc = qpc.QuadPart;
                 ++counts_.gamePolls;
+                history_[historyWrite_ % kMouseHistory] = TimedSample{ qpc.QuadPart, counts_.totalX, counts_.totalY };
+                ++historyWrite_;
             });
         }
 
@@ -611,6 +701,76 @@ namespace TheosRenderPipeline::Reflex2
                 std::atomic_thread_fence(std::memory_order_acquire);
                 if (seq_.load(std::memory_order_relaxed) == s1) { return out; }
             }
+        }
+
+        // Returns the cumulative (totalX, totalY) at `max(targetQpc, minQpc)` from the
+        // lock-free timestamped mouse history (used to stagger burst-submitted HFM FG frames
+        // along the true 1000 Hz mouse trajectory instead of collapsing them all to `now`).
+        bool SampleAtQpc(std::int64_t targetQpc, std::int64_t minQpc,
+            std::int64_t& outX, std::int64_t& outY) const noexcept
+        {
+            const std::int64_t aimQpc = (targetQpc > minQpc) ? targetQpc : minQpc;
+            for (int tries = 0; tries < 8; ++tries) {
+                const auto s1 = seq_.load(std::memory_order_acquire);
+                if (s1 & 1u) { continue; }
+                const std::uint64_t count = historyWrite_;
+                const std::int64_t latestX = counts_.totalX;
+                const std::int64_t latestY = counts_.totalY;
+                if (count == 0) {
+                    outX = latestX;
+                    outY = latestY;
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    if (seq_.load(std::memory_order_relaxed) == s1) { return false; }
+                    continue;
+                }
+                const std::size_t available = static_cast<std::size_t>((std::min<std::uint64_t>)(count, kMouseHistory));
+                std::int64_t foundX = latestX;
+                std::int64_t foundY = latestY;
+                bool matched = false;
+                for (std::size_t back = 0; back < available; ++back) {
+                    const auto& s = history_[(count - 1 - back) % kMouseHistory];
+                    foundX = s.totalX;
+                    foundY = s.totalY;
+                    if (s.qpc <= aimQpc) {
+                        matched = true;
+                        break;
+                    }
+                }
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (seq_.load(std::memory_order_relaxed) == s1) {
+                    outX = foundX;
+                    outY = foundY;
+                    return matched;
+                }
+            }
+            const auto snap = Snapshot();
+            outX = snap.totalX;
+            outY = snap.totalY;
+            return false;
+        }
+
+        // Pure helper for unit testing timestamped history lookup without hardware QPC.
+        static void RecordTestSample(std::array<TimedSample, kMouseHistory>& ring, std::uint64_t& write,
+            std::int64_t qpc, std::int64_t totalX, std::int64_t totalY) noexcept
+        {
+            ring[write % kMouseHistory] = TimedSample{ qpc, totalX, totalY };
+            ++write;
+        }
+
+        static bool QueryRingAtQpc(const std::array<TimedSample, kMouseHistory>& ring, std::uint64_t write,
+            std::int64_t targetQpc, std::int64_t minQpc,
+            std::int64_t& outX, std::int64_t& outY) noexcept
+        {
+            if (write == 0) { outX = 0; outY = 0; return false; }
+            const std::int64_t aimQpc = (targetQpc > minQpc) ? targetQpc : minQpc;
+            const std::size_t available = static_cast<std::size_t>((std::min<std::uint64_t>)(write, kMouseHistory));
+            for (std::size_t back = 0; back < available; ++back) {
+                const auto& s = ring[(write - 1 - back) % kMouseHistory];
+                outX = s.totalX;
+                outY = s.totalY;
+                if (s.qpc <= aimQpc) { return true; }
+            }
+            return false;
         }
 
         bool Active() const noexcept { return active_.load(std::memory_order_acquire); }
@@ -733,6 +893,8 @@ namespace TheosRenderPipeline::Reflex2
         std::atomic<bool> writeLock_{ false };
         std::atomic<std::uint64_t> seq_{ 0 };
         Counts counts_{};
+        std::array<TimedSample, kMouseHistory> history_{};
+        std::uint64_t historyWrite_{ 0 };
         std::atomic<HRAWINPUT> lastHandle_{ nullptr };
     };
 }

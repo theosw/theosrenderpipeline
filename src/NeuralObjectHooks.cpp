@@ -16,7 +16,8 @@ namespace TheosRenderPipeline::NeuralObjects
         // It is a static draw helper, despite the member declaration in CommonLib.
         using DrawPass = void(*)(RE::BSRenderPass*, std::uint32_t, bool, std::uint32_t);
         DrawPass original{};
-        std::atomic<bool> enabled{};
+        std::atomic<bool> enabled{}, nrRequested{}, warpRequested{};
+        std::atomic<std::uint64_t> firstPersonFrame{ UINT64_MAX };
         thread_local Group currentGroup{};
         NeuralRendering::ObjectCapture capture;
         std::array<bool,4> loggedGroups{};
@@ -69,7 +70,7 @@ namespace TheosRenderPipeline::NeuralObjects
                 if (!owner && node->userData) { owner = node->userData; }
                 node = node->parent;
             }
-            if (!owner) { return Group::World; }
+            if (!owner || !nrRequested.load(std::memory_order_relaxed)) { return Group::World; }
             if (owner == player) { return Group::Player; }
             RE::NiPointer<RE::TESObjectREFR> retainedOwner{owner};
             auto* actor = retainedOwner->As<RE::Actor>();
@@ -124,17 +125,33 @@ namespace TheosRenderPipeline::NeuralObjects
         status.store(original ? "Experimental opaque-object capture ready" : "Object capture hook unavailable; normal NR retained");
         declined.store(!original);
     }
-    void Configure(bool value)
+    static void UpdateCapture()
     {
+        const bool value = nrRequested.load(std::memory_order_relaxed) || warpRequested.load(std::memory_order_relaxed);
         // Settings are applied outside the game's scene-draw scope. Leave the
         // engine entry point untouched until this feature is explicitly enabled.
         if (value && !original) { Install(); }
         enabled.store(value && original, std::memory_order_relaxed);
     }
+    void Configure(bool value)
+    {
+        nrRequested.store(value, std::memory_order_relaxed);
+        UpdateCapture();
+    }
+    void ConfigureWarp(bool value)
+    {
+        if (warpRequested.exchange(value, std::memory_order_relaxed) != value) { UpdateCapture(); }
+    }
+    bool CurrentFirstPerson()
+    {
+        return warpRequested.load(std::memory_order_relaxed) && enabled.load(std::memory_order_relaxed) &&
+            firstPersonFrame.load(std::memory_order_relaxed) == NvidiaHost::GetSingleton()->PresentCount();
+    }
     bool Active() { return enabled.load(std::memory_order_relaxed); }
     void ResetAfterRetirement()
     {
         capture.Reset(); loggedGroups = {};
+        firstPersonFrame.store(UINT64_MAX, std::memory_order_relaxed);
     }
     void RecordDraw(ID3D11DeviceContext* context, const std::function<void()>& draw)
     {
@@ -142,7 +159,8 @@ namespace TheosRenderPipeline::NeuralObjects
         auto* host = NvidiaHost::GetSingleton();
         counters.draws.fetch_add(1, std::memory_order_relaxed);
         Summarize(host->PresentCount());
-        if (currentGroup == Group::World) { return; }
+        if (currentGroup == Group::World || (currentGroup != Group::FirstPerson &&
+            !nrRequested.load(std::memory_order_relaxed))) { return; }
         counters.tagged.fetch_add(1, std::memory_order_relaxed);
         if (!host->UpscalerReady() || !host->SourceContext(context) || host->NativeUIPassActive()) {
             counters.hostSkipped.fetch_add(1, std::memory_order_relaxed); return;
@@ -166,6 +184,9 @@ namespace TheosRenderPipeline::NeuralObjects
                         viewport.Width, viewport.Height, viewport.TopLeftX, viewport.TopLeftY, capture.LastViewportCount());
                 }
             }
+        }
+        if (hr == S_OK && currentGroup == Group::FirstPerson) {
+            firstPersonFrame.store(host->PresentCount(), std::memory_order_relaxed);
         }
         const auto group = static_cast<unsigned>(currentGroup)-1;
         if (hr == S_OK && group < loggedGroups.size() && !loggedGroups[group]) {

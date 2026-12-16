@@ -2,6 +2,7 @@
 
 #include "Reflex2CameraPredictor.h"
 #include "Reflex2LatewarpPass.h"
+#include "Reflex2Output.h"
 #include "Reflex2RuntimeProbe.h"
 #include "Reflex2Settings.h"
 
@@ -70,17 +71,26 @@ namespace TheosRenderPipeline::Reflex2
         sl::Constants curCamera{};
         sl::Constants prevCamera{};
         bool prevCameraValid{};
+        OrbitArm prevOrbitArm{};
+        OrbitArm curOrbitArm{};
         std::int64_t prevPolledX{};
         std::int64_t prevPolledY{};
+        std::int64_t prevPolledQpc{};
         bool prevPolledValid{};
         std::int64_t polledX{};
         std::int64_t polledY{};
+        std::int64_t polledQpc{};
+        std::int64_t captureQpc{};
         unsigned expectedMultiplier{ 1 };
+        unsigned source{};
+        bool tagged{};
         bool inFirstPerson{};
         bool overlayVisible{};
         bool depthInverted{};
         ID3D12Resource* depth{};
         ID3D12Resource* ui{};
+        ID3D12Resource* clean{};   // Skyrim's clean HUD-less world scene (for SWAP_SOURCE)
+        ID3D12Resource* objects{}; // Exact 1st-person object classification texture
     };
 
     struct PostFgTelemetry
@@ -130,6 +140,7 @@ namespace TheosRenderPipeline::Reflex2
         {
             warpArmed_.store(false, std::memory_order_release);
             resetFifoPending_.store(true, std::memory_order_release);
+            telActiveLast_.store(false, std::memory_order_release);
         }
 
         // Returns true if all in-flight post-FG GPU work retired cleanly.
@@ -157,9 +168,9 @@ namespace TheosRenderPipeline::Reflex2
         HRESULT EnsureCleanHudlessPipeline(ID3D12Device* device);
         HRESULT RecordCleanHudless(ID3D12Device* device, ID3D12GraphicsCommandList* list,
             std::size_t slot, ID3D12Resource* backbufferCopy, ID3D12Resource* uiTex,
-            UINT width, UINT height);
+            ID3D12Resource* cleanSceneTex, UINT width, UINT height);
         HRESULT EnsureSnapshotTextures(ID3D12Device* device, std::size_t idx,
-            ID3D12Resource* depth, ID3D12Resource* ui);
+            ID3D12Resource* depth, ID3D12Resource* ui, ID3D12Resource* clean, ID3D12Resource* objects);
         bool WaitForFenceValue(UINT64 target);
         void RetainUnretired(Microsoft::WRL::ComPtr<IUnknown> obj);
 
@@ -170,7 +181,11 @@ namespace TheosRenderPipeline::Reflex2
         {
             Microsoft::WRL::ComPtr<ID3D12Resource> depth;
             Microsoft::WRL::ComPtr<ID3D12Resource> ui;
+            Microsoft::WRL::ComPtr<ID3D12Resource> clean;
+            Microsoft::WRL::ComPtr<ID3D12Resource> objects;
             bool hasUI{};
+            bool hasClean{};
+            bool hasObjects{};
             PostFgFrameParams params{};
             Microsoft::WRL::ComPtr<ID3D12Fence> readyFence;
             UINT64 readyFenceValue{};
@@ -202,12 +217,13 @@ namespace TheosRenderPipeline::Reflex2
         mutable std::mutex statusMutex_;
         std::string telStatus_;
 
-        // Short-lived lock protecting only snapshot FIFO handoff between render and pacer threads.
+        // Short-lived lock protecting only snapshot handoff between render and pacer threads.
         std::mutex fifoMutex_;
         std::array<SnapshotSlot, kSnapshotSlots> snapshots_{};
         std::deque<int> batchFifo_;
         int activeBatchSlot_{ -1 };
         int lastCompletedSlot_{ -1 };
+        std::atomic<int> readingSlot_{ -1 };
         unsigned flipInBatch_{ 0 };
         std::uint64_t nextSnapshotSeq_{ 0 };
         std::size_t recordCursor_{ 0 };
@@ -243,9 +259,13 @@ namespace TheosRenderPipeline::Reflex2
         bool loggedFirstActive_{ false };
         bool loggedFirstFailure_{ false };
 
-        // Per-Present QPC cadence diagnostic (verifies hardware flip-metering spacing vs burst).
+        // Per-Present QPC cadence tracking (detects HFM burst boundaries & staggers mouse timestamps).
         std::int64_t qpcFreq_{ 0 };
         std::int64_t prevPresentQpc_{ 0 };
+        std::int64_t lastBurstStartQpc_{ 0 };
+        std::int64_t smoothedBurstQpc_{ 0 };
+        bool inBurstMode_{ false };
+        unsigned prevIntraBurstCount_{ 0 };
         std::uint64_t totalNativePresents_{ 0 };
         std::uint32_t qpcBurstLogged_{ 0 };
         std::string qpcBurstLine_;

@@ -44,10 +44,14 @@ namespace TheosRenderPipeline::Reflex2
             std::uint32_t height{};
             std::uint32_t depthInverted{};
             float depthThreshold{};
+            std::uint32_t useObjects{};
+            std::uint32_t band{};
+            std::uint32_t padding[2]{};
         };
         constexpr UINT kMaskCBAlignedSize = (sizeof(DepthMaskCB) + 255u) & ~255u;
 
-        // Converts raw hardware depth to an R8_UNORM NoWarpMask (1.0 = foreground/skip warp, 0.0 = warp).
+        // Converts either exact packed 1st-person object classification (when available) or
+        // raw hardware depth to an R8_UNORM NoWarpMask (1.0 = foreground/skip warp, 0.0 = warp).
         constexpr char kDepthMaskShader[] = R"(
 cbuffer MaskConstants : register(b0)
 {
@@ -55,15 +59,41 @@ cbuffer MaskConstants : register(b0)
     uint Height;
     uint DepthInverted;
     float DepthThreshold;
+    uint UseObjects;
+    uint Band;
 };
 
 Texture2D<float> DepthTex : register(t0);
+Texture2D<float> ObjectsTex : register(t1);
 RWTexture2D<float> MaskOut : register(u0);
+
+bool IsFirstPerson(int2 p)
+{
+    const uint packed = asuint(ObjectsTex.Load(int3(p, 0)));
+    const float z = asfloat(packed & ~7u);
+    const float d = DepthTex.Load(int3(p, 0));
+    return (packed & 7u) == 1 && isfinite(z) && isfinite(d) &&
+        abs(z - d) <= max(0.00000024, abs(d) * 0.000002);
+}
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= Width || id.y >= Height) return;
+    if (UseObjects != 0) {
+        const int2 p = int2(id.xy);
+        bool fixedPixel = IsFirstPerson(p);
+        if (!fixedPixel && Band != 0) {
+            const int2 maxC = int2(int(Width) - 1, int(Height) - 1);
+            fixedPixel =
+                IsFirstPerson(clamp(p + int2(1, 0), int2(0, 0), maxC)) ||
+                IsFirstPerson(clamp(p - int2(1, 0), int2(0, 0), maxC)) ||
+                IsFirstPerson(clamp(p + int2(0, 1), int2(0, 0), maxC)) ||
+                IsFirstPerson(clamp(p - int2(0, 1), int2(0, 0), maxC));
+        }
+        MaskOut[id.xy] = fixedPixel ? 1.0 : 0.0;
+        return;
+    }
     const float d = DepthTex.Load(int3(id.xy, 0));
     const bool isNear = (DepthInverted != 0) ? (d > DepthThreshold) : (d < DepthThreshold);
     MaskOut[id.xy] = isNear ? 1.0 : 0.0;
@@ -81,13 +111,14 @@ void main(uint3 id : SV_DispatchThreadID)
             std::uint32_t premultipliedUI{};
             std::uint32_t hasNoWarpMask{};
             std::uint32_t hasBackbuffer{};
+            std::uint32_t edgeBlend{};
+            std::uint32_t finishNgx{};
+            std::uint32_t padding[2]{};
         };
         constexpr UINT kBuiltinCBAlignedSize = (sizeof(BuiltinWarpCB) + 255u) & ~255u;
 
-        // Depth-aware camera reprojection compute shader with premultiplied UI composition
-        // and optional Backbuffer delta-blend (matching nvngx_latewarp.dll post-FG HUD preservation).
-        // Uses row_major matrix multiplication matching DirectXMath:
-        //   renderedClip = float4(targetNdc.x, targetNdc.y, depth, 1.0) * TargetToRendered
+        // Depth-aware camera reprojection compute shader + post-NGX finish pass
+        // (edge feathering + HUD-laid-on-last premultiplied UI composite).
         constexpr char kBuiltinWarpShader[] = R"(
 cbuffer WarpConstants : register(b0)
 {
@@ -100,6 +131,8 @@ cbuffer WarpConstants : register(b0)
     uint PremultipliedUI;
     uint HasNoWarpMask;
     uint HasBackbuffer;
+    uint EdgeBlend;
+    uint FinishNgx;
 };
 
 Texture2D<float4> HudlessTex : register(t0);
@@ -109,6 +142,17 @@ Texture2D<float> NoWarpMaskTex : register(t3);
 Texture2D<float4> BackbufferTex : register(t4);
 RWTexture2D<float4> OutputTex : register(u0);
 SamplerState LinearClamp : register(s0);
+
+// Feather only the newly uncovered screen border; narrows to zero at rest.
+float EdgeWeight(float2 uv, float2 src)
+{
+    const float2 extent = float2(OutputWidth, OutputHeight);
+    const float2 margin = min(src, 1.0 - src) * extent;
+    const float2 shift = abs(src - uv) * extent;
+    const float2 ramp = clamp(shift * 0.5, 1.0, 32.0);
+    const float2 blend = lerp(float2(1.0, 1.0), smoothstep(0.0, ramp, margin), saturate(shift));
+    return min(blend.x, blend.y);
+}
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -120,6 +164,34 @@ void main(uint3 id : SV_DispatchThreadID)
         int2(uv * float2(DepthWidth, DepthHeight)),
         int2(0, 0),
         int2(int(DepthWidth) - 1, int(DepthHeight) - 1));
+
+    if (FinishNgx != 0) {
+        // HudlessTex holds NVIDIA's warped pure HUD-free world; BackbufferTex holds the
+        // unwarped HUD-free world for edge feathering; UITex is laid on crisp last.
+        float4 color = HudlessTex.Load(int3(id.xy, 0));
+        if (EdgeBlend != 0) {
+            const float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+            const float4 clip = mul(float4(ndc, 0.5, 1.0), TargetToRendered);
+            const float2 src = clip.xy / max(clip.w, 1e-5) * float2(0.5, -0.5) + 0.5;
+            const float weight = (clip.w > 1e-5) ? EdgeWeight(uv, src) : 0.0;
+            if (weight < 1.0) {
+                const float4 unwarped = BackbufferTex.Load(int3(id.xy, 0));
+                color.rgb = lerp(unwarped.rgb, color.rgb, weight);
+            }
+        }
+        if (HasUI != 0) {
+            const float4 ui = UITex.Load(int3(id.xy, 0));
+            const float a = saturate(ui.a);
+            if (PremultipliedUI != 0) {
+                color.rgb = color.rgb * (1.0 - a) + ui.rgb;
+            } else {
+                color.rgb = lerp(color.rgb, ui.rgb, a);
+            }
+            color.a = 1.0;
+        }
+        OutputTex[id.xy] = color;
+        return;
+    }
 
     bool skipWarp = false;
     if (HasNoWarpMask != 0) {
@@ -150,19 +222,12 @@ void main(uint3 id : SV_DispatchThreadID)
                 }
                 if (!srcMasked) {
                     worldColor = HudlessTex.SampleLevel(LinearClamp, srcUV, 0);
+                    if (EdgeBlend != 0) {
+                        worldColor = lerp(hudDst, worldColor, EdgeWeight(uv, srcUV));
+                    }
                 }
             }
         }
-    }
-
-    if (HasBackbuffer != 0) {
-        const float4 backDst = BackbufferTex.Load(int3(id.xy, 0));
-        const float a = (HasUI != 0) ? saturate(UITex.Load(int3(id.xy, 0)).a) : 0.0;
-        float4 outColor = backDst;
-        outColor.rgb = backDst.rgb + (worldColor.rgb - hudDst.rgb) * (1.0 - a);
-        outColor.a = 1.0;
-        OutputTex[id.xy] = outColor;
-        return;
     }
 
     if (HasUI != 0) {
@@ -323,6 +388,7 @@ void main(uint3 id : SV_DispatchThreadID)
             return S_OK;
         }
         output_.Reset();
+        finishOutput_.Reset();
         outputWidth_ = 0;
         outputHeight_ = 0;
         outputFormat_ = DXGI_FORMAT_UNKNOWN;
@@ -347,7 +413,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
             D3D12_DESCRIPTOR_RANGE srvRange{};
             srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-            srvRange.NumDescriptors = 1; // t0
+            srvRange.NumDescriptors = 2; // t0: depth, t1: objects
             srvRange.BaseShaderRegister = 0;
 
             D3D12_DESCRIPTOR_RANGE uavRange{};
@@ -402,7 +468,7 @@ void main(uint3 id : SV_DispatchThreadID)
             for (std::size_t i = 0; i < kWarpSlots; ++i) {
                 D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
                 heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-                heapDesc.NumDescriptors = 2; // 1 SRV + 1 UAV
+                heapDesc.NumDescriptors = 3; // 2 SRVs + 1 UAV
                 heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
                 hr = device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&maskHeaps_[i]));
                 if (FAILED(hr)) { cleanupMaskSlots(); return hr; }
@@ -444,14 +510,21 @@ void main(uint3 id : SV_DispatchThreadID)
         std::size_t slot, const WarpInputs& inputs)
     {
         if (inputs.noWarpMask) { return inputs.noWarpMask; }
-        float threshold = 0.0f;
-        if (!ComputeDepthThreshold(inputs, threshold)) { return nullptr; }
         const auto depthDesc = inputs.depth->GetDesc();
         const DXGI_FORMAT depthSrvFmt = DepthSRVFormat(depthDesc.Format);
         if (depthSrvFmt == DXGI_FORMAT_UNKNOWN) { return nullptr; }
         const UINT width = static_cast<UINT>(depthDesc.Width);
         const UINT height = depthDesc.Height;
         if (!width || !height) { return nullptr; }
+
+        bool useObjects = false;
+        if (inputs.objects) {
+            const auto od = inputs.objects->GetDesc();
+            useObjects = (od.Width == depthDesc.Width && od.Height == depthDesc.Height &&
+                DepthSRVFormat(od.Format) == DXGI_FORMAT_R32_FLOAT);
+        }
+        float threshold = 0.0f;
+        if (!useObjects && !ComputeDepthThreshold(inputs, threshold)) { return nullptr; }
         if (FAILED(EnsureMaskResources(device, width, height))) { return nullptr; }
 
         DepthMaskCB cb{};
@@ -459,6 +532,8 @@ void main(uint3 id : SV_DispatchThreadID)
         cb.height = height;
         cb.depthInverted = inputs.depthInverted ? 1u : 0u;
         cb.depthThreshold = threshold;
+        cb.useObjects = useObjects ? 1u : 0u;
+        cb.band = useObjects ? 1u : 0u;
         std::memcpy(maskCBMapped_[slot], &cb, sizeof(cb));
 
         const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -474,13 +549,19 @@ void main(uint3 id : SV_DispatchThreadID)
         srv.Format = depthSrvFmt;
         device->CreateShaderResourceView(inputs.depth, &srv, cpuAt(0));
 
+        srv.Format = DXGI_FORMAT_R32_FLOAT;
+        device->CreateShaderResourceView(useObjects ? inputs.objects : nullptr, &srv, cpuAt(1));
+
         D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
         uav.Format = DXGI_FORMAT_R8_UNORM;
         uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        device->CreateUnorderedAccessView(maskTex_.Get(), nullptr, &uav, cpuAt(1));
+        device->CreateUnorderedAccessView(maskTex_.Get(), nullptr, &uav, cpuAt(2));
 
         BarrierBatch enter(list);
         enter.Add(inputs.depth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (useObjects) {
+            enter.Add(inputs.objects, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
         enter.Add(maskTex_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         enter.Flush();
 
@@ -490,11 +571,14 @@ void main(uint3 id : SV_DispatchThreadID)
         list->SetPipelineState(maskPso_.Get());
         list->SetComputeRootConstantBufferView(0, maskCBs_[slot]->GetGPUVirtualAddress());
         list->SetComputeRootDescriptorTable(1, gpuAt(0));
-        list->SetComputeRootDescriptorTable(2, gpuAt(1));
+        list->SetComputeRootDescriptorTable(2, gpuAt(2));
         list->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
 
         BarrierBatch exit(list);
         exit.Add(inputs.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        if (useObjects) {
+            exit.Add(inputs.objects, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        }
         exit.Add(maskTex_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
         exit.Flush();
 
@@ -772,15 +856,12 @@ void main(uint3 id : SV_DispatchThreadID)
             ngxHeight_ = height;
         }
 
+        // HUD-laid-on-last: always feed NVIDIA pure HUD-free world (Backbuffer=nullptr,
+        // UIColorAlpha=nullptr), then apply edge feathering + crisp UI composite in one
+        // post-warp compute pass (works identically across SDR/HDR10, native & post-FG).
         BarrierBatch enter(list);
         enter.Add(inputs.hudless, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        if (inputs.backbuffer && inputs.backbuffer != inputs.hudless) {
-            enter.Add(inputs.backbuffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        }
         enter.Add(inputs.depth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        if (inputs.ui) {
-            enter.Add(inputs.ui, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        }
         if (activeMask) {
             enter.Add(activeMask, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
@@ -789,9 +870,9 @@ void main(uint3 id : SV_DispatchThreadID)
 
         NgxEvalBinding binding{};
         binding.hudless = inputs.hudless;
-        binding.backbuffer = inputs.backbuffer;
+        binding.backbuffer = nullptr;
         binding.depth = inputs.depth;
-        binding.ui = inputs.ui;
+        binding.ui = nullptr;
         binding.noWarpMask = activeMask;
         binding.output = output_.Get();
         binding.matrixBuffer = inputs.useMatrixBuffer ? matrixBuffers_[slot].Get() : nullptr;
@@ -805,7 +886,7 @@ void main(uint3 id : SV_DispatchThreadID)
             binding.maskHeight = md.Height;
         }
         binding.depthInverted = inputs.depthInverted;
-        binding.premultipliedUI = inputs.premultipliedUI;
+        binding.premultipliedUI = false;
         binding.frameId = ++ngxFrameId_;
 
         if (!inputs.useMatrixBuffer) {
@@ -822,23 +903,34 @@ void main(uint3 id : SV_DispatchThreadID)
         PopulateNgxParameters(ngxParams_, binding);
         const auto evalRes = NVSDK_NGX_D3D12_EvaluateFeature(list, ngxFeature_, ngxParams_, nullptr);
 
-        // Restore input states to COMMON and copy output -> destination on success.
+        // Restore input states to COMMON; run finish pass (edge blend + crisp UI) or copy.
         if (NVSDK_NGX_SUCCEED(evalRes)) {
-            BarrierBatch toCopy(list);
-            toCopy.Add(inputs.hudless, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-            if (inputs.backbuffer && inputs.backbuffer != inputs.hudless) {
-                toCopy.Add(inputs.backbuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-            }
-            toCopy.Add(inputs.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-            if (inputs.ui) {
-                toCopy.Add(inputs.ui, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-            }
+            const bool wantEdgeBlend = inputs.edgeBlend && !inputs.useMatrixBuffer;
+            const bool wantFinish = (inputs.ui != nullptr) || wantEdgeBlend;
+            BarrierBatch toNext(list);
+            toNext.Add(inputs.hudless, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+            toNext.Add(inputs.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
             if (activeMask) {
-                toCopy.Add(activeMask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+                toNext.Add(activeMask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
             }
-            toCopy.Add(output_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            toCopy.Add(inputs.destination, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-            toCopy.Flush();
+            if (wantFinish) {
+                toNext.Add(output_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+                toNext.Flush();
+                if (RecordFinishNgx(device, list, slot, inputs, output_.Get()) == S_OK) {
+                    ngxStatus_ = "active (" + runtimeProbe_.summary + ")";
+                    if (outStatus) { *outStatus = ngxStatus_; }
+                    return S_OK;
+                }
+                // Fall back to direct copy if finish shader allocation ever fails.
+                BarrierBatch fallbackCopy(list);
+                fallbackCopy.Add(output_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                fallbackCopy.Add(inputs.destination, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                fallbackCopy.Flush();
+            } else {
+                toNext.Add(output_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                toNext.Add(inputs.destination, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                toNext.Flush();
+            }
 
             list->CopyResource(inputs.destination, output_.Get());
 
@@ -855,13 +947,7 @@ void main(uint3 id : SV_DispatchThreadID)
         // Restore states even on failure so the caller's command list stays coherent.
         BarrierBatch restore(list);
         restore.Add(inputs.hudless, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-        if (inputs.backbuffer && inputs.backbuffer != inputs.hudless) {
-            restore.Add(inputs.backbuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-        }
         restore.Add(inputs.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-        if (inputs.ui) {
-            restore.Add(inputs.ui, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-        }
         if (activeMask) {
             restore.Add(activeMask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         }
@@ -874,9 +960,25 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
     }
 
-    HRESULT LatewarpPass::RecordBuiltinShader(ID3D12Device* device, ID3D12GraphicsCommandList* list, std::size_t slot,
-        const WarpInputs& inputs, ID3D12Resource* activeMask, std::string* outStatus)
+    HRESULT LatewarpPass::RecordFinishNgx(ID3D12Device* device, ID3D12GraphicsCommandList* list,
+        std::size_t slot, const WarpInputs& inputs, ID3D12Resource* warped)
     {
+        if (!device || !list || slot >= kWarpSlots || !inputs.hudless || !inputs.depth ||
+            !inputs.destination || !warped) {
+            return E_INVALIDARG;
+        }
+        return RecordBuiltinShader(device, list, slot, inputs, nullptr, nullptr, warped);
+    }
+
+    HRESULT LatewarpPass::RecordBuiltinShader(ID3D12Device* device, ID3D12GraphicsCommandList* list, std::size_t slot,
+        const WarpInputs& source, ID3D12Resource* activeMask, std::string* outStatus, ID3D12Resource* finishNgxSource)
+    {
+        const bool finishNgx = finishNgxSource != nullptr;
+        WarpInputs inputs = source;
+        if (finishNgx) {
+            inputs.hudless = finishNgxSource; // t0 = warped pure HUD-free world
+            inputs.backbuffer = source.hudless; // t4 = unwarped pure HUD-free world (for edgeBlend)
+        }
         HRESULT hr = EnsureShaderPipeline(device);
         if (FAILED(hr)) {
             if (outStatus) { *outStatus = shaderStatus_; }
@@ -903,6 +1005,12 @@ void main(uint3 id : SV_DispatchThreadID)
             if (outStatus) { *outStatus = shaderStatus_; }
             return hr;
         }
+        if (finishNgx && !finishOutput_) {
+            hr = D3D12Helpers::CreateDefaultTexture2D(device, width, height, outputFormat_,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &finishOutput_);
+            if (FAILED(hr)) { return hr; }
+        }
+        ID3D12Resource* targetOut = finishNgx ? finishOutput_.Get() : output_.Get();
 
         float mats[32]{};
         if (!BuildLatewarpMatrixBuffer(mats, inputs.targetWorldToView, inputs.targetViewToClip,
@@ -921,6 +1029,8 @@ void main(uint3 id : SV_DispatchThreadID)
         cb.premultipliedUI = inputs.premultipliedUI ? 1u : 0u;
         cb.hasNoWarpMask = activeMask ? 1u : 0u;
         cb.hasBackbuffer = inputs.backbuffer ? 1u : 0u;
+        cb.edgeBlend = (inputs.edgeBlend && !(finishNgx && source.useMatrixBuffer)) ? 1u : 0u;
+        cb.finishNgx = finishNgx ? 1u : 0u;
         std::memcpy(shaderCBMapped_[slot], &cb, sizeof(cb));
 
         const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -970,7 +1080,7 @@ void main(uint3 id : SV_DispatchThreadID)
         D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
         uav.Format = outputFormat_;
         uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        device->CreateUnorderedAccessView(output_.Get(), nullptr, &uav, cpuAt(5));
+        device->CreateUnorderedAccessView(targetOut, nullptr, &uav, cpuAt(5));
 
         BarrierBatch enter(list);
         enter.Add(inputs.hudless, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -984,7 +1094,7 @@ void main(uint3 id : SV_DispatchThreadID)
         if (activeMask) {
             enter.Add(activeMask, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
-        enter.Add(output_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        enter.Add(targetOut, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         enter.Flush();
 
         ID3D12DescriptorHeap* heaps[] = { shaderHeaps_[slot].Get() };
@@ -1008,19 +1118,21 @@ void main(uint3 id : SV_DispatchThreadID)
         if (activeMask) {
             toCopy.Add(activeMask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         }
-        toCopy.Add(output_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        toCopy.Add(targetOut, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         toCopy.Add(inputs.destination, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
         toCopy.Flush();
 
-        list->CopyResource(inputs.destination, output_.Get());
+        list->CopyResource(inputs.destination, targetOut);
 
         BarrierBatch exit(list);
-        exit.Add(output_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        exit.Add(targetOut, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
         exit.Add(inputs.destination, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
         exit.Flush();
 
-        shaderStatus_ = "active (Built-in D3D12 shader)";
-        if (outStatus) { *outStatus = shaderStatus_; }
+        if (!finishNgx) {
+            shaderStatus_ = "active (Built-in D3D12 shader)";
+            if (outStatus) { *outStatus = shaderStatus_; }
+        }
         return S_OK;
     }
 
@@ -1077,6 +1189,7 @@ void main(uint3 id : SV_DispatchThreadID)
         ngxTried_ = false;
 #endif
         output_.Reset();
+        finishOutput_.Reset();
         outputWidth_ = 0;
         outputHeight_ = 0;
         outputFormat_ = DXGI_FORMAT_UNKNOWN;

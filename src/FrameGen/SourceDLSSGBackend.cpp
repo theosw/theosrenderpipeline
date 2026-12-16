@@ -595,9 +595,12 @@ namespace TheosRenderPipeline::SourceDLSSG
     bool Backend::CopyObjectMask(FrameExtent extent)
     {
         objectMaskCurrent_ = false;
+        reflex2ObjectsCurrent_ = false;
 #if !defined(TRP_NO_NEURAL_RENDERING)
-        if (!frameNeuralOptions_.enabled ||
-            !NeuralRendering::ObjectsInUse(frameNeuralOptions_.objectMasks, frameNeuralOptions_.EffectivePasses())) { return true; }
+        const bool wantNr = frameNeuralOptions_.enabled &&
+            NeuralRendering::ObjectsInUse(frameNeuralOptions_.objectMasks, frameNeuralOptions_.EffectivePasses());
+        const bool wantWarp = Reflex2Configuration().enabled && NeuralObjects::CurrentFirstPerson();
+        if (!wantNr && !wantWarp) { return true; }
         auto* source = NeuralObjects::Current();
         if (!source || objectMaskRefused_) { return true; }
         // Masks are experimental: a mask texture that cannot be shared turns them
@@ -609,7 +612,8 @@ namespace TheosRenderPipeline::SourceDLSSG
             return true;
         }
         if (!Check(interop_.CopyInputRegion(source,objectMask_,extent),"NR object-classification copy")) { return false; }
-        objectMaskCurrent_ = true;
+        objectMaskCurrent_ = wantNr;
+        reflex2ObjectsCurrent_ = wantWarp;
 #endif
         return true;
     }
@@ -716,14 +720,22 @@ namespace TheosRenderPipeline::SourceDLSSG
 		cameraAvailable_ = true;
 		{
 			const auto r2Settings = Reflex2Configuration();
+			reflex2HudlessCurrent_ = (a_hudless != nullptr);
 			if (r2Settings.enabled) {
+#if !defined(TRP_NO_NEURAL_RENDERING)
+				NeuralObjects::ConfigureWarp(r2Settings.noWarpDistance > 0.0f);
+#endif
 				auto& rawInput = Reflex2::RawMouseInput::Get();
 				Reflex2::EnsureRawInputObserverInstalled();
 				rawInput.Start(window_);
 				const auto counts = rawInput.Snapshot();
+				LARGE_INTEGER captureQpc{};
+				::QueryPerformanceCounter(&captureQpc);
 				const bool hasFreshPoll = counts.gamePolls > reflex2PrevGamePolls_;
 				const std::int64_t baselineX = (counts.gamePolls > 0) ? counts.polledX : counts.totalX;
 				const std::int64_t baselineY = (counts.gamePolls > 0) ? counts.polledY : counts.totalY;
+				const std::int64_t baselineQpc = (counts.gamePolls > 0 && counts.polledQpc > 0)
+					? counts.polledQpc : captureQpc.QuadPart;
 				reflex2PrevGamePolls_ = counts.gamePolls;
 				auto* playerCam = RE::PlayerCamera::GetSingleton();
 				auto* uiMgr = RE::UI::GetSingleton();
@@ -731,8 +743,32 @@ namespace TheosRenderPipeline::SourceDLSSG
 				const bool paused = uiMgr && (uiMgr->GameIsPaused() ||
 					uiMgr->IsMenuOpen(RE::MainMenu::MENU_NAME) || uiMgr->IsMenuOpen(RE::LoadingMenu::MENU_NAME));
 				const bool lookingEnabled = !controlMap || controlMap->IsLookingControlsEnabled();
+				const bool inFirstPerson = playerCam && playerCam->IsInFirstPerson();
 				const bool cameraOk = playerCam && !paused && lookingEnabled &&
-					(r2Settings.allowThirdPerson || playerCam->IsInFirstPerson());
+					(r2Settings.allowThirdPerson || inFirstPerson);
+
+				// Compute 3rd-person boom arm (player shoulder/chest pivot -> camera eye)
+				// so 3rd-person warps orbit around the character instead of pivoting in place.
+				Reflex2::OrbitArm curArm{};
+				if (cameraOk && !inFirstPerson) {
+					if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+						sl::float3 pivot{};
+						bool havePivot = false;
+						if (auto* root = player->Get3D(false)) {
+							if (auto* spine = root->GetObjectByName("NPC Spine2 [Spn2]")) {
+								const auto& wt = spine->world.translate;
+								pivot = { wt.x, wt.y, wt.z };
+								havePivot = true;
+							}
+						}
+						if (!havePivot) {
+							const auto pos = player->GetPosition();
+							pivot = { pos.x, pos.y, pos.z + 100.0f };
+						}
+						curArm = Reflex2::ComputeOrbitArmLocal(a_constants, pivot);
+					}
+				}
+
 				const bool continuous = hasFreshPoll && cameraOk && reflex2PrevCameraValid_ && a_constants.reset != sl::eTrue;
 				if (continuous) {
 					float dYaw{}, dPitch{};
@@ -752,21 +788,31 @@ namespace TheosRenderPipeline::SourceDLSSG
 				}
 				reflex2FramePrevCamera_ = reflex2PrevCamera_;
 				reflex2FramePrevCameraValid_ = reflex2PrevCameraValid_ && a_constants.reset != sl::eTrue;
+				reflex2FramePrevOrbitArm_ = reflex2PrevOrbitArm_;
+				reflex2FrameCurOrbitArm_ = curArm;
 				reflex2FramePrevPolledX_ = reflex2PrevPolledX_;
 				reflex2FramePrevPolledY_ = reflex2PrevPolledY_;
+				reflex2FramePrevPolledQpc_ = reflex2PrevPolledQpc_;
 				reflex2FramePrevPolledValid_ = continuous;
 				reflex2FramePolledX_ = baselineX;
 				reflex2FramePolledY_ = baselineY;
+				reflex2FramePolledQpc_ = baselineQpc;
+				reflex2FrameCaptureQpc_ = captureQpc.QuadPart;
 				reflex2FramePrepared_ = true;
 				reflex2PrevCamera_ = a_constants;
 				reflex2PrevCameraValid_ = cameraOk;
+				reflex2PrevOrbitArm_ = curArm;
 				reflex2PrevPolledX_ = baselineX;
 				reflex2PrevPolledY_ = baselineY;
+				reflex2PrevPolledQpc_ = baselineQpc;
 			} else {
 				reflex2FramePrepared_ = false;
 				reflex2PrevCameraValid_ = false;
 				reflex2FramePrevCameraValid_ = false;
 				reflex2FramePrevPolledValid_ = false;
+				reflex2PrevOrbitArm_ = {};
+				reflex2FramePrevOrbitArm_ = {};
+				reflex2FrameCurOrbitArm_ = {};
 			}
 		}
 		// NR before upscaling consumes only the world frame. Its early evaluation
@@ -1696,6 +1742,11 @@ namespace TheosRenderPipeline::SourceDLSSG
 		reflex2FramePrevCameraValid_ = false;
 		reflex2FramePrevPolledValid_ = false;
 		reflex2FramePrepared_ = false;
+		reflex2HudlessCurrent_ = false;
+		reflex2ObjectsCurrent_ = false;
+		reflex2PrevOrbitArm_ = {};
+		reflex2FramePrevOrbitArm_ = {};
+		reflex2FrameCurOrbitArm_ = {};
 		{
 			std::scoped_lock lock(reflex2Mutex_);
 			reflex2Calibrator_.BreakContinuity();
@@ -2310,6 +2361,9 @@ namespace TheosRenderPipeline::SourceDLSSG
 			reflex2Settings_ = sanitized;
 			if (pathChanged) { reflex2ProbeDone_ = false; }
 		}
+#if !defined(TRP_NO_NEURAL_RENDERING)
+		NeuralObjects::ConfigureWarp(sanitized.enabled && sanitized.noWarpDistance > 0.0f);
+#endif
 		if (!sanitized.enabled) {
 			Reflex2::RawMouseInput::Get().SetArmed(false);
 			Reflex2::PostFgPresentHook::Get().Pause();
@@ -2533,17 +2587,26 @@ namespace TheosRenderPipeline::SourceDLSSG
 			fgParams.curCamera = frameConstants_;
 			fgParams.prevCamera = reflex2FramePrevCamera_;
 			fgParams.prevCameraValid = reflex2FramePrevCameraValid_;
+			fgParams.prevOrbitArm = reflex2FramePrevOrbitArm_;
+			fgParams.curOrbitArm = reflex2FrameCurOrbitArm_;
 			fgParams.prevPolledX = reflex2FramePrevPolledX_;
 			fgParams.prevPolledY = reflex2FramePrevPolledY_;
+			fgParams.prevPolledQpc = reflex2FramePrevPolledQpc_;
 			fgParams.prevPolledValid = reflex2FramePrevPolledValid_;
 			fgParams.polledX = reflex2FramePolledX_;
 			fgParams.polledY = reflex2FramePolledY_;
+			fgParams.polledQpc = reflex2FramePolledQpc_;
+			fgParams.captureQpc = reflex2FrameCaptureQpc_;
 			fgParams.expectedMultiplier = (std::max)(1u, EffectiveMultiplier());
+			fgParams.source = FrameIndex() + 1;
+			fgParams.tagged = UsesANR() && anr_.Active();
 			fgParams.inFirstPerson = inFirstPerson;
 			fgParams.overlayVisible = overlayVisible || !lookingEnabled;
 			fgParams.depthInverted = frameConstants_.depthInverted == sl::eTrue;
 			fgParams.depth = warpDepth;
 			fgParams.ui = warpUI;
+			fgParams.clean = (warpUI && (hdr10Layers || reflex2HudlessCurrent_)) ? warpHudless : nullptr;
+			fgParams.objects = (inFirstPerson && reflex2ObjectsCurrent_) ? objectMask_.texture12.Get() : nullptr;
 
 			outPostFgSnapshotSlot = postFg.RecordFrameSnapshot(device12_.Get(), list, fgParams);
 			if (outPostFgSnapshotSlot < 0) {
@@ -2571,7 +2634,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 
 		// Frame generation is off: warp natively in BeforePresent.
 		postFg.Pause();
-		if (!warpHudless || !warpDepth || !destination) {
+		if ((!hdr10Layers && !reflex2HudlessCurrent_) || !warpHudless || !warpDepth || !destination) {
 			recordSkip("Waiting for HUD-less color and depth guides", false);
 			return;
 		}
@@ -2625,7 +2688,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		}
 
 		const auto renderedCam = Reflex2::ReconstructCameraRelativeMatrices(frameConstants_);
-		const auto targetCam = Reflex2::BuildRotatedCamera(frameConstants_, yawRad, pitchRad);
+		const auto targetCam = Reflex2::BuildRotatedCamera(frameConstants_, yawRad, pitchRad, reflex2FrameCurOrbitArm_);
 		if (!renderedCam.valid || !targetCam.valid) {
 			recordSkip("Invalid camera constants", false);
 			return;
@@ -2639,11 +2702,13 @@ namespace TheosRenderPipeline::SourceDLSSG
 		Reflex2::WarpInputs inputs{};
 		inputs.hudless = warpHudless;
 		inputs.depth = warpDepth;
+		inputs.objects = (inFirstPerson && reflex2ObjectsCurrent_) ? objectMask_.texture12.Get() : nullptr;
 		inputs.ui = warpUI;
 		inputs.destination = destination;
 		inputs.depthInverted = renderedCam.depthInverted;
 		inputs.premultipliedUI = true;
 		inputs.useMatrixBuffer = settings.useMatrixBuffer;
+		inputs.edgeBlend = settings.edgeBlend;
 		inputs.noWarpDistance = inFirstPerson ? settings.noWarpDistance : 0.0f;
 		inputs.renderedWorldToView = renderedCam.worldToView;
 		inputs.renderedViewToClip = renderedCam.viewToClip;
@@ -2712,7 +2777,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		}
 		yawRad += update.settings.testYawDegrees * Reflex2::kDegToRad;
 		pitchRad += update.settings.testPitchDegrees * Reflex2::kDegToRad;
-		const auto targetCam = Reflex2::BuildRotatedCamera(frameConstants_, yawRad, pitchRad);
+		const auto targetCam = Reflex2::BuildRotatedCamera(frameConstants_, yawRad, pitchRad, reflex2FrameCurOrbitArm_);
 		if (!targetCam.valid) { return; }
 		if (reflex2Pass_->UpdateMatrixBufferForSlot(update.slot,
 				targetCam.worldToView, targetCam.viewToClip,

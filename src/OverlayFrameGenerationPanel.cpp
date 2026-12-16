@@ -494,15 +494,15 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                     return changed;
                 });
                 SettingRow(TR("FG max angle"), nullptr, false, !r2.enabled || !r2.allowWithFrameGen, [&] {
-                    const bool atDefault = std::abs(r2.fgMaxWarpDegrees - 1.75f) < 0.001f;
+                    const bool atDefault = std::abs(r2.fgMaxWarpDegrees - 8.0f) < 0.001f;
                     ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() - style.ItemSpacing.x);
-                    bool changed = ImGui::SliderFloat("##r2FgMaxAngle", &r2.fgMaxWarpDegrees, 0.5f, 12.0f, TR("%.2f deg"));
-                    DrawSettingsHelp(TR("Tighter angle cap used under frame generation. Staying below 2.0 deg keeps NVIDIA's runtime in its lower-noise gather kernel and minimizes edge artifacts."));
+                    bool changed = ImGui::SliderFloat("##r2FgMaxAngle", &r2.fgMaxWarpDegrees, 0.5f, 25.0f, TR("%.1f deg"));
+                    DrawSettingsHelp(TR("Caps the per-flip warp angle under frame generation. 8.0 deg handles normal turns without plateauing; lower values trade responsiveness for tighter edges."));
                     ImGui::SameLine();
                     ImGui::BeginDisabled(atDefault);
                     if (UndoButton("##r2FgMaxAngleDefault"))
                     {
-                        r2.fgMaxWarpDegrees = 1.75f;
+                        r2.fgMaxWarpDegrees = 8.0f;
                         changed = true;
                     }
                     ImGui::EndDisabled();
@@ -533,6 +533,8 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                 const auto& st = view.reflex2;
                 if (ImGui::SliderFloat(TR("Test yaw offset (session)"), &reflex2TestYaw_, -10.0f, 10.0f, TR("%.2f deg"))) { r2LiveChanged = true; }
                 if (ImGui::SliderFloat(TR("Test pitch offset (session)"), &reflex2TestPitch_, -10.0f, 10.0f, TR("%.2f deg"))) { r2LiveChanged = true; }
+                if (ImGui::Checkbox(TR("Blend screen edges"), &r2.edgeBlend)) { r2LiveChanged = true; }
+                DrawSettingsHelp(TR("Feathers newly uncovered screen borders back into the unwarped scene before compositing the HUD."));
                 if (ImGui::Checkbox(TR("Use GPU MatrixBuffer"), &r2.useMatrixBuffer)) { r2LiveChanged = true; }
                 DrawSettingsHelp(TR("Uploads warp matrices via a GPU buffer instead of pointer matrices (NVIDIA backend). Off uses NVIDIA's lower-noise gather kernel for small turns."));
                 if (ImGui::SmallButton(TR("Reset test offset")))

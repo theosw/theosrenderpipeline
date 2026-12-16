@@ -119,9 +119,10 @@ namespace
         orig.allowWithFrameGen = false;
         orig.allowThirdPerson = true;
         orig.useMatrixBuffer = true;
+        orig.edgeBlend = false;
         orig.strength = 1.25f;
         orig.maxWarpDegrees = 15.0f;
-        orig.fgMaxWarpDegrees = 2.5f;
+        orig.fgMaxWarpDegrees = 9.5f;
         orig.noWarpDistance = 72.5f;
         orig.testYawDegrees = 4.5f;   // Session-only; must not persist.
         orig.testPitchDegrees = -2.0f;
@@ -134,9 +135,10 @@ namespace
         CHECK(loaded.allowWithFrameGen == false);
         CHECK(loaded.allowThirdPerson == true);
         CHECK(loaded.useMatrixBuffer == true);
+        CHECK(loaded.edgeBlend == false);
         CHECK(std::abs(loaded.strength - 1.25f) < 1e-4f);
         CHECK(std::abs(loaded.maxWarpDegrees - 15.0f) < 1e-4f);
-        CHECK(std::abs(loaded.fgMaxWarpDegrees - 2.5f) < 1e-4f);
+        CHECK(std::abs(loaded.fgMaxWarpDegrees - 9.5f) < 1e-4f);
         CHECK(std::abs(loaded.noWarpDistance - 72.5f) < 1e-4f);
         CHECK(loaded.testYawDegrees == 0.0f);
         CHECK(loaded.testPitchDegrees == 0.0f);
@@ -151,7 +153,7 @@ namespace
         CHECK(clean.backend == BackendMode::Auto);
         CHECK(clean.strength == 0.0f);
         CHECK(clean.maxWarpDegrees == 25.0f);
-        CHECK(clean.fgMaxWarpDegrees == 12.0f);
+        CHECK(clean.fgMaxWarpDegrees == 25.0f);
         CHECK(clean.noWarpDistance == 0.0f);
     }
 
@@ -405,6 +407,68 @@ namespace
         // Zero mouse movement (controller / scripted / head-bob): delta is identically 0.
         ComputeMouseOnlyFgDelta(140, -25, 140, -25, true, 140, -25, 0.5f, lateX, lateY);
         CHECK(std::abs(lateX) < 1e-6 && std::abs(lateY) < 1e-6);
+    }
+
+    void TestThirdPersonOrbitMath()
+    {
+        using namespace DirectX;
+        // Camera sits 200 units behind and 30 units right of the player shoulder pivot.
+        // After orbiting around the pivot by (+6 deg yaw, -4 deg pitch), the pivot point
+        // MUST project to the EXACT SAME screen NDC (x, y) in target as in rendered!
+        for (bool reversedZ : { false, true }) {
+            for (bool rh : { false, true }) {
+                auto cam = MakeTestCamera(reversedZ, rh);
+                const sl::float3 pivot{
+                    cam.cameraPos.x - 30.0f,
+                    cam.cameraPos.y + 200.0f,
+                    cam.cameraPos.z - 15.0f
+                };
+                const OrbitArm arm = ComputeOrbitArmLocal(cam, pivot);
+                CHECK(arm.valid);
+                CHECK(std::abs(arm.right - 30.0f) < 1e-3f);
+                CHECK(std::abs(arm.fwd - (-200.0f)) < 1e-3f);
+                CHECK(std::abs(arm.up - 15.0f) < 1e-3f);
+
+                const auto rendered = ReconstructCameraRelativeMatrices(cam);
+                const auto orbited = BuildRotatedCamera(cam, 6.0f * kDegToRad, -4.0f * kDegToRad, arm);
+                CHECK(rendered.valid && orbited.valid);
+
+                // Pivot in camera-relative world coordinates = pivot - cameraPos.
+                const XMVECTOR pRel = XMVectorSet(
+                    pivot.x - cam.cameraPos.x,
+                    pivot.y - cam.cameraPos.y,
+                    pivot.z - cam.cameraPos.z,
+                    1.0f);
+                const XMMATRIX vpR = XMLoadFloat4x4(&rendered.worldToView) * XMLoadFloat4x4(&rendered.viewToClip);
+                const XMMATRIX vpT = XMLoadFloat4x4(&orbited.worldToView) * XMLoadFloat4x4(&orbited.viewToClip);
+                XMFLOAT4 clipR{}, clipT{};
+                XMStoreFloat4(&clipR, XMVector4Transform(pRel, vpR));
+                XMStoreFloat4(&clipT, XMVector4Transform(pRel, vpT));
+                CHECK(std::abs(clipR.x / clipR.w - clipT.x / clipT.w) < 1e-3f);
+                CHECK(std::abs(clipR.y / clipR.w - clipT.y / clipT.w) < 1e-3f);
+            }
+        }
+    }
+
+    void TestTimestampedMouseRing()
+    {
+        std::array<RawMouseInput::TimedSample, RawMouseInput::kMouseHistory> ring{};
+        std::uint64_t write = 0;
+        // Record 50 ms of 1 ms mouse reports (10 counts/ms on X, -4 counts/ms on Y).
+        for (int ms = 0; ms <= 50; ++ms) {
+            RawMouseInput::RecordTestSample(ring, write, ms * 1000, ms * 10, -ms * 4);
+        }
+        std::int64_t sx{}, sy{};
+        // Burst at t=50ms, 4x FG, frame period=24ms:
+        // k=0 -> earlier=18ms -> aim=32ms -> totalX=320, totalY=-128.
+        CHECK(RawMouseInput::QueryRingAtQpc(ring, write, 32000, 10000, sx, sy));
+        CHECK(sx == 320 && sy == -128);
+        // k=1 -> earlier=12ms -> aim=38ms -> totalX=380, totalY=-152.
+        CHECK(RawMouseInput::QueryRingAtQpc(ring, write, 38000, 16000, sx, sy));
+        CHECK(sx == 380 && sy == -152);
+        // Floor clamping: if aim < minQpc (25ms), must return sample at minQpc (25ms -> 250, -100).
+        CHECK(RawMouseInput::QueryRingAtQpc(ring, write, 15000, 25000, sx, sy));
+        CHECK(sx == 250 && sy == -100);
     }
 
     void TestNgxParameterContract()
@@ -720,6 +784,8 @@ int main()
     TestCameraMath();
     TestSensitivityCalibration();
     TestMouseOnlyFgFormula();
+    TestThirdPersonOrbitMath();
+    TestTimestampedMouseRing();
     TestNgxParameterContract();
     TestBuiltinD3D12WarpExecution();
 

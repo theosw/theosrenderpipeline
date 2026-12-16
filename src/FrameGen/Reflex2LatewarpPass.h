@@ -24,13 +24,15 @@ namespace TheosRenderPipeline::Reflex2
         // All input/output textures enter and leave D3D12_RESOURCE_STATE_COMMON.
         ID3D12Resource* hudless{};
         ID3D12Resource* depth{};
-        ID3D12Resource* ui{};          // Optional premultiplied UI layer (same extent/format as hudless)
-        ID3D12Resource* backbuffer{};  // Optional: when set (e.g. post-FG warp), enables delta-blend HUD preservation
+        ID3D12Resource* objects{};     // Optional packed depth+group object classification texture (1st-person mask)
+        ID3D12Resource* ui{};          // Optional premultiplied UI layer (composited after warp)
+        ID3D12Resource* backbuffer{};  // Optional fallback display buffer (used only when ui is absent)
         ID3D12Resource* noWarpMask{};  // Optional explicit mask (red > 0 skips warp)
         ID3D12Resource* destination{}; // Swapchain backbuffer or output target
         bool depthInverted{};
         bool premultipliedUI{ true };
         bool useMatrixBuffer{ false };
+        bool edgeBlend{ true };
         // Optional depth-based 1st-person no-warp mask (if noWarpMask == nullptr and noWarpDistance > 0).
         float noWarpDistance{};
         float cameraNear{ 0.1f };
@@ -113,8 +115,11 @@ namespace TheosRenderPipeline::Reflex2
             std::size_t slot, const WarpInputs& inputs);
         HRESULT RecordNvidia(ID3D12Device* device, ID3D12GraphicsCommandList* list, std::size_t slot,
             const WarpInputs& inputs, ID3D12Resource* activeMask, std::string* outStatus);
+        HRESULT RecordFinishNgx(ID3D12Device* device, ID3D12GraphicsCommandList* list, std::size_t slot,
+            const WarpInputs& inputs, ID3D12Resource* warped);
         HRESULT RecordBuiltinShader(ID3D12Device* device, ID3D12GraphicsCommandList* list, std::size_t slot,
-            const WarpInputs& inputs, ID3D12Resource* activeMask, std::string* outStatus);
+            const WarpInputs& inputs, ID3D12Resource* activeMask, std::string* outStatus,
+            ID3D12Resource* finishNgxSource = nullptr);
 
         static DXGI_FORMAT TypedUAVFormat(DXGI_FORMAT format) noexcept;
         static DXGI_FORMAT TypedSRVFormat(DXGI_FORMAT format) noexcept;
@@ -124,6 +129,7 @@ namespace TheosRenderPipeline::Reflex2
         std::filesystem::path ngxLogDir_;
 
         Microsoft::WRL::ComPtr<ID3D12Resource> output_;
+        Microsoft::WRL::ComPtr<ID3D12Resource> finishOutput_;
         UINT outputWidth_{};
         UINT outputHeight_{};
         DXGI_FORMAT outputFormat_{ DXGI_FORMAT_UNKNOWN };

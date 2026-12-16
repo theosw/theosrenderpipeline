@@ -22,25 +22,27 @@ namespace TheosRenderPipeline::Reflex2
         {
             std::uint32_t width{};
             std::uint32_t height{};
-            std::uint32_t pad0{};
+            std::uint32_t hasCleanScene{};
             std::uint32_t pad1{};
         };
         constexpr UINT kCleanCBAlignedSize = (sizeof(CleanHudlessCB) + 255u) & ~255u;
 
-        // Un-composites premultiplied HUD out of the DLSS-G/XeFG/ANR backbuffer so
-        // Latewarp.HudlessColor contains clean world pixels (preventing HUD elements
-        // from smearing into neighboring world pixels when warping).
+        // SWAP_SOURCE HUD removal (matching chasmlol/reflex2-framewarp-reshade):
+        // Keeps live FG generated world pixels everywhere outside the HUD (a <= 0.005),
+        // and substitutes Skyrim's clean HUD-less scene under the HUD (never leaving
+        // black/blurred holes behind opaque bars or letting HUD ghost into the warp).
         constexpr char kCleanHudlessShader[] = R"(
 cbuffer CleanConstants : register(b0)
 {
     uint Width;
     uint Height;
-    uint Pad0;
+    uint HasCleanScene;
     uint Pad1;
 };
 
 Texture2D<float4> BackbufferTex : register(t0);
 Texture2D<float4> UITex : register(t1);
+Texture2D<float4> CleanSceneTex : register(t2);
 RWTexture2D<float4> CleanOut : register(u0);
 
 [numthreads(8, 8, 1)]
@@ -57,8 +59,16 @@ void main(uint3 id : SV_DispatchThreadID)
         return;
     }
 
+    if (HasCleanScene != 0) {
+        const float3 clean = CleanSceneTex.Load(int3(id.xy, 0)).rgb;
+        const float3 unblended = max(0.0, (bb.rgb - ui.rgb) / max(1.0 - a, 0.15));
+        const float3 outRgb = lerp(unblended, clean, saturate(a * 8.0));
+        CleanOut[id.xy] = float4(outRgb, 1.0);
+        return;
+    }
+
     if (a < 0.85) {
-        const float3 world = saturate((bb.rgb - ui.rgb) / max(1.0 - a, 0.15));
+        const float3 world = max(0.0, (bb.rgb - ui.rgb) / max(1.0 - a, 0.15));
         CleanOut[id.xy] = float4(world, 1.0);
         return;
     }
@@ -73,16 +83,16 @@ void main(uint3 id : SV_DispatchThreadID)
 
     [unroll]
     for (int d = 0; d < 8; ++d) {
-        for (int step = 2; step <= 24; step += 2) {
+        for (int step = 1; step <= 24; step += (step < 4 ? 1 : 2)) {
             const int2 p = clamp(int2(id.xy) + dirs[d] * step, int2(0, 0), maxCoord);
             const float4 nui = UITex.Load(int3(p, 0));
             const float na = saturate(nui.a);
             if (na < 0.5) {
                 const float4 nbb = BackbufferTex.Load(int3(p, 0));
                 const float3 nworld = (na > 0.005)
-                    ? saturate((nbb.rgb - nui.rgb) / max(1.0 - na, 0.5))
+                    ? max(0.0, (nbb.rgb - nui.rgb) / max(1.0 - na, 0.5))
                     : nbb.rgb;
-                const float w = 1.0 / float(step);
+                const float w = (1.0 - na) / float(step * step);
                 sumColor += nworld * w;
                 sumWeight += w;
                 break;
@@ -462,6 +472,10 @@ void main(uint3 id : SV_DispatchThreadID)
             loggedFirstFailure_ = false;
             qpcFreq_ = freq.QuadPart;
             prevPresentQpc_ = 0;
+            lastBurstStartQpc_ = 0;
+            smoothedBurstQpc_ = 0;
+            inBurstMode_ = false;
+            prevIntraBurstCount_ = 0;
             totalNativePresents_ = 0;
             qpcBurstLogged_ = 0;
             qpcBurstLine_.clear();
@@ -554,7 +568,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
         D3D12_DESCRIPTOR_RANGE srvRange{};
         srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        srvRange.NumDescriptors = 2; // t0..t1
+        srvRange.NumDescriptors = 3; // t0..t2 (backbuffer, ui, cleanScene)
         srvRange.BaseShaderRegister = 0;
 
         D3D12_DESCRIPTOR_RANGE uavRange{};
@@ -609,7 +623,7 @@ void main(uint3 id : SV_DispatchThreadID)
         for (std::size_t i = 0; i < kCommandRingSlots; ++i) {
             D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
             heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-            heapDesc.NumDescriptors = 3; // 2 SRVs + 1 UAV
+            heapDesc.NumDescriptors = 4; // 3 SRVs + 1 UAV
             heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
             hr = device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&cleanHeaps_[i]));
             if (FAILED(hr)) { cleanupSlots(); return hr; }
@@ -635,17 +649,28 @@ void main(uint3 id : SV_DispatchThreadID)
     }
 
     HRESULT PostFgPresentHook::RecordCleanHudless(ID3D12Device* device, ID3D12GraphicsCommandList* list,
-        std::size_t slot, ID3D12Resource* backbufferCopy, ID3D12Resource* uiTex, UINT width, UINT height)
+        std::size_t slot, ID3D12Resource* backbufferCopy, ID3D12Resource* uiTex,
+        ID3D12Resource* cleanSceneTex, UINT width, UINT height)
     {
         if (!backbufferCopy || !uiTex || !cleanHudless_) { return E_INVALIDARG; }
         const DXGI_FORMAT uiFmt = TypedColorFormat(uiTex->GetDesc().Format);
         if (uiFmt == DXGI_FORMAT_UNKNOWN) { return DXGI_ERROR_UNSUPPORTED; }
+        ID3D12Resource* validClean = nullptr;
+        DXGI_FORMAT cleanFmt = DXGI_FORMAT_UNKNOWN;
+        if (cleanSceneTex) {
+            const auto cd = cleanSceneTex->GetDesc();
+            cleanFmt = TypedColorFormat(cd.Format);
+            if (cd.Width == width && cd.Height == height && cleanFmt != DXGI_FORMAT_UNKNOWN) {
+                validClean = cleanSceneTex;
+            }
+        }
         HRESULT hr = EnsureCleanHudlessPipeline(device);
         if (FAILED(hr)) { return hr; }
 
         CleanHudlessCB cb{};
         cb.width = width;
         cb.height = height;
+        cb.hasCleanScene = validClean ? 1u : 0u;
         std::memcpy(cleanCBMapped_[slot], &cb, sizeof(cb));
 
         const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -662,15 +687,20 @@ void main(uint3 id : SV_DispatchThreadID)
         device->CreateShaderResourceView(backbufferCopy, &srv, cpuAt(0));
         srv.Format = uiFmt;
         device->CreateShaderResourceView(uiTex, &srv, cpuAt(1));
+        srv.Format = validClean ? cleanFmt : copyFormat_;
+        device->CreateShaderResourceView(validClean, &srv, cpuAt(2));
 
         D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
         uav.Format = copyFormat_;
         uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        device->CreateUnorderedAccessView(cleanHudless_.Get(), nullptr, &uav, cpuAt(2));
+        device->CreateUnorderedAccessView(cleanHudless_.Get(), nullptr, &uav, cpuAt(3));
 
         BarrierBatch enter(list);
         enter.Add(backbufferCopy, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         enter.Add(uiTex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (validClean) {
+            enter.Add(validClean, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
         enter.Add(cleanHudless_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         enter.Flush();
 
@@ -680,12 +710,15 @@ void main(uint3 id : SV_DispatchThreadID)
         list->SetPipelineState(cleanPso_.Get());
         list->SetComputeRootConstantBufferView(0, cleanCBs_[slot]->GetGPUVirtualAddress());
         list->SetComputeRootDescriptorTable(1, gpuAt(0));
-        list->SetComputeRootDescriptorTable(2, gpuAt(2));
+        list->SetComputeRootDescriptorTable(2, gpuAt(3));
         list->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
 
         BarrierBatch exit(list);
         exit.Add(backbufferCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         exit.Add(uiTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        if (validClean) {
+            exit.Add(validClean, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        }
         exit.Add(cleanHudless_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
         exit.Flush();
 
@@ -693,36 +726,29 @@ void main(uint3 id : SV_DispatchThreadID)
     }
 
     HRESULT PostFgPresentHook::EnsureSnapshotTextures(ID3D12Device* device, std::size_t idx,
-        ID3D12Resource* depth, ID3D12Resource* ui)
+        ID3D12Resource* depth, ID3D12Resource* ui, ID3D12Resource* clean, ID3D12Resource* objects)
     {
         auto& s = snapshots_[idx];
-        const auto depthDesc = depth->GetDesc();
-        if (!SameTexDesc(s.depth.Get(), depthDesc)) {
+        auto ensureCopy = [&](ID3D12Resource* src, ComPtr<ID3D12Resource>& dst) -> HRESULT {
+            if (!src) { return S_OK; }
+            const auto desc = src->GetDesc();
+            if (SameTexDesc(dst.Get(), desc)) { return S_OK; }
             const UINT64 readVal = s.lastReadFenceValue.load(std::memory_order_acquire);
             if (readVal != 0 && !WaitForFenceValue(readVal)) {
-                RetainUnretired(s.depth);
+                RetainUnretired(dst);
                 return DXGI_ERROR_DEVICE_HUNG;
             }
-            s.depth.Reset();
-            const HRESULT hr = D3D12Helpers::CreateDefaultTexture2D(
-                device, depthDesc.Width, depthDesc.Height, depthDesc.Format, D3D12_RESOURCE_FLAG_NONE, &s.depth);
-            if (FAILED(hr)) { return hr; }
-        }
-        if (ui) {
-            const auto uiDesc = ui->GetDesc();
-            if (!SameTexDesc(s.ui.Get(), uiDesc)) {
-                const UINT64 readVal = s.lastReadFenceValue.load(std::memory_order_acquire);
-                if (readVal != 0 && !WaitForFenceValue(readVal)) {
-                    RetainUnretired(s.ui);
-                    return DXGI_ERROR_DEVICE_HUNG;
-                }
-                s.ui.Reset();
-                const HRESULT hr = D3D12Helpers::CreateDefaultTexture2D(
-                    device, uiDesc.Width, uiDesc.Height, uiDesc.Format, D3D12_RESOURCE_FLAG_NONE, &s.ui);
-                if (FAILED(hr)) { return hr; }
-            }
-        }
-        return S_OK;
+            dst.Reset();
+            return D3D12Helpers::CreateDefaultTexture2D(
+                device, desc.Width, desc.Height, desc.Format, D3D12_RESOURCE_FLAG_NONE, &dst);
+        };
+        HRESULT hr = ensureCopy(depth, s.depth);
+        if (FAILED(hr)) { return hr; }
+        hr = ensureCopy(ui, s.ui);
+        if (FAILED(hr)) { return hr; }
+        hr = ensureCopy(clean, s.clean);
+        if (FAILED(hr)) { return hr; }
+        return ensureCopy(objects, s.objects);
     }
 
     bool PostFgPresentHook::WaitForFenceValue(UINT64 target)
@@ -773,8 +799,9 @@ void main(uint3 id : SV_DispatchThreadID)
                 batchFifo_.pop_front();
             }
 
+            const int pinnedRead = readingSlot_.load(std::memory_order_acquire);
             auto slotInUse = [&](int idx) {
-                if (idx == activeBatchSlot_ || idx == lastCompletedSlot_) { return true; }
+                if (idx == activeBatchSlot_ || idx == lastCompletedSlot_ || idx == pinnedRead) { return true; }
                 for (int q : batchFifo_) {
                     if (q == idx) { return true; }
                 }
@@ -803,7 +830,7 @@ void main(uint3 id : SV_DispatchThreadID)
         if (chosen < 0) { return -1; }
 
         if (FAILED(EnsureSnapshotTextures(device, static_cast<std::size_t>(chosen),
-                params.depth, params.ui))) {
+                params.depth, params.ui, params.clean, params.objects))) {
             return -1;
         }
 
@@ -815,10 +842,20 @@ void main(uint3 id : SV_DispatchThreadID)
             enter.Add(params.ui, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
             enter.Add(s.ui.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
         }
+        if (params.clean && s.clean) {
+            enter.Add(params.clean, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            enter.Add(s.clean.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        }
+        if (params.objects && s.objects) {
+            enter.Add(params.objects, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            enter.Add(s.objects.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        }
         enter.Flush();
 
         list->CopyResource(s.depth.Get(), params.depth);
         if (params.ui && s.ui) { list->CopyResource(s.ui.Get(), params.ui); }
+        if (params.clean && s.clean) { list->CopyResource(s.clean.Get(), params.clean); }
+        if (params.objects && s.objects) { list->CopyResource(s.objects.Get(), params.objects); }
 
         BarrierBatch exit(list);
         exit.Add(params.depth, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
@@ -827,12 +864,24 @@ void main(uint3 id : SV_DispatchThreadID)
             exit.Add(params.ui, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
             exit.Add(s.ui.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
         }
+        if (params.clean && s.clean) {
+            exit.Add(params.clean, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+            exit.Add(s.clean.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        }
+        if (params.objects && s.objects) {
+            exit.Add(params.objects, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+            exit.Add(s.objects.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        }
         exit.Flush();
 
         s.params = params;
         s.params.depth = nullptr;
         s.params.ui = nullptr;
+        s.params.clean = nullptr;
+        s.params.objects = nullptr;
         s.hasUI = (params.ui && s.ui);
+        s.hasClean = (params.clean && s.clean);
+        s.hasObjects = (params.objects && s.objects);
         return chosen;
     }
 
@@ -881,11 +930,18 @@ void main(uint3 id : SV_DispatchThreadID)
                 if (!retired) {
                     RetainUnretired(s.depth);
                     RetainUnretired(s.ui);
+                    RetainUnretired(s.clean);
+                    RetainUnretired(s.objects);
                     RetainUnretired(s.readyFence);
                 }
                 s.depth.Reset();
                 s.ui.Reset();
+                s.clean.Reset();
+                s.objects.Reset();
                 s.readyFence.Reset();
+                s.hasUI = false;
+                s.hasClean = false;
+                s.hasObjects = false;
                 s.valid = false;
                 s.seq = 0;
                 s.lastReadFenceValue.store(0, std::memory_order_release);
@@ -1011,44 +1067,134 @@ void main(uint3 id : SV_DispatchThreadID)
         prevPresentQpc_ = nowQpc.QuadPart;
         const std::uint64_t flipNum = ++totalNativePresents_;
 
-        // Short lock on fifoMutex_ ONLY to select/advance the current GPU-completed batch.
+        const OutputTag* tag = ScopedOutput::Current();
+        if (tag && !tag->Valid()) {
+            return;
+        }
+
+        // Burst-boundary detection for untagged HFM providers (DLSS-G / XeFG):
+        // RTX 50 hardware flip metering bursts all N Present1 calls in ~1-3 ms and then
+        // pauses ~15-35 ms. Detecting the inter-burst gap (> 5 ms) keeps k=0 aligned to
+        // burst start and lets us jump straight to the freshest GPU-completed snapshot
+        // instead of lagging 2-3 rendered frames behind in a stale FIFO.
+        bool burstStart = false;
+        if (!tag) {
+            if (dtMs >= 5.0 || lastBurstStartQpc_ == 0) {
+                burstStart = true;
+                if (lastBurstStartQpc_ > 0 && qpcFreq_ > 0 && nowQpc.QuadPart > lastBurstStartQpc_) {
+                    const std::int64_t burstDeltaQpc = nowQpc.QuadPart - lastBurstStartQpc_;
+                    const double burstMs = static_cast<double>(burstDeltaQpc) * 1000.0 / static_cast<double>(qpcFreq_);
+                    if (burstMs >= 8.0 && burstMs <= 100.0) {
+                        smoothedBurstQpc_ = (smoothedBurstQpc_ > 0)
+                            ? ((smoothedBurstQpc_ * 7 + burstDeltaQpc) / 8)
+                            : burstDeltaQpc;
+                    }
+                }
+                lastBurstStartQpc_ = nowQpc.QuadPart;
+                if (prevIntraBurstCount_ > 0) {
+                    inBurstMode_ = true;
+                } else if (dtMs >= 5.0 && flipNum > 8) {
+                    inBurstMode_ = false;
+                }
+                prevIntraBurstCount_ = 0;
+            } else {
+                inBurstMode_ = true;
+                ++prevIntraBurstCount_;
+            }
+        }
+
+        // Short lock on fifoMutex_ ONLY to select & pin the active GPU-completed snapshot.
         int chosenSlot = -1;
         unsigned k = 0;
         unsigned mult = 1;
         {
             std::scoped_lock flock(fifoMutex_);
-            if (activeBatchSlot_ < 0 && !batchFifo_.empty()) {
-                const int candidate = batchFifo_.front();
-                const auto& cs = snapshots_[static_cast<std::size_t>(candidate)];
-                if (!cs.valid || !cs.depth) {
-                    batchFifo_.pop_front();
-                } else {
-                    const bool ready = !cs.readyFence ||
-                        (cs.readyFence->GetCompletedValue() != UINT64_MAX &&
-                         cs.readyFence->GetCompletedValue() >= cs.readyFenceValue);
-                    if (ready) {
-                        batchFifo_.pop_front();
-                        activeBatchSlot_ = candidate;
-                        lastCompletedSlot_ = candidate;
+            auto isSlotReady = [&](int idx) -> bool {
+                if (idx < 0 || idx >= static_cast<int>(kSnapshotSlots)) { return false; }
+                const auto& cs = snapshots_[static_cast<std::size_t>(idx)];
+                if (!cs.valid || !cs.depth) { return false; }
+                if (!cs.readyFence) { return true; }
+                const UINT64 done = cs.readyFence->GetCompletedValue();
+                return done != UINT64_MAX && done >= cs.readyFenceValue;
+            };
+
+            if (tag) {
+                // Authoritative ANR path: match exact source frameId when present.
+                int bestSlot = -1;
+                std::uint64_t bestSeq = 0;
+                for (std::size_t i = 0; i < kSnapshotSlots; ++i) {
+                    if (!isSlotReady(static_cast<int>(i))) { continue; }
+                    if (snapshots_[i].params.source == tag->source) {
+                        bestSlot = static_cast<int>(i);
+                        break;
+                    }
+                    if (snapshots_[i].seq > bestSeq) {
+                        bestSeq = snapshots_[i].seq;
+                        bestSlot = static_cast<int>(i);
+                    }
+                }
+                if (bestSlot >= 0) {
+                    chosenSlot = bestSlot;
+                    lastCompletedSlot_ = bestSlot;
+                    k = tag->index;
+                    mult = (std::max)(1u, tag->count);
+                    if (k + 1u >= mult) {
+                        while (!batchFifo_.empty() && snapshots_[static_cast<std::size_t>(batchFifo_.front())].seq <= snapshots_[static_cast<std::size_t>(bestSlot)].seq) {
+                            batchFifo_.pop_front();
+                        }
+                    }
+                }
+            } else {
+                // Untagged DLSS-G / XeFG path: on burst start (or when starting a new batch),
+                // jump straight to the freshest GPU-completed snapshot and drop superseded ones.
+                if (burstStart || activeBatchSlot_ < 0) {
+                    int freshest = -1;
+                    while (!batchFifo_.empty()) {
+                        const int front = batchFifo_.front();
+                        if (!snapshots_[static_cast<std::size_t>(front)].valid || !snapshots_[static_cast<std::size_t>(front)].depth) {
+                            batchFifo_.pop_front();
+                            continue;
+                        }
+                        if (isSlotReady(front)) {
+                            freshest = front;
+                            batchFifo_.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                    if (freshest >= 0) {
+                        activeBatchSlot_ = freshest;
+                        lastCompletedSlot_ = freshest;
+                        flipInBatch_ = 0;
+                    } else if (burstStart && lastCompletedSlot_ >= 0 && isSlotReady(lastCompletedSlot_)) {
+                        activeBatchSlot_ = lastCompletedSlot_;
                         flipInBatch_ = 0;
                     }
                 }
-            }
-            if (activeBatchSlot_ >= 0) {
-                chosenSlot = activeBatchSlot_;
-                k = flipInBatch_++;
-                mult = (std::max)(1u, snapshots_[static_cast<std::size_t>(chosenSlot)].params.expectedMultiplier);
-                if (k + 1u >= mult) {
-                    activeBatchSlot_ = -1;
-                    flipInBatch_ = 0;
+                if (activeBatchSlot_ >= 0) {
+                    chosenSlot = activeBatchSlot_;
+                    mult = (std::max)(1u, snapshots_[static_cast<std::size_t>(chosenSlot)].params.expectedMultiplier);
+                    k = (std::min)(flipInBatch_, mult - 1u);
+                    ++flipInBatch_;
+                    if (!inBurstMode_ && k + 1u >= mult) {
+                        activeBatchSlot_ = -1;
+                        flipInBatch_ = 0;
+                    }
+                } else if (lastCompletedSlot_ >= 0 && isSlotReady(lastCompletedSlot_)) {
+                    chosenSlot = lastCompletedSlot_;
+                    mult = (std::max)(1u, snapshots_[static_cast<std::size_t>(chosenSlot)].params.expectedMultiplier);
+                    k = mult - 1u;
                 }
-            } else if (lastCompletedSlot_ >= 0 && snapshots_[static_cast<std::size_t>(lastCompletedSlot_)].valid) {
-                // Reuse last completed snapshot instead of dropping a single flip to unwarped.
-                chosenSlot = lastCompletedSlot_;
-                mult = (std::max)(1u, snapshots_[static_cast<std::size_t>(chosenSlot)].params.expectedMultiplier);
-                k = mult - 1u;
+            }
+            if (chosenSlot >= 0) {
+                readingSlot_.store(chosenSlot, std::memory_order_release);
             }
         }
+        struct ReleaseReadPin
+        {
+            std::atomic<int>& pin;
+            ~ReleaseReadPin() { pin.store(-1, std::memory_order_release); }
+        } readPin{ readingSlot_ };
 
         if (chosenSlot < 0) {
             telSkipped_.fetch_add(1, std::memory_order_relaxed);
@@ -1063,17 +1209,41 @@ void main(uint3 id : SV_DispatchThreadID)
             return;
         }
 
+        const double guideAgeMs = (snap.params.captureQpc > 0 && qpcFreq_ > 0)
+            ? (static_cast<double>(nowQpc.QuadPart - snap.params.captureQpc) * 1000.0 / static_cast<double>(qpcFreq_))
+            : 0.0;
+        if (snap.params.captureQpc > 0 && !FreshGuides(guideAgeMs)) {
+            telSkipped_.fetch_add(1, std::memory_order_relaxed);
+            telSkipNoSnap_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+
         const bool isGenerated = (mult > 1u && k + 1u < mult);
         const float phase = isGenerated
             ? (static_cast<float>(k + 1u) / static_cast<float>(mult))
             : 1.0f;
 
         const auto counts = RawMouseInput::Get().Snapshot();
+        std::int64_t sampleX = counts.totalX;
+        std::int64_t sampleY = counts.totalY;
+        // In RTX 50 hardware flip-metering burst mode, stagger generated flips back along
+        // the timestamped mouse history by earlierQpc = burstPeriod * (N - 1 - k) / N
+        // (matching chasmlol's fg_earlier_us) so all N frames follow the real 1000 Hz curve
+        // instead of collapsing to the same camera angle at burst-submission time.
+        if (isGenerated && inBurstMode_ && !tag && smoothedBurstQpc_ > 0) {
+            const std::int64_t earlierQpc = (smoothedBurstQpc_ * static_cast<std::int64_t>(mult - 1u - k)) / static_cast<std::int64_t>(mult);
+            const std::int64_t floorQpc = (snap.params.prevPolledValid && snap.params.prevPolledQpc > 0 &&
+                snap.params.polledQpc >= snap.params.prevPolledQpc)
+                ? (snap.params.prevPolledQpc + ((snap.params.polledQpc - snap.params.prevPolledQpc) * static_cast<std::int64_t>(k + 1u)) / static_cast<std::int64_t>(mult))
+                : snap.params.polledQpc;
+            RawMouseInput::Get().SampleAtQpc(nowQpc.QuadPart - earlierQpc, floorQpc, sampleX, sampleY);
+        }
+
         double lateDx = 0.0;
         double lateDy = 0.0;
         if (!snap.params.overlayVisible) {
             ComputeMouseOnlyFgDelta(
-                counts.totalX, counts.totalY,
+                sampleX, sampleY,
                 snap.params.prevPolledX, snap.params.prevPolledY, snap.params.prevPolledValid,
                 snap.params.polledX, snap.params.polledY,
                 phase, lateDx, lateDy);
@@ -1093,7 +1263,7 @@ void main(uint3 id : SV_DispatchThreadID)
         if (!std::isfinite(totalYaw)) { totalYaw = 0.0f; }
         if (!std::isfinite(totalPitch)) { totalPitch = 0.0f; }
 
-        const float maxRad = std::clamp(settings.fgMaxWarpDegrees, 0.5f, 12.0f) * kDegToRad;
+        const float maxRad = std::clamp(settings.fgMaxWarpDegrees, 0.5f, 25.0f) * kDegToRad;
         const float mag = std::hypot(totalYaw, totalPitch);
         if (mag > maxRad && mag > 1e-6f) {
             const float scale = maxRad / mag;
@@ -1104,14 +1274,14 @@ void main(uint3 id : SV_DispatchThreadID)
         totalPitch += settings.testPitchDegrees * kDegToRad;
 
         // Compact per-Present QPC spacing trace (16 consecutive flips once active, and periodically)
-        // to measure whether hardware flip metering bursts Present1 calls or spaces them evenly.
+        // to verify burst alignment, guide freshness, and staggered mouse deltas.
         if ((flipNum <= 32 || (flipNum % 2400) < 16) && qpcBurstLogged_ < 16) {
             const double pktAgeMs = (counts.lastPacketQpc > 0 && qpcFreq_ > 0)
                 ? (static_cast<double>(nowQpc.QuadPart - counts.lastPacketQpc) * 1000.0 / static_cast<double>(qpcFreq_))
                 : -1.0;
             if (!qpcBurstLine_.empty()) { qpcBurstLine_ += " | "; }
-            qpcBurstLine_ += std::format("dt={:.2f}ms k={}/{} d=({:+.0f},{:+.0f}) deg=({:+.2f},{:+.2f}) age={:.1f}ms",
-                dtMs, k, mult, lateDx, lateDy, totalYaw * kRadToDeg, totalPitch * kRadToDeg, pktAgeMs);
+            qpcBurstLine_ += std::format("dt={:.2f}ms k={}/{} b={} g={:.1f}ms d=({:+.0f},{:+.0f}) deg=({:+.2f},{:+.2f}) age={:.1f}ms",
+                dtMs, k, mult, inBurstMode_ ? 1 : 0, guideAgeMs, lateDx, lateDy, totalYaw * kRadToDeg, totalPitch * kRadToDeg, pktAgeMs);
             ++qpcBurstLogged_;
             if (qpcBurstLogged_ == 16) {
                 logger::info("[Reflex2 QPC] {}", qpcBurstLine_);
@@ -1134,8 +1304,11 @@ void main(uint3 id : SV_DispatchThreadID)
         const sl::Constants renderedConst = (isGenerated && snap.params.prevCameraValid)
             ? InterpolateCameraConstants(snap.params.prevCamera, snap.params.curCamera, phase)
             : snap.params.curCamera;
+        const OrbitArm activeArm = (isGenerated && snap.params.prevCameraValid)
+            ? InterpolateOrbitArm(snap.params.prevOrbitArm, snap.params.curOrbitArm, phase)
+            : snap.params.curOrbitArm;
         const auto renderedCam = ReconstructCameraRelativeMatrices(renderedConst);
-        const auto targetCam = BuildRotatedCamera(renderedConst, totalYaw, totalPitch);
+        const auto targetCam = BuildRotatedCamera(renderedConst, totalYaw, totalPitch, activeArm);
         if (!renderedCam.valid || !targetCam.valid) {
             telSkipped_.fetch_add(1, std::memory_order_relaxed);
             telSkipPassFail_.fetch_add(1, std::memory_order_relaxed);
@@ -1210,21 +1383,24 @@ void main(uint3 id : SV_DispatchThreadID)
         }
 
         ID3D12Resource* hudlessForWarp = backbufferCopy_.Get();
+        ID3D12Resource* cleanSceneTex = (snap.hasClean && snap.clean) ? snap.clean.Get() : nullptr;
         if (uiTex && SUCCEEDED(RecordCleanHudless(device_.Get(), list_.Get(), slot,
-                backbufferCopy_.Get(), uiTex, width, height))) {
+                backbufferCopy_.Get(), uiTex, cleanSceneTex, width, height))) {
             hudlessForWarp = cleanHudless_.Get();
         }
 
         WarpInputs inputs{};
-        inputs.backbuffer = backbufferCopy_.Get();
+        inputs.backbuffer = nullptr;
         inputs.hudless = hudlessForWarp;
         inputs.ui = uiTex;
         inputs.depth = snap.depth.Get();
+        inputs.objects = (snap.hasObjects && snap.objects) ? snap.objects.Get() : nullptr;
         inputs.destination = backbuffer.Get();
         inputs.depthInverted = renderedCam.depthInverted;
         inputs.premultipliedUI = true;
-        // Post-FG runs immediately before native Present, so pointer matrices give the
-        // same latency while letting nvngx_latewarp.dll use its lower-noise gather kernel (< 2 deg).
+        inputs.edgeBlend = settings.edgeBlend;
+        // Post-FG runs immediately before native Present, so pointer matrices give minimal
+        // latency while letting nvngx_latewarp.dll use its lower-noise gather kernel (< 2 deg).
         inputs.useMatrixBuffer = false;
         inputs.noWarpDistance = snap.params.inFirstPerson ? settings.noWarpDistance : 0.0f;
         inputs.renderedWorldToView = renderedCam.worldToView;
