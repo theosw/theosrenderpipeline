@@ -127,6 +127,13 @@ void OverlayUI::ApplySettingsDraft(bool saveAsDefault)
 }
 
 void OverlayUI::RequestFrameGeneration(bool) {}
+void OverlayUI::ConfigureReflex2Live(const TheosRenderPipeline::Reflex2::Settings& settings)
+{
+    OverlayPreview::Scenario().view.reflex2.enabled = settings.enabled;
+    OverlayPreview::Scenario().view.reflex2.requestedBackend = settings.backend;
+}
+void OverlayUI::ResetReflex2Calibration() {}
+void OverlayUI::RefreshReflex2Probe() {}
 // The comparison is live in game; the preview shows the toggle taking effect.
 void OverlayUI::SetNeuralCompare(TheosRenderPipeline::NeuralRendering::CompareSettings compare)
 {

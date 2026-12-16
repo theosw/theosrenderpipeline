@@ -543,8 +543,10 @@ namespace TheosRenderPipeline::SourceDLSSG
 		};
 		void RecordReflex2Warp(ID3D12GraphicsCommandList* list, ID3D12Resource* destination,
 			bool prepared, bool generationAllowed, bool transitionBlocked, bool windowFocused,
-			bool rendererHDR, bool hdrLayersComposed, Reflex2MatrixUpdate& outMatrixUpdate);
+			bool rendererHDR, bool hdrLayersComposed, Reflex2MatrixUpdate& outMatrixUpdate,
+			int& outPostFgSnapshotSlot);
 		void RefreshReflex2MatrixBeforeSubmit(const Reflex2MatrixUpdate& update);
+		void AttachReflex2PostFgHook(IDXGISwapChain* realChain, ID3D12CommandQueue* realQueue);
 		mutable std::mutex reflex2Mutex_;
 		Reflex2::Settings reflex2Settings_{};
 		Reflex2::RuntimeProbeResult reflex2Probe_{};
@@ -554,10 +556,16 @@ namespace TheosRenderPipeline::SourceDLSSG
 		Reflex2::SensitivityCalibrator reflex2Calibrator_{};
 		sl::Constants reflex2PrevCamera_{};
 		bool reflex2PrevCameraValid_{};
+		sl::Constants reflex2FramePrevCamera_{};
+		bool reflex2FramePrevCameraValid_{};
 		std::int64_t reflex2PrevPolledX_{}, reflex2PrevPolledY_{};
 		std::int64_t reflex2FramePolledX_{}, reflex2FramePolledY_{};
+		std::uint64_t reflex2PrevGamePolls_{};
+		bool reflex2SensitivitySeeded_{};
 		bool reflex2FramePrepared_{};
 		bool reflex2LoggedActive_{};
+		std::string reflex2LastLoggedStatus_;
+		std::uint64_t reflex2LogCounter_{};
 		// Renderer-owned HDR output (render thread except the guarded settings/state).
 		mutable std::mutex hdrMutex_;
 		HDROutput::Settings hdrSettings_;

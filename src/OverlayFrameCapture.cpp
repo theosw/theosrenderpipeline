@@ -448,6 +448,7 @@ OverlayUI::FrameView OverlayUI::CaptureFrameView()
     view.neuralObjectsAvailable = TheosRenderPipeline::NeuralObjects::Available();
 #endif
     view.hdr = backend.HDRState();
+    view.reflex2 = backend.Reflex2State();
 
     const auto* performance = PerformanceTuning::GetSingleton();
     view.timingEnabled = performance->TimingEnabled();

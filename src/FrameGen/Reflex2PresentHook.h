@@ -1,0 +1,193 @@
+#pragma once
+
+#include "Reflex2CameraPredictor.h"
+#include "Reflex2LatewarpPass.h"
+#include "Reflex2RuntimeProbe.h"
+#include "Reflex2Settings.h"
+
+#include <d3d12.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <mutex>
+#include <string>
+
+namespace TheosRenderPipeline::Reflex2
+{
+    // Scoped vtable intercept on the real IDXGIFactory / IDXGIFactory2 around
+    // presenter swapchain creation (Streamline DLSS-G, Intel XeFG, or ANR) to
+    // capture the actual underlying DXGI swapchain and the exact D3D12 command
+    // queue that submits its Presents. Restores the factory vtable on scope exit.
+    class NativeSwapChainCaptureScope final
+    {
+    public:
+        explicit NativeSwapChainCaptureScope(IDXGIFactory* factory);
+        ~NativeSwapChainCaptureScope();
+        NativeSwapChainCaptureScope(const NativeSwapChainCaptureScope&) = delete;
+        NativeSwapChainCaptureScope& operator=(const NativeSwapChainCaptureScope&) = delete;
+
+        // Non-owning swapchain pointer (never AddRef'd, so presenter refcount probes stay exact).
+        IDXGISwapChain* SwapChain() const noexcept { return capturedChain_; }
+        ID3D12CommandQueue* Queue() const noexcept { return capturedQueue_.Get(); }
+
+    private:
+        static HRESULT STDMETHODCALLTYPE HookCreateSwapChain(
+            IDXGIFactory* self, IUnknown* pDevice, DXGI_SWAP_CHAIN_DESC* pDesc, IDXGISwapChain** ppSwapChain);
+        static HRESULT STDMETHODCALLTYPE HookCreateSwapChainForHwnd(
+            IDXGIFactory2* self, IUnknown* pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc,
+            const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc, IDXGIOutput* pRestrictToOutput,
+            IDXGISwapChain1** ppSwapChain);
+
+        using FnCreateSwapChain = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
+        using FnCreateSwapChainForHwnd = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, HWND,
+            const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
+
+        void** vtable_{};
+        FnCreateSwapChain origCreateSwapChain_{};
+        FnCreateSwapChainForHwnd origCreateSwapChainForHwnd_{};
+        bool hookedCreate_{};
+        bool hookedCreateForHwnd_{};
+        IDXGISwapChain* capturedChain_{};
+        Microsoft::WRL::ComPtr<ID3D12CommandQueue> capturedQueue_;
+    };
+
+    struct PostFgFrameParams
+    {
+        Settings settings{};
+        SensitivityCalibrator::Snapshot calibration{};
+        sl::Constants curCamera{};
+        sl::Constants prevCamera{};
+        bool prevCameraValid{};
+        std::int64_t polledX{};
+        std::int64_t polledY{};
+        unsigned expectedMultiplier{ 1 };
+        bool inFirstPerson{};
+        bool overlayVisible{};
+        bool depthInverted{};
+        ID3D12Resource* depth{};
+        ID3D12Resource* ui{};
+        ID3D12Resource* hudless{};
+    };
+
+    struct PostFgTelemetry
+    {
+        bool attached{};
+        bool activeLastPresent{};
+        bool nvidiaRuntimeReady{};
+        BackendMode activeBackend{ BackendMode::BuiltinShader };
+        std::string status;
+        std::uint64_t warpedPresents{};
+        std::uint64_t skippedPresents{};
+        float lastYawDegrees{};
+        float lastPitchDegrees{};
+        std::int64_t lastLateRawX{};
+        std::int64_t lastLateRawY{};
+    };
+
+    // Intercepts Present / Present1 on the real DXGI swapchain underneath DLSS-G,
+    // XeFG, or ANR so every generated frame and every real frame is warped to the
+    // latest raw mouse orientation right before display flip, using private
+    // double-buffered depth/UI/hudless copies for zero cross-thread barrier races.
+    class PostFgPresentHook final
+    {
+    public:
+        static PostFgPresentHook& Get();
+
+        // Attaches to the active real DXGI swapchain (non-owning) and its present queue.
+        bool Attach(ID3D12Device* device, IDXGISwapChain* realChain, ID3D12CommandQueue* realQueue,
+            const RuntimeProbeResult& probe, const std::filesystem::path& logDir);
+
+        void ConfigureRuntime(const RuntimeProbeResult& probe, const std::filesystem::path& logDir);
+
+        // Records GPU-to-GPU copies of depth/UI/hudless into a private snapshot slot
+        // on the caller's command list (all inputs enter and leave COMMON state).
+        // Returns the snapshot slot index (>= 0) to commit after Submit, or -1 if skipped.
+        int RecordFrameSnapshot(ID3D12Device* device, ID3D12GraphicsCommandList* list,
+            const PostFgFrameParams& params);
+
+        // Publishes the recorded snapshot slot once the caller's command list has been
+        // submitted with (readyFence, readyFenceValue).
+        void PublishFrameSnapshot(int snapshotSlot, ID3D12Fence* readyFence, UINT64 readyFenceValue);
+
+        // Disables post-FG warping for upcoming presents (e.g. menu open, paused, FG off).
+        void Pause(const char* reason = nullptr);
+
+        // Drains all in-flight post-FG warp GPU work (must be called in Quiesce / Resize).
+        void Drain();
+
+        // Detaches from the current swapchain and releases all owned GPU resources.
+        void Detach();
+
+        bool Attached() const noexcept { return activeChain_.load(std::memory_order_acquire) != nullptr; }
+        PostFgTelemetry Telemetry() const;
+
+    private:
+        PostFgPresentHook() = default;
+        ~PostFgPresentHook();
+        PostFgPresentHook(const PostFgPresentHook&) = delete;
+        PostFgPresentHook& operator=(const PostFgPresentHook&) = delete;
+
+        static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* self, UINT syncInterval, UINT flags);
+        static HRESULT STDMETHODCALLTYPE HookPresent1(IDXGISwapChain1* self, UINT syncInterval, UINT flags,
+            const DXGI_PRESENT_PARAMETERS* presentParams);
+
+        void OnBeforeNativePresent(IDXGISwapChain* chain, UINT flags);
+        HRESULT EnsureCommandRing(ID3D12Device* device);
+        HRESULT EnsureBackbufferCopy(ID3D12Device* device, UINT width, UINT height, DXGI_FORMAT format);
+        HRESULT EnsureSnapshotTextures(ID3D12Device* device, std::size_t idx,
+            ID3D12Resource* depth, ID3D12Resource* ui, ID3D12Resource* hudless);
+        void WaitForFenceValue(UINT64 target);
+
+        static constexpr std::size_t kSnapshotSlots = 3;
+
+        struct SnapshotSlot
+        {
+            Microsoft::WRL::ComPtr<ID3D12Resource> depth;
+            Microsoft::WRL::ComPtr<ID3D12Resource> ui;
+            Microsoft::WRL::ComPtr<ID3D12Resource> hudless;
+            bool hasUI{};
+            bool hasHudless{};
+            PostFgFrameParams params{};
+            Microsoft::WRL::ComPtr<ID3D12Fence> readyFence;
+            UINT64 readyFenceValue{};
+            UINT64 lastReadFenceValue{};
+            bool valid{};
+        };
+
+        std::atomic<IDXGISwapChain*> activeChain_{ nullptr };
+        std::atomic<bool> warpArmed_{ false };
+
+        mutable std::mutex mutex_;
+        Microsoft::WRL::ComPtr<ID3D12Device> device_;
+        Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
+        std::array<Microsoft::WRL::ComPtr<ID3D12CommandAllocator>, SourceDLSSG::kCommandSlots> allocators_;
+        Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list_;
+        Microsoft::WRL::ComPtr<ID3D12Fence> fence_;
+        HANDLE fenceEvent_{};
+        UINT64 fenceValue_{ 0 };
+        std::array<UINT64, SourceDLSSG::kCommandSlots> slotFenceValues_{};
+        std::size_t slotCursor_{ 0 };
+
+        Microsoft::WRL::ComPtr<ID3D12Resource> backbufferCopy_;
+        UINT copyWidth_{};
+        UINT copyHeight_{};
+        DXGI_FORMAT copyFormat_{ DXGI_FORMAT_UNKNOWN };
+
+        LatewarpPass pass_;
+        RuntimeProbeResult probe_{};
+        std::filesystem::path logDir_;
+
+        std::array<SnapshotSlot, kSnapshotSlots> snapshots_{};
+        int publishedSlot_{ -1 };
+        std::size_t recordCursor_{ 0 };
+        unsigned presentIndexInFrame_{ 0 };
+        bool loggedFirstActive_{ false };
+        bool loggedFirstFailure_{ false };
+
+        PostFgTelemetry telemetry_{};
+    };
+}

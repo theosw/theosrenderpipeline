@@ -391,6 +391,21 @@ void OverlayUI::RequestFrameGeneration(bool enabled)
     SourceFrameGeneration::GetSingleton()->RequestRuntimeInterpolation(enabled);
 }
 
+void OverlayUI::ConfigureReflex2Live(const TheosRenderPipeline::Reflex2::Settings& settings)
+{
+    TheosRenderPipeline::SourceDLSSG::Backend::Get().ConfigureReflex2(settings);
+}
+
+void OverlayUI::ResetReflex2Calibration()
+{
+    TheosRenderPipeline::SourceDLSSG::Backend::Get().ResetReflex2Calibration();
+}
+
+void OverlayUI::RefreshReflex2Probe()
+{
+    TheosRenderPipeline::SourceDLSSG::Backend::Get().RefreshReflex2Probe();
+}
+
 void OverlayUI::SetNeuralCompare(TheosRenderPipeline::NeuralRendering::CompareSettings compare)
 {
     TheosRenderPipeline::SourceDLSSG::Backend::Get().ConfigureNeuralCompare(compare);

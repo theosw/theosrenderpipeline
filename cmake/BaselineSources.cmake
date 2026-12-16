@@ -111,6 +111,8 @@ set(ARP_BASELINE_SOURCES
     src/FrameGen/Reflex2CameraPredictor.h
     src/FrameGen/Reflex2LatewarpPass.h
     src/FrameGen/Reflex2LatewarpPass.cpp
+    src/FrameGen/Reflex2PresentHook.h
+    src/FrameGen/Reflex2PresentHook.cpp
     src/WorldAttachedUIHooks.h
     src/WorldAttachedUIHooks.cpp
     src/DRS.cpp

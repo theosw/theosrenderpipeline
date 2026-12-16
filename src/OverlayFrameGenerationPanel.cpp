@@ -102,6 +102,18 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
             : !frameGenerationRuntimeActive ? TR("Recompose requested")
             : sourceState.options.enableUserInterfaceRecomposition == sl::eTrue ? TR("Recomposed by DLSS-G")
                                                                                   : TR("Waiting for HUD-less and UI layers"));
+        if (view.reflex2.enabled || settingsDraft.sourceDLSSG.reflex2.enabled)
+        {
+            const auto& r2 = view.reflex2;
+            DrawSettingsValue(TR("Reflex 2"), r2.status.c_str());
+            if (r2.warpedFrames > 0 || r2.fgWarpedFrames > 0)
+            {
+                ImGui::TextDisabled(TR("Warped: %llu native | %llu FG | last %+.2f deg, %+.2f deg"),
+                    static_cast<unsigned long long>(r2.warpedFrames),
+                    static_cast<unsigned long long>(r2.fgWarpedFrames),
+                    r2.lastYawDegrees, r2.lastPitchDegrees);
+            }
+        }
         if (anr)
         {
             if (!view.anrRuntimeSummary.empty())
@@ -169,7 +181,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
         auto& draft = settingsDraft.sourceDLSSG;
         auto& request = draft.generation;
         const auto& style = ImGui::GetStyle();
-        const float label = LabelWidth({TR("Frame generation"), TR("Frame limit"), TR("Scene change"), TR("Flip metering")});
+        const float label = LabelWidth({TR("Frame generation"), TR("Frame limit"), TR("Scene change"), TR("Flip metering"), TR("1P weapon mask")});
         // Stepped aside for Smooth Motion: the red notice above already says why and how to undo it.
         if (!sourceDLSSGActive && !view.steppedAside)
         {
@@ -418,6 +430,138 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
         else if (editIntel && draft.preset == SD::DlssgPreset::C)
         {
             ImGui::TextDisabled("%s", TR("Lite is NVIDIA only; XeFG runs it as Interpolate."));
+        }
+
+        // Reflex 2 Frame Warp settings (live-applied; Save as default keeps them).
+        ImGui::Spacing();
+        {
+            namespace R2 = TheosRenderPipeline::Reflex2;
+            auto& r2 = draft.reflex2;
+            bool r2LiveChanged = false;
+            if (BeginSettingRows("fgReflex2", label))
+            {
+                SettingRow(TR("Reflex 2"), nullptr, false, false, [&] {
+                    bool changed = ImGui::Checkbox("##r2Enabled", &r2.enabled);
+                    DrawSettingsHelp(TR("Reflex 2 Frame Warp reprojects each frame to the latest raw mouse aim right before display. "
+                                        "Drop nvngx_latewarp.dll into SKSE\\Plugins\\TheosRenderPipeline\\Reflex2\\ for NVIDIA's runtime, "
+                                        "or use the Built-in D3D12 shader. Takes effect immediately; Save as default keeps it."));
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+                    const char* backends[] = {
+                        TR("Auto (NVIDIA if present, else Built-in)"),
+                        "NVIDIA nvngx_latewarp.dll",  // not translated: product name
+                        TR("Built-in D3D12 shader"),
+                    };
+                    int backendIdx = std::clamp(static_cast<int>(r2.backend), 0, 2);
+                    if (ImGui::Combo("##r2Backend", &backendIdx, backends, 3))
+                    {
+                        r2.backend = static_cast<R2::BackendMode>(backendIdx);
+                        changed = true;
+                    }
+                    r2LiveChanged |= changed;
+                    return changed;
+                });
+                SettingRow(TR("With frame gen"), nullptr, false, !r2.enabled, [&] {
+                    const bool changed = ImGui::Checkbox("##r2WithFG", &r2.allowWithFrameGen);
+                    DrawSettingsHelp(TR("Warps every generated and real frame right before display flip (DLSS-G, XeFG, and ANR), "
+                                        "keeping the HUD stationary without disturbing optical flow."));
+                    ImGui::SameLine();
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextDisabled("%s", TR("warp generated & real frames"));
+                    r2LiveChanged |= changed;
+                    return changed;
+                });
+                SettingRow(TR("Warp strength"), nullptr, false, !r2.enabled, [&] {
+                    const bool atDefault = std::abs(r2.strength - 1.0f) < 0.001f;
+                    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() - style.ItemSpacing.x);
+                    bool changed = ImGui::SliderFloat("##r2Strength", &r2.strength, 0.0f, 2.0f, "%.2f");
+                    DrawSettingsHelp(TR("Scales the late mouse reprojection angle. 1.00 matches 1:1 mouse movement."));
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(atDefault);
+                    if (UndoButton("##r2StrengthDefault"))
+                    {
+                        r2.strength = 1.0f;
+                        changed = true;
+                    }
+                    ImGui::EndDisabled();
+                    r2LiveChanged |= changed;
+                    return changed;
+                });
+                SettingRow(TR("Max warp angle"), nullptr, false, !r2.enabled, [&] {
+                    const bool changed = ImGui::SliderFloat("##r2MaxAngle", &r2.maxWarpDegrees, 1.0f, 25.0f, TR("%.1f deg"));
+                    DrawSettingsHelp(TR("Caps the maximum reprojection angle per flip to limit edge disocclusion on fast flicks."));
+                    r2LiveChanged |= changed;
+                    return changed;
+                });
+                SettingRow(TR("1P weapon mask"), nullptr, false, !r2.enabled, [&] {
+                    const bool changed = ImGui::SliderFloat("##r2WeaponMask", &r2.noWarpDistance, 0.0f, 200.0f,
+                        r2.noWarpDistance < 0.5f ? TR("Off") : TR("%.0f units"));
+                    DrawSettingsHelp(TR("Depth threshold (Skyrim units; ~55 = 0.8 m) keeping 1st-person arms and weapons unwarped. 0 turns it off."));
+                    r2LiveChanged |= changed;
+                    return changed;
+                });
+                SettingRow(TR("3rd person"), nullptr, false, !r2.enabled, [&] {
+                    const bool changed = ImGui::Checkbox("##r2ThirdPerson", &r2.allowThirdPerson);
+                    DrawSettingsHelp(TR("Allow Frame Warp while in 3rd-person camera (experimental; orbit parallax can shift around the character)."));
+                    ImGui::SameLine();
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextDisabled("%s", TR("experimental"));
+                    r2LiveChanged |= changed;
+                    return changed;
+                });
+                ImGui::EndTable();
+            }
+
+            if (ImGui::TreeNode(TR("Reflex 2 test & diagnostics")))
+            {
+                const auto& st = view.reflex2;
+                if (ImGui::SliderFloat(TR("Test yaw offset (session)"), &reflex2TestYaw_, -10.0f, 10.0f, TR("%.2f deg"))) { r2LiveChanged = true; }
+                if (ImGui::SliderFloat(TR("Test pitch offset (session)"), &reflex2TestPitch_, -10.0f, 10.0f, TR("%.2f deg"))) { r2LiveChanged = true; }
+                if (ImGui::Checkbox(TR("Use GPU MatrixBuffer"), &r2.useMatrixBuffer)) { r2LiveChanged = true; }
+                DrawSettingsHelp(TR("Uploads warp matrices via a GPU buffer instead of pointer matrices (NVIDIA backend). Off uses NVIDIA's lower-noise gather kernel for small turns."));
+                if (ImGui::SmallButton(TR("Reset test offset")))
+                {
+                    reflex2TestYaw_ = 0.0f;
+                    reflex2TestPitch_ = 0.0f;
+                    r2LiveChanged = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton(TR("Recalibrate mouse"))) { ResetReflex2Calibration(); }
+                ImGui::SameLine();
+                if (ImGui::SmallButton(TR("Rescan DLL"))) { RefreshReflex2Probe(); }
+
+                ImGui::TextWrapped(TR("Runtime: %s"),
+                    st.runtimeSummary.empty()
+                        ? TR("nvngx_latewarp.dll not found (drop into SKSE\\Plugins\\TheosRenderPipeline\\Reflex2\\)")
+                        : st.runtimeSummary.c_str());
+                ImGui::TextWrapped(TR("Backend: %s | raw input: %s (%llu pkts, %llu polls)"),
+                    st.activeLastFrame ? R2::BackendModeName(st.activeBackend) : TR("idle"),
+                    st.rawInputActive ? TR("active") : TR("stopped"),
+                    static_cast<unsigned long long>(st.rawPackets),
+                    static_cast<unsigned long long>(st.gamePolls));
+                ImGui::Text(TR("Warped: %llu native | %llu FG | %llu skipped | raw (%+lld, %+lld)"),
+                    static_cast<unsigned long long>(st.warpedFrames),
+                    static_cast<unsigned long long>(st.fgWarpedFrames),
+                    static_cast<unsigned long long>(st.skippedFrames),
+                    static_cast<long long>(st.lastLateRawX),
+                    static_cast<long long>(st.lastLateRawY));
+                ImGui::Text(TR("Calibration: X=%s (%.4f deg/cnt, n=%u) | Y=%s (%.4f deg/cnt, n=%u)"),
+                    st.calibratedX ? TR("locked") : TR("seeded"),
+                    st.degPerCountX, st.samplesX,
+                    st.calibratedY ? TR("locked") : TR("seeded"),
+                    st.degPerCountY, st.samplesY);
+                ImGui::TreePop();
+            }
+
+            if (r2LiveChanged)
+            {
+                auto live = r2;
+                live.testYawDegrees = reflex2TestYaw_;
+                live.testPitchDegrees = reflex2TestPitch_;
+                ConfigureReflex2Live(live);
+                r2.testYawDegrees = 0.0f;
+                r2.testPitchDegrees = 0.0f;
+            }
         }
 
         // XeFG's own settings, together at the bottom.

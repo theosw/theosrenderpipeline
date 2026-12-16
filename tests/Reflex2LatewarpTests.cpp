@@ -116,10 +116,12 @@ namespace
         orig.enabled = true;
         orig.backend = BackendMode::NvidiaLatewarp;
         orig.runtimePath = "TheosRenderPipeline/Reflex2/nvngx_latewarp.dll";
+        orig.allowWithFrameGen = false;
         orig.allowThirdPerson = true;
         orig.useMatrixBuffer = true;
         orig.strength = 1.25f;
         orig.maxWarpDegrees = 15.0f;
+        orig.noWarpDistance = 72.5f;
         orig.testYawDegrees = 4.5f;   // Session-only; must not persist.
         orig.testPitchDegrees = -2.0f;
 
@@ -128,10 +130,12 @@ namespace
         CHECK(loaded.enabled == true);
         CHECK(loaded.backend == BackendMode::NvidiaLatewarp);
         CHECK(loaded.runtimePath == orig.runtimePath);
+        CHECK(loaded.allowWithFrameGen == false);
         CHECK(loaded.allowThirdPerson == true);
         CHECK(loaded.useMatrixBuffer == true);
         CHECK(std::abs(loaded.strength - 1.25f) < 1e-4f);
         CHECK(std::abs(loaded.maxWarpDegrees - 15.0f) < 1e-4f);
+        CHECK(std::abs(loaded.noWarpDistance - 72.5f) < 1e-4f);
         CHECK(loaded.testYawDegrees == 0.0f);
         CHECK(loaded.testPitchDegrees == 0.0f);
 
@@ -139,10 +143,12 @@ namespace
         bad.backend = static_cast<BackendMode>(99);
         bad.strength = -5.0f;
         bad.maxWarpDegrees = 100.0f;
+        bad.noWarpDistance = -10.0f;
         const Settings clean = SanitizeSettings(bad);
         CHECK(clean.backend == BackendMode::Auto);
         CHECK(clean.strength == 0.0f);
         CHECK(clean.maxWarpDegrees == 25.0f);
+        CHECK(clean.noWarpDistance == 0.0f);
     }
 
     void TestRuntimeProbe()
@@ -262,6 +268,13 @@ namespace
                 CHECK(MeasureCameraRotation(cam, rotatedC, measYaw, measPitch));
                 CHECK(std::abs(measYaw - 3.0f * kDegToRad) < 1e-3f);
                 CHECK(std::abs(measPitch - (-2.0f * kDegToRad)) < 1e-3f);
+
+                // InterpolateCameraConstants halfway between cam and rotatedC recovers half the angle.
+                const auto midC = InterpolateCameraConstants(cam, rotatedC, 0.5f);
+                float midYaw{}, midPitch{};
+                CHECK(MeasureCameraRotation(cam, midC, midYaw, midPitch));
+                CHECK(std::abs(midYaw - 1.5f * kDegToRad) < 1e-3f);
+                CHECK(std::abs(midPitch - (-1.0f * kDegToRad)) < 1e-3f);
             }
         }
     }
@@ -269,6 +282,13 @@ namespace
     void TestSensitivityCalibration()
     {
         SensitivityCalibrator cal;
+        // Pre-seeded default predicts immediately on frame 1 even before online calibration locks.
+        float seededYaw{}, seededPitch{};
+        CHECK(cal.Predict(10, -10, 1.0f, 12.0f, seededYaw, seededPitch));
+        CHECK(seededYaw > 0.01f && seededPitch > 0.01f);
+        cal.SeedDefault(0.0020f, -0.0020f);
+        CHECK(std::abs(cal.State().radPerCountX - 0.0020f) < 1e-5f);
+
         const float trueRadX = 0.0022f;
         const float trueRadY = -0.0019f; // Normal (non-inverted) mouse: +dy looks down (-pitch).
 
@@ -353,6 +373,14 @@ namespace
         void* ptr = nullptr;
         CHECK(NVSDK_NGX_SUCCEED(params.Get("Latewarp.WorldToViewMatrix", &ptr)) && ptr == m0);
         CHECK(NVSDK_NGX_SUCCEED(params.Get("Latewarp.PrevRenderedViewToClipMatrix", &ptr)) && ptr == m3);
+
+        // Verify post-FG Backbuffer delta-blend binding.
+        auto* fakeBack = reinterpret_cast<ID3D12Resource*>(static_cast<std::uintptr_t>(0x5000));
+        b.backbuffer = fakeBack;
+        PopulateNgxParameters(&params, b);
+        CHECK(NVSDK_NGX_SUCCEED(params.Get("Latewarp.Backbuffer", &gotRes)) && gotRes == fakeBack);
+        CHECK(NVSDK_NGX_SUCCEED(params.Get("Latewarp.Backbuffer.Subrect.Width", &u)) && u == 2560u);
+        CHECK(NVSDK_NGX_SUCCEED(params.Get("Latewarp.Backbuffer.Subrect.Height", &u)) && u == 1440u);
     }
 
     void TestBuiltinD3D12WarpExecution()
@@ -468,13 +496,33 @@ namespace
                 uiPixels[idx + 3] = 255;
             }
         }
-        // Uniform mid-scene depth.
-        std::vector<float> depthPixels(kW * kH, 0.5f);
+        // Depth: bottom half (y >= 96) is near foreground (d = 0.25 -> viewZ < 0.5), rest is far (d = 0.99).
+        std::vector<float> depthPixels(kW * kH, 0.99f);
+        for (UINT y = 96; y < kH; ++y) {
+            for (UINT x = 0; x < kW; ++x) {
+                depthPixels[static_cast<std::size_t>(y) * kW + x] = 0.25f;
+            }
+        }
 
-        ComPtr<ID3D12Resource> s1, s2, s3;
+        // Combined FG backbuffer = world + green crosshair at (64,64) to test Backbuffer delta-blend too.
+        ComPtr<ID3D12Resource> backbuf;
+        CHECK(createTex(DXGI_FORMAT_R8G8B8A8_UNORM, backbuf));
+        std::vector<std::uint8_t> backPixels = hudPixels;
+        for (UINT y = 63; y <= 65; ++y) {
+            for (UINT x = 63; x <= 65; ++x) {
+                const std::size_t idx = (static_cast<std::size_t>(y) * kW + x) * 4;
+                backPixels[idx + 0] = 0;
+                backPixels[idx + 1] = 255;
+                backPixels[idx + 2] = 0;
+                backPixels[idx + 3] = 255;
+            }
+        }
+
+        ComPtr<ID3D12Resource> s1, s2, s3, s4;
         uploadTex(hudless.Get(), hudPixels.data(), 4, s1);
         uploadTex(ui.Get(), uiPixels.data(), 4, s2);
         uploadTex(depth.Get(), depthPixels.data(), 4, s3);
+        uploadTex(backbuf.Get(), backPixels.data(), 4, s4);
 
         const auto cam = MakeTestCamera(false, false);
         const float yawDeg = 5.0f;
@@ -482,12 +530,14 @@ namespace
         const auto target = BuildRotatedCamera(cam, yawDeg * kDegToRad, 0.0f);
 
         WarpInputs in{};
-        in.hudless = hudless.Get();
+        in.backbuffer = backbuf.Get();
+        in.hudless = backbuf.Get();
         in.depth = depth.Get();
         in.ui = ui.Get();
         in.destination = dest.Get();
         in.depthInverted = false;
         in.premultipliedUI = true;
+        in.noWarpDistance = 0.5f; // Masks y >= 96 (near foreground), warps y < 96 (far world).
         in.renderedWorldToView = rendered.worldToView;
         in.renderedViewToClip = rendered.viewToClip;
         in.targetWorldToView = target.worldToView;
@@ -564,6 +614,17 @@ namespace
         const double expectedShiftPx = 0.5 * kW * std::tan(yawDeg * kDegToRad) * rendered.viewToClip._11;
         const double expectedX = 64.0 - expectedShiftPx;
         CHECK(std::abs(actualX - expectedX) < 1.5);
+
+        // 3. Foreground row y=110 (depth 0.25 < threshold for dist=0.5) must be masked and stay UNWARPED at x ~ 64!
+        double fgCentroidX = 0.0;
+        double fgWeight = 0.0;
+        for (UINT x = 0; x < kW; ++x) {
+            const double r = pixelAt(x, 110)[0];
+            fgCentroidX += static_cast<double>(x) * r;
+            fgWeight += r;
+        }
+        CHECK(fgWeight > 200.0);
+        CHECK(std::abs((fgCentroidX / fgWeight) - 64.0) < 0.5);
 
         const D3D12_RANGE noWrite{ 0, 0 };
         readback->Unmap(0, &noWrite);

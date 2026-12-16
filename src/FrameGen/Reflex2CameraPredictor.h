@@ -245,11 +245,56 @@ namespace TheosRenderPipeline::Reflex2
         return true;
     }
 
+    // Interpolates camera orientation between `prev` and `cur` by `phase` in [0, 1]
+    // for intermediate generated frames (e.g. phase = (k + 1) / N).
+    inline sl::Constants InterpolateCameraConstants(const sl::Constants& prev, const sl::Constants& cur, float phase) noexcept
+    {
+        using namespace DirectX;
+        const float t = std::clamp(std::isfinite(phase) ? phase : 1.0f, 0.0f, 1.0f);
+        if (t >= 0.9999f) { return cur; }
+        if (t <= 0.0001f) { return prev; }
+        auto slerpDir = [&](const sl::float3& a, const sl::float3& b) {
+            const XMVECTOR va = XMVector3Normalize(XMVectorSet(a.x, a.y, a.z, 0.0f));
+            const XMVECTOR vb = XMVector3Normalize(XMVectorSet(b.x, b.y, b.z, 0.0f));
+            const float dot = std::clamp(XMVectorGetX(XMVector3Dot(va, vb)), -1.0f, 1.0f);
+            if (dot > 0.9999f || dot < -0.9999f) {
+                return XMVector3Normalize(XMVectorLerp(va, vb, t));
+            }
+            const float theta = std::acos(dot);
+            const float sinTheta = std::sin(theta);
+            const float wa = std::sin((1.0f - t) * theta) / sinTheta;
+            const float wb = std::sin(t * theta) / sinTheta;
+            return XMVector3Normalize(XMVectorAdd(XMVectorScale(va, wa), XMVectorScale(vb, wb)));
+        };
+        XMVECTOR fwd = slerpDir(prev.cameraFwd, cur.cameraFwd);
+        XMVECTOR right = slerpDir(prev.cameraRight, cur.cameraRight);
+        XMVECTOR up = slerpDir(prev.cameraUp, cur.cameraUp);
+        right = XMVector3Normalize(XMVectorSubtract(right, XMVectorScale(fwd, XMVectorGetX(XMVector3Dot(right, fwd)))));
+        up = XMVector3Normalize(XMVectorSubtract(
+            XMVectorSubtract(up, XMVectorScale(fwd, XMVectorGetX(XMVector3Dot(up, fwd)))),
+            XMVectorScale(right, XMVectorGetX(XMVector3Dot(up, right)))));
+
+        sl::Constants out = cur;
+        XMFLOAT3 f{}, r{}, u{};
+        XMStoreFloat3(&f, fwd);
+        XMStoreFloat3(&r, right);
+        XMStoreFloat3(&u, up);
+        out.cameraFwd = { f.x, f.y, f.z };
+        out.cameraRight = { r.x, r.y, r.z };
+        out.cameraUp = { u.x, u.y, u.z };
+        return out;
+    }
+
     // Online sensitivity calibrator that learns radians-per-raw-mouse-count for X and Y
     // (including Y sign for inverted-mouse users) directly from observed camera turns.
+    // Pre-seeded with Skyrim's typical mouse sensitivity so warping works on frame 1
+    // and smoothly converges to the user's exact DPI/mod sensitivity as they turn.
     class SensitivityCalibrator
     {
     public:
+        static constexpr float kDefaultRadPerCountX = 0.0018f;
+        static constexpr float kDefaultRadPerCountY = -0.0018f;
+
         struct Snapshot
         {
             float radPerCountX{};
@@ -259,6 +304,22 @@ namespace TheosRenderPipeline::Reflex2
             bool calibratedX{};
             bool calibratedY{};
         };
+
+        SensitivityCalibrator() noexcept
+        {
+            axisX_.fallback = kDefaultRadPerCountX;
+            axisY_.fallback = kDefaultRadPerCountY;
+        }
+
+        void SeedDefault(float radPerCountX, float radPerCountY) noexcept
+        {
+            if (std::isfinite(radPerCountX) && std::abs(radPerCountX) >= 1e-5f && std::abs(radPerCountX) <= 0.05f) {
+                axisX_.fallback = radPerCountX;
+            }
+            if (std::isfinite(radPerCountY) && std::abs(radPerCountY) >= 1e-5f && std::abs(radPerCountY) <= 0.05f) {
+                axisY_.fallback = radPerCountY;
+            }
+        }
 
         void Reset() noexcept
         {
@@ -274,31 +335,25 @@ namespace TheosRenderPipeline::Reflex2
 
         // Predicts (deltaYawRad, deltaPitchRad) from unconsumed late raw mouse counts,
         // applying user strength scale and clamping to maxWarpDegrees.
+        // Uses calibrated estimates when locked, falling back to seeded defaults on frame 1.
         bool Predict(std::int64_t lateDeltaX, std::int64_t lateDeltaY,
             float strength, float maxWarpDegrees,
             float& outYawRad, float& outPitchRad) const noexcept
         {
-            outYawRad = 0.0f;
-            outPitchRad = 0.0f;
             const float scale = std::clamp(strength, 0.0f, 3.0f);
             const float maxRad = std::clamp(maxWarpDegrees, 0.5f, 30.0f) * kDegToRad;
-            bool any = false;
-            if (axisX_.Calibrated()) {
-                outYawRad = std::clamp(static_cast<float>(lateDeltaX) * axisX_.estimate * scale, -maxRad, maxRad);
-                any = true;
-            }
-            if (axisY_.Calibrated()) {
-                outPitchRad = std::clamp(static_cast<float>(lateDeltaY) * axisY_.estimate * scale, -maxRad, maxRad);
-                any = true;
-            }
-            return any;
+            const float rx = axisX_.Effective();
+            const float ry = axisY_.Effective();
+            outYawRad = std::clamp(static_cast<float>(lateDeltaX) * rx * scale, -maxRad, maxRad);
+            outPitchRad = std::clamp(static_cast<float>(lateDeltaY) * ry * scale, -maxRad, maxRad);
+            return std::abs(rx) > 1e-6f || std::abs(ry) > 1e-6f;
         }
 
         Snapshot State() const noexcept
         {
             return {
-                axisX_.estimate,
-                axisY_.estimate,
+                axisX_.Effective(),
+                axisY_.Effective(),
                 axisX_.samples,
                 axisY_.samples,
                 axisX_.Calibrated(),
@@ -314,6 +369,7 @@ namespace TheosRenderPipeline::Reflex2
             std::array<float, kWindow> recent{};
             std::size_t recentCount{};
             std::size_t recentWrite{};
+            float fallback{};
             float estimate{};
             std::uint32_t samples{};
 
@@ -327,6 +383,7 @@ namespace TheosRenderPipeline::Reflex2
             }
 
             bool Calibrated() const noexcept { return samples >= kMinSamples && std::abs(estimate) > 1e-6f; }
+            float Effective() const noexcept { return Calibrated() ? estimate : fallback; }
 
             void Observe(std::int64_t rawDelta, float measuredRad) noexcept
             {

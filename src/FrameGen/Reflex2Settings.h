@@ -33,11 +33,15 @@ namespace TheosRenderPipeline::Reflex2
         bool enabled{ false };
         BackendMode backend{ BackendMode::Auto };
         std::string runtimePath;
+        bool allowWithFrameGen{ true };
         bool allowThirdPerson{ false };
         bool useMatrixBuffer{ false };
         float strength{ 1.0f };
         float maxWarpDegrees{ 12.0f };
-        // Session-only Lab verification offsets (degrees); never persisted to INI.
+        // Depth-based 1st-person no-warp mask distance in Skyrim world units (~1.43 cm/unit;
+        // 55 units ~ 78 cm covers first-person arms and held weapons). 0 disables the mask.
+        float noWarpDistance{ 55.0f };
+        // Session-only verification offsets (degrees); never persisted to INI.
         float testYawDegrees{ 0.0f };
         float testPitchDegrees{ 0.0f };
 
@@ -49,6 +53,7 @@ namespace TheosRenderPipeline::Reflex2
         if (!ValidBackendMode(static_cast<int>(s.backend))) { s.backend = BackendMode::Auto; }
         s.strength = std::clamp(std::isfinite(s.strength) ? s.strength : 1.0f, 0.0f, 2.5f);
         s.maxWarpDegrees = std::clamp(std::isfinite(s.maxWarpDegrees) ? s.maxWarpDegrees : 12.0f, 0.5f, 25.0f);
+        s.noWarpDistance = std::clamp(std::isfinite(s.noWarpDistance) ? s.noWarpDistance : 55.0f, 0.0f, 250.0f);
         s.testYawDegrees = std::clamp(std::isfinite(s.testYawDegrees) ? s.testYawDegrees : 0.0f, -15.0f, 15.0f);
         s.testPitchDegrees = std::clamp(std::isfinite(s.testPitchDegrees) ? s.testPitchDegrees : 0.0f, -15.0f, 15.0f);
         return s;
@@ -64,10 +69,12 @@ namespace TheosRenderPipeline::Reflex2
         if (const char* path = ini.GetValue(section, "RuntimePath", nullptr); path && *path) {
             s.runtimePath = path;
         }
+        s.allowWithFrameGen = ini.GetBoolValue(section, "AllowWithFrameGen", true);
         s.allowThirdPerson = ini.GetBoolValue(section, "AllowThirdPerson", false);
         s.useMatrixBuffer = ini.GetBoolValue(section, "UseMatrixBuffer", false);
         s.strength = static_cast<float>(ini.GetDoubleValue(section, "Strength", 1.0));
         s.maxWarpDegrees = static_cast<float>(ini.GetDoubleValue(section, "MaxWarpDegrees", 12.0));
+        s.noWarpDistance = static_cast<float>(ini.GetDoubleValue(section, "NoWarpDistance", 55.0));
         return SanitizeSettings(std::move(s));
     }
 
@@ -83,9 +90,40 @@ namespace TheosRenderPipeline::Reflex2
         } else {
             ini.Delete(section, "RuntimePath");
         }
+        ini.SetBoolValue(section, "AllowWithFrameGen", value.allowWithFrameGen);
         ini.SetBoolValue(section, "AllowThirdPerson", value.allowThirdPerson);
         ini.SetBoolValue(section, "UseMatrixBuffer", value.useMatrixBuffer);
         ini.SetDoubleValue(section, "Strength", value.strength);
         ini.SetDoubleValue(section, "MaxWarpDegrees", value.maxWarpDegrees);
+        ini.SetDoubleValue(section, "NoWarpDistance", value.noWarpDistance);
     }
+
+    // UI-friendly telemetry snapshot (zero D3D12/NGX headers so OverlayPreview can include it).
+    struct TelemetrySnapshot
+    {
+        bool enabled{};
+        bool activeLastFrame{};
+        bool nvidiaRuntimeFound{};
+        bool nvidiaRuntimeReady{};
+        bool rawInputActive{};
+        bool calibratedX{};
+        bool calibratedY{};
+        BackendMode requestedBackend{ BackendMode::Auto };
+        BackendMode activeBackend{ BackendMode::BuiltinShader };
+        std::string runtimeSummary;
+        std::string status{ "Off" };
+        std::uint64_t warpedFrames{};
+        std::uint64_t fgWarpedFrames{};
+        std::uint64_t skippedFrames{};
+        std::uint64_t rawPackets{};
+        std::uint64_t gamePolls{};
+        float lastYawDegrees{};
+        float lastPitchDegrees{};
+        std::int64_t lastLateRawX{};
+        std::int64_t lastLateRawY{};
+        float degPerCountX{};
+        float degPerCountY{};
+        std::uint32_t samplesX{};
+        std::uint32_t samplesY{};
+    };
 }

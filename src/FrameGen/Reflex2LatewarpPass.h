@@ -25,11 +25,16 @@ namespace TheosRenderPipeline::Reflex2
         ID3D12Resource* hudless{};
         ID3D12Resource* depth{};
         ID3D12Resource* ui{};          // Optional premultiplied UI layer (same extent/format as hudless)
-        ID3D12Resource* noWarpMask{};  // Optional mask (red > 0 skips warp)
+        ID3D12Resource* backbuffer{};  // Optional: when set (e.g. post-FG warp), enables delta-blend HUD preservation
+        ID3D12Resource* noWarpMask{};  // Optional explicit mask (red > 0 skips warp)
         ID3D12Resource* destination{}; // Swapchain backbuffer or output target
         bool depthInverted{};
         bool premultipliedUI{ true };
         bool useMatrixBuffer{ false };
+        // Optional depth-based 1st-person no-warp mask (if noWarpMask == nullptr and noWarpDistance > 0).
+        float noWarpDistance{};
+        float cameraNear{ 0.1f };
+        float cameraFar{ 10000.0f };
         DirectX::XMFLOAT4X4 renderedWorldToView{};
         DirectX::XMFLOAT4X4 renderedViewToClip{};
         DirectX::XMFLOAT4X4 targetWorldToView{};
@@ -41,6 +46,7 @@ namespace TheosRenderPipeline::Reflex2
         ID3D12Resource* hudless{};
         ID3D12Resource* depth{};
         ID3D12Resource* ui{};
+        ID3D12Resource* backbuffer{};
         ID3D12Resource* noWarpMask{};
         ID3D12Resource* output{};
         ID3D12Resource* matrixBuffer{};
@@ -60,32 +66,14 @@ namespace TheosRenderPipeline::Reflex2
     };
 
     // Populates NVSDK_NGX_Parameter with the verified nvngx_latewarp.dll parameter contract.
-    // Exposed as a free function so offline tests can assert the exact NGX contract via ResearchParameters.
     void PopulateNgxParameters(NVSDK_NGX_Parameter* params, const NgxEvalBinding& binding);
 
-    struct Telemetry
-    {
-        bool enabled{};
-        bool activeLastFrame{};
-        bool nvidiaRuntimeFound{};
-        bool nvidiaRuntimeReady{};
-        bool rawInputActive{};
-        BackendMode requestedBackend{ BackendMode::Auto };
-        BackendMode activeBackend{ BackendMode::BuiltinShader };
-        std::string runtimeSummary;
-        std::string status{ "Off" };
-        std::uint64_t warpedFrames{};
-        std::uint64_t skippedFrames{};
-        float lastYawDegrees{};
-        float lastPitchDegrees{};
-        std::int64_t lastLateRawX{};
-        std::int64_t lastLateRawY{};
-        SensitivityCalibrator::Snapshot calibration{};
-    };
+    using Telemetry = TelemetrySnapshot;
 
     // Dual-backend Reflex 2 Frame Warp pass for D3D12:
     //   1. NVIDIA nvngx_latewarp.dll (NGX feature 15, BYOR — initialized lazily after Streamline).
     //   2. Built-in D3D12 compute shader fallback (depth-based camera reprojection + UI composite).
+    // Also generates an optional depth-threshold R8_UNORM NoWarpMask for 1st-person arms/weapons.
     class LatewarpPass
     {
     public:
@@ -96,15 +84,10 @@ namespace TheosRenderPipeline::Reflex2
 
         void ConfigureRuntime(const RuntimeProbeResult& probe, const std::filesystem::path& logDir);
 
-        // Records one warp pass into `list` and copies the result to `inputs.destination`.
-        // Returns S_OK on success, S_FALSE if skipped (e.g. unsupported format), or failure HRESULT.
-        // Failures are non-fatal to the host swapchain; the caller keeps unwarped output.
         HRESULT Record(ID3D12Device* device, ID3D12GraphicsCommandList* list, std::size_t slot,
             BackendMode requestedBackend, const WarpInputs& inputs,
             BackendMode* outUsedBackend = nullptr, std::string* outStatus = nullptr);
 
-        // Updates the persistently mapped GPU Latewarp.MatrixBuffer for `slot` right before
-        // command list submission (effective when Record was called with useMatrixBuffer=true).
         bool UpdateMatrixBufferForSlot(std::size_t slot,
             const DirectX::XMFLOAT4X4& targetWorldToView,
             const DirectX::XMFLOAT4X4& targetViewToClip,
@@ -120,13 +103,16 @@ namespace TheosRenderPipeline::Reflex2
 
     private:
         HRESULT EnsureOutputTarget(ID3D12Device* device, UINT width, UINT height, DXGI_FORMAT format);
+        HRESULT EnsureMaskResources(ID3D12Device* device, UINT width, UINT height);
         HRESULT EnsureMatrixBuffers(ID3D12Device* device);
         HRESULT EnsureShaderPipeline(ID3D12Device* device);
         bool EnsureNvidiaInitialized(ID3D12Device* device);
+        ID3D12Resource* RecordDepthNoWarpMask(ID3D12Device* device, ID3D12GraphicsCommandList* list,
+            std::size_t slot, const WarpInputs& inputs);
         HRESULT RecordNvidia(ID3D12Device* device, ID3D12GraphicsCommandList* list, std::size_t slot,
-            const WarpInputs& inputs, std::string* outStatus);
+            const WarpInputs& inputs, ID3D12Resource* activeMask, std::string* outStatus);
         HRESULT RecordBuiltinShader(ID3D12Device* device, ID3D12GraphicsCommandList* list, std::size_t slot,
-            const WarpInputs& inputs, std::string* outStatus);
+            const WarpInputs& inputs, ID3D12Resource* activeMask, std::string* outStatus);
 
         static DXGI_FORMAT TypedUAVFormat(DXGI_FORMAT format) noexcept;
         static DXGI_FORMAT TypedSRVFormat(DXGI_FORMAT format) noexcept;
@@ -135,11 +121,20 @@ namespace TheosRenderPipeline::Reflex2
         RuntimeProbeResult runtimeProbe_;
         std::filesystem::path ngxLogDir_;
 
-        // Shared UAV output texture (copied into destination after warp).
         Microsoft::WRL::ComPtr<ID3D12Resource> output_;
         UINT outputWidth_{};
         UINT outputHeight_{};
         DXGI_FORMAT outputFormat_{ DXGI_FORMAT_UNKNOWN };
+
+        // Depth-threshold R8_UNORM NoWarpMask pass (1st-person hands/weapon mask).
+        Microsoft::WRL::ComPtr<ID3D12RootSignature> maskRoot_;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> maskPso_;
+        Microsoft::WRL::ComPtr<ID3D12Resource> maskTex_;
+        UINT maskWidth_{};
+        UINT maskHeight_{};
+        std::array<Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>, SourceDLSSG::kCommandSlots> maskHeaps_;
+        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, SourceDLSSG::kCommandSlots> maskCBs_;
+        std::array<void*, SourceDLSSG::kCommandSlots> maskCBMapped_{};
 
         // Per-slot 128-byte persistently mapped Latewarp.MatrixBuffer upload buffers.
         std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, SourceDLSSG::kCommandSlots> matrixBuffers_;

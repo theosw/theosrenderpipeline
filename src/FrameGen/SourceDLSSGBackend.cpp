@@ -1,6 +1,7 @@
 #include "ReShadeIntegration.h"
 #include "../EngineScreenshot.h"
 #include "SourceDLSSGBackend.h"
+#include "Reflex2PresentHook.h"
 #include "AdapterInventory.h"
 #include "XeFGLayerSelection.h"
 #include "../../third_party/amd-nr/trp_diagnostics.h"
@@ -194,11 +195,21 @@ namespace TheosRenderPipeline::SourceDLSSG
 			!load(api_.newFrameToken, "slGetNewFrameToken") || !load(api_.setConstants, "slSetConstants") ||
 			!load(api_.setTag, "slSetTag")) { return false; }
 		requirements_ = reinterpret_cast<PFun_slGetFeatureRequirements*>(::GetProcAddress(interposer_, "slGetFeatureRequirements"));
-		const wchar_t* paths[]{ directory_.c_str() };
+		std::vector<const wchar_t*> paths{ directory_.c_str() };
+		std::wstring reflex2DirStr;
+		{
+			std::error_code r2ec;
+			const auto reflex2Dir = PluginPaths::Directory() / L"TheosRenderPipeline" / L"Reflex2";
+			if (std::filesystem::is_regular_file(reflex2Dir / L"nvngx_latewarp.dll", r2ec)) {
+				reflex2DirStr = reflex2Dir.wstring();
+				paths.push_back(reflex2DirStr.c_str());
+				logger::info("[SourceDLSSG] adding Reflex2 plugin path for NGX discovery: {}", reflex2Dir.string());
+			}
+		}
 		const sl::Feature features[]{ sl::kFeatureReflex, sl::kFeatureDLSS_G };
 		sl::Preferences preferences{};
-		preferences.pathsToPlugins = paths;
-		preferences.numPathsToPlugins = 1;
+		preferences.pathsToPlugins = paths.data();
+		preferences.numPathsToPlugins = static_cast<std::uint32_t>(paths.size());
 		preferences.featuresToLoad = features;
 		preferences.numFeaturesToLoad = 2;
 		preferences.renderAPI = sl::RenderAPI::eD3D12;
@@ -493,16 +504,26 @@ namespace TheosRenderPipeline::SourceDLSSG
 			provider_ = FrameGenerationProvider::NVIDIA;
 		}
 		presenterAttempted_ = true; // Never fall back after any presenter factory call, even if it returns failure.
-		if (anrStartup) {
-			if (!Check(nativeFactory_->CreateSwapChain(anr_.Queue(), &desc, &native), "ANR native swapchain")) { return fault_; }
-		} else if (startupTransport_) {
-			if (!Check(nativeFactory_->CreateSwapChain(queue_.Get(), &desc, &native), "normal startup transport")) { return fault_; }
-		} else if (intelStartup) {
-			if (!CheckXeFG(xefg_.Create(device12_.Get(), queue_.Get(), nativeFactory_.Get(), desc, XeFGStartupInvertedDepth(communityShaders), &native, 0,
-					XeFGConfiguration(), IntelPipelines(XeFGPipelineCache(), xefg_.PipelineCacheName(), xefg_.RuntimeModule()), nullptr, XeFGVSyncCadence()))) { return fault_; }
-			providerStatus_ = "Intel XeFG presenter; latency owner=XeLL";
-		} else if (!Check(streamlineFactory_->CreateSwapChain(queue_.Get(), &desc, &native), "Streamline swapchain")) { return fault_; }
+		IDXGISwapChain* capturedRealChain = nullptr;
+		ComPtr<ID3D12CommandQueue> capturedRealQueue;
+		{
+			Reflex2::NativeSwapChainCaptureScope capture(nativeFactory_.Get());
+			if (anrStartup) {
+				if (!Check(nativeFactory_->CreateSwapChain(anr_.Queue(), &desc, &native), "ANR native swapchain")) { return fault_; }
+			} else if (startupTransport_) {
+				if (!Check(nativeFactory_->CreateSwapChain(queue_.Get(), &desc, &native), "normal startup transport")) { return fault_; }
+			} else if (intelStartup) {
+				if (!CheckXeFG(xefg_.Create(device12_.Get(), queue_.Get(), nativeFactory_.Get(), desc, XeFGStartupInvertedDepth(communityShaders), &native, 0,
+						XeFGConfiguration(), IntelPipelines(XeFGPipelineCache(), xefg_.PipelineCacheName(), xefg_.RuntimeModule()), nullptr, XeFGVSyncCadence()))) { return fault_; }
+				providerStatus_ = "Intel XeFG presenter; latency owner=XeLL";
+			} else if (!Check(streamlineFactory_->CreateSwapChain(queue_.Get(), &desc, &native), "Streamline swapchain")) { return fault_; }
+			capturedRealChain = capture.SwapChain();
+			capturedRealQueue = capture.Queue();
+		}
 		retainedNative_ = native;
+		AttachReflex2PostFgHook(
+			capturedRealChain ? capturedRealChain : native.Get(),
+			capturedRealQueue ? capturedRealQueue.Get() : (anrStartup ? anr_.Queue() : queue_.Get()));
 		PollDisplayHDR(true);
 		api_.context = this;
 		api_.waitForInputReaders = [](void* context, void* fence, std::uint64_t value) {
@@ -689,35 +710,57 @@ namespace TheosRenderPipeline::SourceDLSSG
 		{
 			const auto r2Settings = Reflex2Configuration();
 			if (r2Settings.enabled) {
+				if (!reflex2SensitivitySeeded_) {
+					reflex2SensitivitySeeded_ = true;
+					float mouseSens = 0.0125f;
+					bool invertY = false;
+					if (auto* prefs = RE::INIPrefSettingCollection::GetSingleton()) {
+						if (auto* s = prefs->GetSetting("fMouseHeadingSensitivity:Controls")) { mouseSens = s->GetFloat(); }
+						if (auto* s = prefs->GetSetting("bInvertYValues:Controls")) { invertY = s->GetBool(); }
+					}
+					if (std::isfinite(mouseSens) && mouseSens > 0.0005f && mouseSens < 1.0f) {
+						const float radX = std::clamp(mouseSens * 0.144f, 0.0002f, 0.02f);
+						const float radY = invertY ? radX : -radX;
+						std::scoped_lock lock(reflex2Mutex_);
+						reflex2Calibrator_.SeedDefault(radX, radY);
+					}
+				}
 				auto& rawInput = Reflex2::RawMouseInput::Get();
 				rawInput.Start(window_);
 				const auto counts = rawInput.Snapshot();
+				const bool hasFreshPoll = counts.gamePolls > reflex2PrevGamePolls_;
+				const std::int64_t baselineX = hasFreshPoll ? counts.polledX : counts.totalX;
+				const std::int64_t baselineY = hasFreshPoll ? counts.polledY : counts.totalY;
+				reflex2PrevGamePolls_ = counts.gamePolls;
 				auto* playerCam = RE::PlayerCamera::GetSingleton();
 				auto* uiMgr = RE::UI::GetSingleton();
 				const bool paused = uiMgr && (uiMgr->GameIsPaused() ||
 					uiMgr->IsMenuOpen(RE::MainMenu::MENU_NAME) || uiMgr->IsMenuOpen(RE::LoadingMenu::MENU_NAME));
 				const bool cameraOk = playerCam && !paused &&
 					(r2Settings.allowThirdPerson || playerCam->IsInFirstPerson());
-				if (cameraOk && reflex2PrevCameraValid_ && a_constants.reset != sl::eTrue && counts.gamePolls > 0) {
+				if (cameraOk && reflex2PrevCameraValid_ && a_constants.reset != sl::eTrue) {
 					float dYaw{}, dPitch{};
 					if (Reflex2::MeasureCameraRotation(reflex2PrevCamera_, a_constants, dYaw, dPitch)) {
 						std::scoped_lock lock(reflex2Mutex_);
 						reflex2Calibrator_.Observe(
-							counts.polledX - reflex2PrevPolledX_,
-							counts.polledY - reflex2PrevPolledY_,
+							baselineX - reflex2PrevPolledX_,
+							baselineY - reflex2PrevPolledY_,
 							dYaw, dPitch);
 					}
 				}
-				reflex2FramePolledX_ = counts.polledX;
-				reflex2FramePolledY_ = counts.polledY;
+				reflex2FramePrevCamera_ = reflex2PrevCamera_;
+				reflex2FramePrevCameraValid_ = reflex2PrevCameraValid_ && a_constants.reset != sl::eTrue;
+				reflex2FramePolledX_ = baselineX;
+				reflex2FramePolledY_ = baselineY;
 				reflex2FramePrepared_ = true;
 				reflex2PrevCamera_ = a_constants;
 				reflex2PrevCameraValid_ = cameraOk;
-				reflex2PrevPolledX_ = counts.polledX;
-				reflex2PrevPolledY_ = counts.polledY;
+				reflex2PrevPolledX_ = baselineX;
+				reflex2PrevPolledY_ = baselineY;
 			} else {
 				reflex2FramePrepared_ = false;
 				reflex2PrevCameraValid_ = false;
+				reflex2FramePrevCameraValid_ = false;
 			}
 		}
 		// NR before upscaling consumes only the world frame. Its early evaluation
@@ -1245,8 +1288,9 @@ namespace TheosRenderPipeline::SourceDLSSG
 #endif
 		if (!Check(outputResult, "record native output copy/conversion")) { return fault_; }
 		Reflex2MatrixUpdate reflex2MatrixUpdate{};
+		int reflex2PostFgSnapshotSlot = -1;
 		RecordReflex2Warp(list, a_destination, prepared, generationAllowed, transitionBlocked,
-			windowFocused, rendererHDR, hdrLayersComposed, reflex2MatrixUpdate);
+			windowFocused, rendererHDR, hdrLayersComposed, reflex2MatrixUpdate, reflex2PostFgSnapshotSlot);
 		if (UsesANR() && anr_.Active()) {
 			const bool hdr10Layers = hdrOutputPass_ != nullptr && hdrLayersComposed;
 			anr_.RecordBeforePresent(list, a_destination,
@@ -1260,6 +1304,10 @@ namespace TheosRenderPipeline::SourceDLSSG
 			RefreshReflex2MatrixBeforeSubmit(reflex2MatrixUpdate);
 		}
 		if (!Check(interop_.Submit(Work::SwapChain), "submit native output copy")) { return fault_; }
+		if (reflex2PostFgSnapshotSlot >= 0) {
+			Reflex2::PostFgPresentHook::Get().PublishFrameSnapshot(
+				reflex2PostFgSnapshotSlot, interop_.Fence(Work::SwapChain), interop_.LastValue(Work::SwapChain));
+		}
 		if (UsesANR() && anr_.Active()) {
 			anr_.StageAfterSubmit(interop_.Fence(Work::SwapChain), interop_.LastValue(Work::SwapChain));
 		}
@@ -1597,6 +1645,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 	}
 	bool Backend::Quiesce(RetirementPurpose purpose)
 	{
+		Reflex2::PostFgPresentHook::Get().Drain();
 		xefgModelBeat_.Reset(); xefgBeatPaced_ = false;
 		lastHostFrame_ = {};
 		focusResumeGuard_.Reset();
@@ -1638,6 +1687,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		worldUIComposePass_.reset();
 		reflex2Pass_.reset();
 		reflex2PrevCameraValid_ = false;
+		reflex2FramePrevCameraValid_ = false;
 		reflex2FramePrepared_ = false;
 		}, [&] {
 		hdrFrameTagged_ = false;
@@ -1974,6 +2024,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 	}
 	HRESULT Backend::ReleasePresenter(SwapChain& wrapper)
 	{
+		Reflex2::PostFgPresentHook::Get().Detach();
 		if (const auto detached = anr_.Detach(); FAILED(detached)) {
 			return Check(detached, "detach the ANR presenting thread"), fault_;
 		}
@@ -2056,17 +2107,26 @@ namespace TheosRenderPipeline::SourceDLSSG
 		const auto result = presenterReplacement_.Advance([&](bool native) {
 			ComPtr<IDXGISwapChain> replacement;
 			HRESULT created;
+			IDXGISwapChain* capturedRealChain = nullptr;
+			ComPtr<ID3D12CommandQueue> capturedRealQueue;
 			if (native && replacementNative_) {
 				// Intel can change the physical buffer count. Restore the facade's
 				// two-buffer native contract only after failed SDK owners retire.
 				created = PresenterFactory::NativeFallbackAfterRetirement(replacementNative_.Get(), queue_.Get());
-				if (SUCCEEDED(created)) { replacement = replacementNative_; }
+				if (SUCCEEDED(created)) {
+					replacement = replacementNative_;
+					capturedRealChain = replacementNative_.Get();
+					capturedRealQueue = queue_;
+				}
 			} else {
+				Reflex2::NativeSwapChainCaptureScope capture(nativeFactory_.Get());
 				auto nativeDesc = presenterDesc_;
 				nativeDesc.BufferCount = 2;
 				nativeDesc.Flags &= ~UINT(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
 				created = native ? nativeFactory_->CreateSwapChain(queue_.Get(), &nativeDesc, &replacement) :
 					CreatePresenter(replacementProvider_, &replacement);
+				capturedRealChain = capture.SwapChain();
+				capturedRealQueue = capture.Queue();
 			}
 			// Retain partial creation until the discard callback proves retirement.
 			retainedNative_ = replacement;
@@ -2075,6 +2135,10 @@ namespace TheosRenderPipeline::SourceDLSSG
 				created = anr_.Attach(replacement.Get());
 			}
 			if (SUCCEEDED(created)) {
+				AttachReflex2PostFgHook(
+					capturedRealChain ? capturedRealChain : replacement.Get(),
+					capturedRealQueue ? capturedRealQueue.Get() :
+						(!native && replacementProvider_ == FrameGenerationProvider::ANR ? anr_.Queue() : queue_.Get()));
 				DXGI_SWAP_CHAIN_DESC attached{};
 				if (SUCCEEDED(replacement->GetDesc(&attached))) { presenterDesc_ = attached; }
 			}
@@ -2230,6 +2294,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		}
 		if (!sanitized.enabled) {
 			Reflex2::RawMouseInput::Get().SetArmed(false);
+			Reflex2::PostFgPresentHook::Get().Pause("Off");
 		}
 	}
 
@@ -2241,10 +2306,31 @@ namespace TheosRenderPipeline::SourceDLSSG
 
 	Reflex2::Telemetry Backend::Reflex2State() const
 	{
+		const auto postFg = Reflex2::PostFgPresentHook::Get().Telemetry();
+		const auto rawCounts = Reflex2::RawMouseInput::Get().Snapshot();
 		std::scoped_lock lock(reflex2Mutex_);
 		auto t = reflex2Telemetry_;
-		t.calibration = reflex2Calibrator_.State();
+		const auto cal = reflex2Calibrator_.State();
+		t.calibratedX = cal.calibratedX;
+		t.calibratedY = cal.calibratedY;
+		t.degPerCountX = cal.radPerCountX * Reflex2::kRadToDeg;
+		t.degPerCountY = cal.radPerCountY * Reflex2::kRadToDeg;
+		t.samplesX = cal.samplesX;
+		t.samplesY = cal.samplesY;
 		t.rawInputActive = Reflex2::RawMouseInput::Get().Active();
+		t.rawPackets = rawCounts.rawPackets;
+		t.gamePolls = rawCounts.gamePolls;
+		t.fgWarpedFrames = postFg.warpedPresents;
+		if (postFg.activeLastPresent && t.enabled) {
+			t.activeLastFrame = true;
+			t.activeBackend = postFg.activeBackend;
+			t.nvidiaRuntimeReady = t.nvidiaRuntimeReady || postFg.nvidiaRuntimeReady;
+			if (!postFg.status.empty()) { t.status = postFg.status + " (post-FG)"; }
+			t.lastYawDegrees = postFg.lastYawDegrees;
+			t.lastPitchDegrees = postFg.lastPitchDegrees;
+			t.lastLateRawX = postFg.lastLateRawX;
+			t.lastLateRawY = postFg.lastLateRawY;
+		}
 		return t;
 	}
 
@@ -2252,6 +2338,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 	{
 		std::scoped_lock lock(reflex2Mutex_);
 		reflex2Calibrator_.Reset();
+		reflex2SensitivitySeeded_ = false;
 		logger::info("[Reflex2] mouse sensitivity calibration reset");
 	}
 
@@ -2263,6 +2350,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 			configured = PluginPaths::FromUtf8(reflex2Settings_.runtimePath);
 		}
 		const auto probe = Reflex2::ProbeRuntime(configured, PluginPaths::Directory(), directory_);
+		const auto logDir = PluginPaths::Directory() / L"TheosRenderPipeline" / L"Logs";
 		{
 			std::scoped_lock lock(reflex2Mutex_);
 			reflex2Probe_ = probe;
@@ -2271,21 +2359,45 @@ namespace TheosRenderPipeline::SourceDLSSG
 			reflex2Telemetry_.runtimeSummary = probe.Available() ? probe.summary : probe.rejectionReason;
 		}
 		if (reflex2Pass_) {
-			reflex2Pass_->ConfigureRuntime(probe, PluginPaths::Directory() / L"TheosRenderPipeline" / L"Logs");
+			reflex2Pass_->ConfigureRuntime(probe, logDir);
 		}
+		Reflex2::PostFgPresentHook::Get().ConfigureRuntime(probe, logDir);
 		logger::info("[Reflex2] runtime probe available={} summary={}",
 			probe.Available(), probe.Available() ? probe.summary : probe.rejectionReason);
 	}
 
+	void Backend::AttachReflex2PostFgHook(IDXGISwapChain* realChain, ID3D12CommandQueue* realQueue)
+	{
+		if (!device12_ || !realChain || !realQueue) { return; }
+		Reflex2::RuntimeProbeResult probeCopy;
+		bool needProbe = false;
+		{
+			std::scoped_lock lock(reflex2Mutex_);
+			needProbe = !reflex2ProbeDone_;
+			probeCopy = reflex2Probe_;
+		}
+		if (needProbe) {
+			RefreshReflex2Probe();
+			std::scoped_lock lock(reflex2Mutex_);
+			probeCopy = reflex2Probe_;
+		}
+		const auto logDir = PluginPaths::Directory() / L"TheosRenderPipeline" / L"Logs";
+		Reflex2::PostFgPresentHook::Get().Attach(device12_.Get(), realChain, realQueue, probeCopy, logDir);
+	}
+
 	void Backend::RecordReflex2Warp(ID3D12GraphicsCommandList* list, ID3D12Resource* destination,
 		bool prepared, bool generationAllowed, bool transitionBlocked, bool windowFocused,
-		bool rendererHDR, bool hdrLayersComposed, Reflex2MatrixUpdate& outMatrixUpdate)
+		bool rendererHDR, bool hdrLayersComposed, Reflex2MatrixUpdate& outMatrixUpdate,
+		int& outPostFgSnapshotSlot)
 	{
 		outMatrixUpdate = {};
+		outPostFgSnapshotSlot = -1;
 		const auto settings = Reflex2Configuration();
 		auto& rawInput = Reflex2::RawMouseInput::Get();
+		auto& postFg = Reflex2::PostFgPresentHook::Get();
 		if (!settings.enabled) {
 			rawInput.SetArmed(false);
+			postFg.Pause("Off");
 			std::scoped_lock lock(reflex2Mutex_);
 			reflex2Telemetry_.enabled = false;
 			reflex2Telemetry_.activeLastFrame = false;
@@ -2316,26 +2428,44 @@ namespace TheosRenderPipeline::SourceDLSSG
 		const bool inFirstPerson = playerCam && playerCam->IsInFirstPerson();
 		rawInput.SetArmed(windowFocused && !overlayVisible && !transitionBlocked && !gamePaused);
 
-		auto recordSkip = [&](const char* reason) {
-			std::scoped_lock lock(reflex2Mutex_);
-			reflex2Telemetry_.enabled = true;
-			reflex2Telemetry_.activeLastFrame = false;
-			reflex2Telemetry_.requestedBackend = settings.backend;
-			reflex2Telemetry_.nvidiaRuntimeFound = probeCopy.Available();
-			reflex2Telemetry_.nvidiaRuntimeReady = reflex2Pass_ && reflex2Pass_->NvidiaReady();
-			reflex2Telemetry_.runtimeSummary = probeCopy.Available() ? probeCopy.summary : probeCopy.rejectionReason;
-			reflex2Telemetry_.status = reason;
-			++reflex2Telemetry_.skippedFrames;
+		auto logStatusIfChanged = [&](const std::string& statusText) {
+			if (statusText != reflex2LastLoggedStatus_) {
+				reflex2LastLoggedStatus_ = statusText;
+				logger::info("[Reflex2] status: {}", statusText);
+			}
+			if (++reflex2LogCounter_ % 600 == 0) {
+				const auto st = Reflex2State();
+				logger::info("[Reflex2] stats warped={} fgWarped={} skipped={} rawPkts={} polls={} calX={:.4f}(n={}) calY={:.4f}(n={}) last=({:+.2f},{:+.2f}) status={}",
+					st.warpedFrames, st.fgWarpedFrames, st.skippedFrames, st.rawPackets, st.gamePolls,
+					st.degPerCountX, st.samplesX, st.degPerCountY, st.samplesY,
+					st.lastYawDegrees, st.lastPitchDegrees, st.status);
+			}
 		};
 
-		if (generationAllowed) { recordSkip("Paused while frame generation is active"); return; }
+		auto recordSkip = [&](const char* reason, bool pausePostFg = true) {
+			if (pausePostFg) { postFg.Pause(reason); }
+			std::string reasonStr(reason ? reason : "Skipped");
+			{
+				std::scoped_lock lock(reflex2Mutex_);
+				reflex2Telemetry_.enabled = true;
+				reflex2Telemetry_.activeLastFrame = false;
+				reflex2Telemetry_.requestedBackend = settings.backend;
+				reflex2Telemetry_.nvidiaRuntimeFound = probeCopy.Available();
+				reflex2Telemetry_.nvidiaRuntimeReady = (reflex2Pass_ && reflex2Pass_->NvidiaReady()) || postFg.Telemetry().nvidiaRuntimeReady;
+				reflex2Telemetry_.runtimeSummary = probeCopy.Available() ? probeCopy.summary : probeCopy.rejectionReason;
+				reflex2Telemetry_.status = reasonStr;
+				++reflex2Telemetry_.skippedFrames;
+			}
+			logStatusIfChanged(reasonStr);
+		};
+
 		if (!prepared || !reflex2FramePrepared_ || transitionBlocked || !windowFocused || gamePaused) {
 			recordSkip("Waiting for active gameplay frame");
 			return;
 		}
 		const bool hasTestOffset = std::abs(settings.testYawDegrees) > 1e-4f || std::abs(settings.testPitchDegrees) > 1e-4f;
 		if (!hasTestOffset && !settings.allowThirdPerson && !inFirstPerson) {
-			recordSkip("Paused in 3rd person (enable Allow 3rd person in Lab)");
+			recordSkip("Paused in 3rd person (enable 3rd person on Frame generation page)");
 			return;
 		}
 
@@ -2344,14 +2474,76 @@ namespace TheosRenderPipeline::SourceDLSSG
 		ID3D12Resource* warpUI = (uiSource_ != nullptr) ?
 			(hdr10Layers ? hdrOutputPass_->UITarget() : ui_.texture12.Get()) : nullptr;
 		ID3D12Resource* warpDepth = depth_.texture12.Get();
+
+		// When frame generation is active, never warp BeforePresent's input (that would corrupt
+		// DLSS-G/XeFG/ANR optical flow). Instead stage private snapshot copies for the post-FG
+		// native swapchain Present hook so every generated and real frame warps right before flip.
+		if (generationAllowed) {
+			if (!settings.allowWithFrameGen) {
+				recordSkip("Paused while frame generation is active (enable With frame gen)");
+				return;
+			}
+			if (!postFg.Attached()) {
+				recordSkip("Post-FG hook unavailable on this presenter");
+				return;
+			}
+			if (!warpDepth) {
+				recordSkip("Waiting for depth guide");
+				return;
+			}
+			Reflex2::PostFgFrameParams fgParams{};
+			fgParams.settings = settings;
+			{
+				std::scoped_lock lock(reflex2Mutex_);
+				fgParams.calibration = reflex2Calibrator_.State();
+			}
+			fgParams.curCamera = frameConstants_;
+			fgParams.prevCamera = reflex2FramePrevCamera_;
+			fgParams.prevCameraValid = reflex2FramePrevCameraValid_;
+			fgParams.polledX = reflex2FramePolledX_;
+			fgParams.polledY = reflex2FramePolledY_;
+			fgParams.expectedMultiplier = (std::max)(1u, EffectiveMultiplier());
+			fgParams.inFirstPerson = inFirstPerson;
+			fgParams.overlayVisible = overlayVisible;
+			fgParams.depthInverted = frameConstants_.depthInverted == sl::eTrue;
+			fgParams.depth = warpDepth;
+			fgParams.ui = warpUI;
+			fgParams.hudless = warpHudless;
+
+			outPostFgSnapshotSlot = postFg.RecordFrameSnapshot(device12_.Get(), list, fgParams);
+			if (outPostFgSnapshotSlot < 0) {
+				recordSkip("Post-FG snapshot busy", false);
+				return;
+			}
+			const auto fgTel = postFg.Telemetry();
+			const std::string statusStr = fgTel.activeLastPresent && !fgTel.status.empty()
+				? (fgTel.status + " (post-FG)")
+				: "Armed (post-FG)";
+			{
+				std::scoped_lock lock(reflex2Mutex_);
+				reflex2Telemetry_.enabled = true;
+				reflex2Telemetry_.activeLastFrame = fgTel.activeLastPresent;
+				reflex2Telemetry_.requestedBackend = settings.backend;
+				reflex2Telemetry_.activeBackend = fgTel.activeBackend;
+				reflex2Telemetry_.nvidiaRuntimeFound = probeCopy.Available();
+				reflex2Telemetry_.nvidiaRuntimeReady = fgTel.nvidiaRuntimeReady;
+				reflex2Telemetry_.runtimeSummary = probeCopy.Available() ? probeCopy.summary : probeCopy.rejectionReason;
+				reflex2Telemetry_.status = statusStr;
+			}
+			logStatusIfChanged(statusStr);
+			return;
+		}
+
+		// Frame generation is off: warp natively in BeforePresent.
+		postFg.Pause(nullptr);
 		if (!warpHudless || !warpDepth || !destination) {
-			recordSkip("Waiting for HUD-less color and depth guides");
+			recordSkip("Waiting for HUD-less color and depth guides", false);
 			return;
 		}
 		const auto dstDesc = destination->GetDesc();
 		const auto hudDesc = warpHudless->GetDesc();
 		if (hudDesc.Width != dstDesc.Width || hudDesc.Height != dstDesc.Height) {
-			recordSkip("HUD-less extent does not match swapchain");
+			recordSkip("HUD-less extent does not match swapchain", false);
 			return;
 		}
 		if (warpUI) {
@@ -2364,22 +2556,17 @@ namespace TheosRenderPipeline::SourceDLSSG
 		const std::int64_t lateDy = overlayVisible ? 0 : (counts.totalY - reflex2FramePolledY_);
 		float yawRad = 0.0f;
 		float pitchRad = 0.0f;
-		bool calibrated = false;
 		{
 			std::scoped_lock lock(reflex2Mutex_);
-			calibrated = reflex2Calibrator_.Predict(lateDx, lateDy, settings.strength, settings.maxWarpDegrees, yawRad, pitchRad);
+			reflex2Calibrator_.Predict(lateDx, lateDy, settings.strength, settings.maxWarpDegrees, yawRad, pitchRad);
 		}
 		yawRad += settings.testYawDegrees * Reflex2::kDegToRad;
 		pitchRad += settings.testPitchDegrees * Reflex2::kDegToRad;
-		if (!calibrated && !hasTestOffset) {
-			recordSkip("Calibrating mouse sensitivity — look around in 1st person");
-			return;
-		}
 
 		const auto renderedCam = Reflex2::ReconstructCameraRelativeMatrices(frameConstants_);
 		const auto targetCam = Reflex2::BuildRotatedCamera(frameConstants_, yawRad, pitchRad);
 		if (!renderedCam.valid || !targetCam.valid) {
-			recordSkip("Invalid camera constants");
+			recordSkip("Invalid camera constants", false);
 			return;
 		}
 
@@ -2396,6 +2583,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		inputs.depthInverted = renderedCam.depthInverted;
 		inputs.premultipliedUI = true;
 		inputs.useMatrixBuffer = settings.useMatrixBuffer;
+		inputs.noWarpDistance = inFirstPerson ? settings.noWarpDistance : 0.0f;
 		inputs.renderedWorldToView = renderedCam.worldToView;
 		inputs.renderedViewToClip = renderedCam.viewToClip;
 		inputs.targetWorldToView = targetCam.worldToView;
@@ -2415,28 +2603,32 @@ namespace TheosRenderPipeline::SourceDLSSG
 			}
 			if (!reflex2LoggedActive_) {
 				reflex2LoggedActive_ = true;
-				logger::info("[Reflex2] Frame Warp active: backend={} {}x{} depth={}x{} ui={} depthInverted={} matrixBuffer={}",
+				logger::info("[Reflex2] Frame Warp active: backend={} {}x{} depth={}x{} ui={} depthInverted={} matrixBuffer={} maskDist={:.0f}",
 					Reflex2::BackendModeName(usedBackend),
 					static_cast<UINT>(dstDesc.Width), dstDesc.Height,
 					static_cast<UINT>(warpDepth->GetDesc().Width), warpDepth->GetDesc().Height,
-					warpUI != nullptr, renderedCam.depthInverted, settings.useMatrixBuffer);
+					warpUI != nullptr, renderedCam.depthInverted, settings.useMatrixBuffer, inputs.noWarpDistance);
 			}
-			std::scoped_lock lock(reflex2Mutex_);
-			reflex2Telemetry_.enabled = true;
-			reflex2Telemetry_.activeLastFrame = true;
-			reflex2Telemetry_.requestedBackend = settings.backend;
-			reflex2Telemetry_.activeBackend = usedBackend;
-			reflex2Telemetry_.nvidiaRuntimeFound = probeCopy.Available();
-			reflex2Telemetry_.nvidiaRuntimeReady = reflex2Pass_->NvidiaReady();
-			reflex2Telemetry_.runtimeSummary = probeCopy.Available() ? probeCopy.summary : probeCopy.rejectionReason;
-			reflex2Telemetry_.status = passStatus.empty() ? "Active" : passStatus;
-			reflex2Telemetry_.lastYawDegrees = yawRad * Reflex2::kRadToDeg;
-			reflex2Telemetry_.lastPitchDegrees = pitchRad * Reflex2::kRadToDeg;
-			reflex2Telemetry_.lastLateRawX = lateDx;
-			reflex2Telemetry_.lastLateRawY = lateDy;
-			++reflex2Telemetry_.warpedFrames;
+			const std::string statusStr = passStatus.empty() ? "Active" : passStatus;
+			{
+				std::scoped_lock lock(reflex2Mutex_);
+				reflex2Telemetry_.enabled = true;
+				reflex2Telemetry_.activeLastFrame = true;
+				reflex2Telemetry_.requestedBackend = settings.backend;
+				reflex2Telemetry_.activeBackend = usedBackend;
+				reflex2Telemetry_.nvidiaRuntimeFound = probeCopy.Available();
+				reflex2Telemetry_.nvidiaRuntimeReady = reflex2Pass_->NvidiaReady();
+				reflex2Telemetry_.runtimeSummary = probeCopy.Available() ? probeCopy.summary : probeCopy.rejectionReason;
+				reflex2Telemetry_.status = statusStr;
+				reflex2Telemetry_.lastYawDegrees = yawRad * Reflex2::kRadToDeg;
+				reflex2Telemetry_.lastPitchDegrees = pitchRad * Reflex2::kRadToDeg;
+				reflex2Telemetry_.lastLateRawX = lateDx;
+				reflex2Telemetry_.lastLateRawY = lateDy;
+				++reflex2Telemetry_.warpedFrames;
+			}
+			logStatusIfChanged(statusStr);
 		} else {
-			recordSkip(passStatus.empty() ? "Warp pass skipped" : passStatus.c_str());
+			recordSkip(passStatus.empty() ? "Warp pass skipped" : passStatus.c_str(), false);
 		}
 	}
 

@@ -18,6 +18,7 @@
 #include "FrameGen/SourceDLSSGNeuralState.h"
 #include "FrameGen/SourceDLSSGSession.h"
 #include "FrameGen/XeFGPresenter.h"
+#include "FrameGen/Reflex2Settings.h"
 
 #include <memory>
 #include <string>
@@ -143,6 +144,7 @@ struct OverlayUI::FrameView
     bool neuralObjectCurrent{};
     bool neuralObjectsAvailable{};
     TheosRenderPipeline::SourceDLSSG::HDROutputState hdr{};
+    TheosRenderPipeline::Reflex2::TelemetrySnapshot reflex2{};
     bool timingEnabled{}, timingQuarantined{};
     PerformanceTuning::TimingSnapshot timings{};
     FrameTrace::Status trace{};
