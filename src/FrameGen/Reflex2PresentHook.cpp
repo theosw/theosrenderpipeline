@@ -163,20 +163,6 @@ void main(uint3 id : SV_DispatchThreadID)
         constexpr std::size_t kSwapChainPresentSlot = 8;
         constexpr std::size_t kSwapChainPresent1Slot = 22;
 
-        bool PatchVtableSlot(void** vtable, std::size_t slot, void* replacement, void** outOriginal) noexcept
-        {
-            if (!vtable) { return false; }
-            DWORD oldProtect = 0;
-            if (!::VirtualProtect(&vtable[slot], sizeof(void*), PAGE_READWRITE, &oldProtect)) {
-                return false;
-            }
-            if (outOriginal) { *outOriginal = vtable[slot]; }
-            vtable[slot] = replacement;
-            DWORD ignored = 0;
-            ::VirtualProtect(&vtable[slot], sizeof(void*), oldProtect, &ignored);
-            return true;
-        }
-
         thread_local NativeSwapChainCaptureScope* tCaptureScope = nullptr;
         thread_local bool tInPresentHook = false;
 
@@ -221,8 +207,10 @@ void main(uint3 id : SV_DispatchThreadID)
 
         struct PatchedSwapChainVtable
         {
-            FnPresent origPresent{};
-            FnPresent1 origPresent1{};
+            VtableHookSlot present{};
+            VtableHookSlot present1{};
+            FnPresent origPresent() const noexcept { return reinterpret_cast<FnPresent>(present.original); }
+            FnPresent1 origPresent1() const noexcept { return reinterpret_cast<FnPresent1>(present1.original); }
         };
 
         std::mutex gVtableMutex;
@@ -313,10 +301,14 @@ void main(uint3 id : SV_DispatchThreadID)
         std::scoped_lock flock(gFactoryVtableMutex);
         auto& entry = gPatchedFactoryVtables[vtable_];
         void* origCreate = nullptr;
-        if (PatchVtableSlot(vtable_, kFactoryCreateSwapChainSlot,
+        if (VtableHookSlot::ExchangeSlot(vtable_, kFactoryCreateSwapChainSlot,
                 reinterpret_cast<void*>(&HookCreateSwapChain), &origCreate)) {
-            origCreateSwapChain_ = reinterpret_cast<FnCreateSwapChain>(origCreate);
-            if (!entry.origCreate) { entry.origCreate = origCreateSwapChain_; }
+            if (origCreate != reinterpret_cast<void*>(&HookCreateSwapChain)) {
+                origCreateSwapChain_ = reinterpret_cast<FnCreateSwapChain>(origCreate);
+                if (!entry.origCreate) { entry.origCreate = origCreateSwapChain_; }
+            } else {
+                origCreateSwapChain_ = entry.origCreate;
+            }
             hookedCreate_ = true;
         }
 
@@ -325,10 +317,14 @@ void main(uint3 id : SV_DispatchThreadID)
             void** vtable2 = *reinterpret_cast<void***>(factory2.Get());
             if (vtable2 == vtable_) {
                 void* origHwnd = nullptr;
-                if (PatchVtableSlot(vtable_, kFactoryCreateSwapChainForHwndSlot,
+                if (VtableHookSlot::ExchangeSlot(vtable_, kFactoryCreateSwapChainForHwndSlot,
                         reinterpret_cast<void*>(&HookCreateSwapChainForHwnd), &origHwnd)) {
-                    origCreateSwapChainForHwnd_ = reinterpret_cast<FnCreateSwapChainForHwnd>(origHwnd);
-                    if (!entry.origCreateHwnd) { entry.origCreateHwnd = origCreateSwapChainForHwnd_; }
+                    if (origHwnd != reinterpret_cast<void*>(&HookCreateSwapChainForHwnd)) {
+                        origCreateSwapChainForHwnd_ = reinterpret_cast<FnCreateSwapChainForHwnd>(origHwnd);
+                        if (!entry.origCreateHwnd) { entry.origCreateHwnd = origCreateSwapChainForHwnd_; }
+                    } else {
+                        origCreateSwapChainForHwnd_ = entry.origCreateHwnd;
+                    }
                     hookedCreateForHwnd_ = true;
                 }
             }
@@ -342,12 +338,14 @@ void main(uint3 id : SV_DispatchThreadID)
         if (vtable_) {
             std::scoped_lock flock(gFactoryVtableMutex);
             if (hookedCreateForHwnd_ && origCreateSwapChainForHwnd_) {
-                PatchVtableSlot(vtable_, kFactoryCreateSwapChainForHwndSlot,
-                    reinterpret_cast<void*>(origCreateSwapChainForHwnd_), nullptr);
+                VtableHookSlot::CompareExchangeSlot(vtable_, kFactoryCreateSwapChainForHwndSlot,
+                    reinterpret_cast<void*>(&HookCreateSwapChainForHwnd),
+                    reinterpret_cast<void*>(origCreateSwapChainForHwnd_));
             }
             if (hookedCreate_ && origCreateSwapChain_) {
-                PatchVtableSlot(vtable_, kFactoryCreateSwapChainSlot,
-                    reinterpret_cast<void*>(origCreateSwapChain_), nullptr);
+                VtableHookSlot::CompareExchangeSlot(vtable_, kFactoryCreateSwapChainSlot,
+                    reinterpret_cast<void*>(&HookCreateSwapChain),
+                    reinterpret_cast<void*>(origCreateSwapChain_));
             }
         }
     }
@@ -434,22 +432,14 @@ void main(uint3 id : SV_DispatchThreadID)
         {
             std::scoped_lock vlock(gVtableMutex);
             auto& entry = gPatchedSwapChainVtables[vtable];
-            if (!entry.origPresent) {
-                void* origP = nullptr;
-                if (!PatchVtableSlot(vtable, kSwapChainPresentSlot,
-                        reinterpret_cast<void*>(&HookPresent), &origP)) {
-                    logger::warn("[Reflex2] failed to hook native swapchain Present vtable");
-                    return false;
-                }
-                entry.origPresent = reinterpret_cast<FnPresent>(origP);
+            if (!entry.present.Attach(vtable, kSwapChainPresentSlot, reinterpret_cast<void*>(&HookPresent))) {
+                logger::warn("[Reflex2] failed to hook native swapchain Present vtable");
+                return false;
             }
-            if (hasSc1 && vtable1 == vtable && !entry.origPresent1) {
-                void* origP1 = nullptr;
-                if (PatchVtableSlot(vtable, kSwapChainPresent1Slot,
-                        reinterpret_cast<void*>(&HookPresent1), &origP1)) {
-                    entry.origPresent1 = reinterpret_cast<FnPresent1>(origP1);
-                }
+            if (hasSc1 && vtable1 == vtable) {
+                entry.present1.Attach(vtable, kSwapChainPresent1Slot, reinterpret_cast<void*>(&HookPresent1));
             }
+            attachedVtable_ = vtable;
         }
 
         LARGE_INTEGER freq{};
@@ -918,6 +908,24 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         warpArmed_.store(false, std::memory_order_release);
         activeChain_.store(nullptr, std::memory_order_release);
+        {
+            // Restore native DXGI swapchain vtable slots before any replacement presenter
+            // calls CreateSwapChain / CreateSwapChainForHwnd. Third-party overlays such as
+            // Steam's gameoverlayrenderer64.dll inspect and re-hook CDXGISwapChain::Present
+            // and Present1 on each swapchain creation; leaving our hook in the vtable causes
+            // them to record our hook as their original, forming an infinite recursion cycle
+            // (0xC00000FD stack overflow) on the first Present after switching providers.
+            std::scoped_lock vlock(gVtableMutex);
+            if (attachedVtable_) {
+                const auto it = gPatchedSwapChainVtables.find(attachedVtable_);
+                if (it != gPatchedSwapChainVtables.end()) {
+                    auto& entry = it->second;
+                    entry.present.Detach(attachedVtable_, kSwapChainPresentSlot, reinterpret_cast<void*>(&HookPresent));
+                    entry.present1.Detach(attachedVtable_, kSwapChainPresent1Slot, reinterpret_cast<void*>(&HookPresent1));
+                }
+                attachedVtable_ = nullptr;
+            }
+        }
         std::scoped_lock glock(gpuMutex_);
         const bool retired = WaitForFenceValue(fenceValue_);
         {
@@ -1022,7 +1030,8 @@ void main(uint3 id : SV_DispatchThreadID)
         if (guard.owns && self && (flags & DXGI_PRESENT_TEST) == 0) {
             Get().OnBeforeNativePresent(self, flags);
         }
-        return patched.origPresent ? patched.origPresent(self, syncInterval, flags) : E_UNEXPECTED;
+        const auto orig = patched.origPresent();
+        return orig ? orig(self, syncInterval, flags) : E_UNEXPECTED;
     }
 
     HRESULT STDMETHODCALLTYPE PostFgPresentHook::HookPresent1(IDXGISwapChain1* self, UINT syncInterval, UINT flags,
@@ -1034,7 +1043,8 @@ void main(uint3 id : SV_DispatchThreadID)
         if (guard.owns && self && (flags & DXGI_PRESENT_TEST) == 0) {
             Get().OnBeforeNativePresent(self, flags);
         }
-        return patched.origPresent1 ? patched.origPresent1(self, syncInterval, flags, presentParams) : E_UNEXPECTED;
+        const auto orig = patched.origPresent1();
+        return orig ? orig(self, syncInterval, flags, presentParams) : E_UNEXPECTED;
     }
 
     void PostFgPresentHook::OnBeforeNativePresent(IDXGISwapChain* chain, UINT)

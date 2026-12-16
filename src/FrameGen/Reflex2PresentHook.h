@@ -21,6 +21,66 @@
 
 namespace TheosRenderPipeline::Reflex2
 {
+    // Cycle-safe single-slot COM vtable hook state shared by PostFgPresentHook and tests.
+    // Restores the vtable slot on Detach() whenever our hook is still at the head so
+    // third-party overlays (e.g. Steam's gameoverlayrenderer64.dll) that inspect/re-hook
+    // CDXGISwapChain on every CreateSwapChain never record our hook as their original.
+    // If another hook chained on top of us, Detach() leaves the chain intact and keeps
+    // `live == true` so a subsequent Attach() never re-inserts a cycle.
+    struct VtableHookSlot
+    {
+        void* original{ nullptr };
+        bool live{ false };
+
+        static bool ExchangeSlot(void** vtable, std::size_t slot, void* replacement, void** outPrev) noexcept
+        {
+            if (!vtable) { return false; }
+            DWORD oldProtect = 0;
+            if (!::VirtualProtect(&vtable[slot], sizeof(void*), PAGE_READWRITE, &oldProtect)) {
+                return false;
+            }
+            void* prev = ::InterlockedExchangePointer(&vtable[slot], replacement);
+            if (outPrev) { *outPrev = prev; }
+            DWORD ignored = 0;
+            ::VirtualProtect(&vtable[slot], sizeof(void*), oldProtect, &ignored);
+            return true;
+        }
+
+        static bool CompareExchangeSlot(void** vtable, std::size_t slot, void* expectedCurrent, void* replacement) noexcept
+        {
+            if (!vtable || !replacement) { return false; }
+            DWORD oldProtect = 0;
+            if (!::VirtualProtect(&vtable[slot], sizeof(void*), PAGE_READWRITE, &oldProtect)) {
+                return false;
+            }
+            void* prev = ::InterlockedCompareExchangePointer(&vtable[slot], replacement, expectedCurrent);
+            DWORD ignored = 0;
+            ::VirtualProtect(&vtable[slot], sizeof(void*), oldProtect, &ignored);
+            return prev == expectedCurrent;
+        }
+
+        bool Attach(void** vtable, std::size_t slot, void* hook) noexcept
+        {
+            if (!vtable || !hook) { return false; }
+            if (live) { return true; }
+            void* prev = nullptr;
+            if (!ExchangeSlot(vtable, slot, hook, &prev)) { return false; }
+            if (prev != hook) { original = prev; }
+            live = true;
+            return true;
+        }
+
+        bool Detach(void** vtable, std::size_t slot, void* hook) noexcept
+        {
+            if (!vtable || !hook || !live || !original) { return false; }
+            if (CompareExchangeSlot(vtable, slot, hook, original)) {
+                live = false;
+                return true;
+            }
+            return false;
+        }
+    };
+
     // Installs passive observer detours on USER32!GetRawInputData and GetRawInputBuffer
     // once per process so raw mouse packets read by DirectInput8 (or Skyrim/mods) are
     // observed at full USB polling rate without ever stealing RegisterRawInputDevices.
@@ -195,6 +255,7 @@ namespace TheosRenderPipeline::Reflex2
         };
 
         std::atomic<IDXGISwapChain*> activeChain_{ nullptr };
+        void** attachedVtable_{ nullptr };
         std::atomic<bool> warpArmed_{ false };
         std::atomic<bool> resetFifoPending_{ false };
         std::atomic<bool> retirementFault_{ false };

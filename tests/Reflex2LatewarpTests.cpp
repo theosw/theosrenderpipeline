@@ -1,5 +1,6 @@
 #include "FrameGen/Reflex2CameraPredictor.h"
 #include "FrameGen/Reflex2LatewarpPass.h"
+#include "FrameGen/Reflex2PresentHook.h"
 #include "FrameGen/Reflex2RuntimeProbe.h"
 #include "FrameGen/Reflex2Settings.h"
 #include "FrameGen/ResearchNgxParameters.h"
@@ -779,6 +780,96 @@ namespace
         readback->Unmap(0, &noWrite);
         pass.ResetAfterRetirement();
     }
+
+    // Reproduces the live provider-switch stack overflow (0xC00000FD) when a third-party
+    // overlay such as Steam's gameoverlayrenderer64.dll re-hooks CDXGISwapChain::Present1
+    // on each CreateSwapChainForHwnd (e.g. DLSS-G -> XeFG switch).
+    void TestVtableRehookNoCycle()
+    {
+        using Fn = int(*)(int);
+        static int gDepth = 0;
+        static int gMaxDepth = 0;
+        static int gRealCalls = 0;
+        static int gSteamCalls = 0;
+        static int gOurCalls = 0;
+        static int gLateCalls = 0;
+        static Fn gSteamOrig = nullptr;
+        static Fn gLateOrig = nullptr;
+        static VtableHookSlot gOurSlot{};
+
+        auto realDxgi = +[](int v) -> int {
+            ++gRealCalls;
+            return v + 1;
+        };
+        auto steamHook = +[](int v) -> int {
+            ++gSteamCalls;
+            if (++gDepth > gMaxDepth) { gMaxDepth = gDepth; }
+            if (gDepth > 8) { --gDepth; return -999; } // guard against infinite recursion
+            const int r = gSteamOrig ? gSteamOrig(v) : -1;
+            --gDepth;
+            return r;
+        };
+        auto ourHook = +[](int v) -> int {
+            ++gOurCalls;
+            if (++gDepth > gMaxDepth) { gMaxDepth = gDepth; }
+            if (gDepth > 8) { --gDepth; return -999; }
+            auto orig = reinterpret_cast<Fn>(gOurSlot.original);
+            const int r = orig ? orig(v) : -1;
+            --gDepth;
+            return r;
+        };
+        auto lateOverlayHook = +[](int v) -> int {
+            ++gLateCalls;
+            if (++gDepth > gMaxDepth) { gMaxDepth = gDepth; }
+            if (gDepth > 8) { --gDepth; return -999; }
+            const int r = gLateOrig ? gLateOrig(v) : -1;
+            --gDepth;
+            return r;
+        };
+
+        void* fakeVtable[24]{};
+        constexpr std::size_t kSlot = 22;
+        fakeVtable[kSlot] = reinterpret_cast<void*>(realDxgi);
+
+        // Steam overlay hooks CreateSwapChain at boot.
+        auto simulateSteamOnCreateSwapChain = [&] {
+            if (fakeVtable[kSlot] != reinterpret_cast<void*>(steamHook)) {
+                gSteamOrig = reinterpret_cast<Fn>(fakeVtable[kSlot]);
+                fakeVtable[kSlot] = reinterpret_cast<void*>(steamHook);
+            }
+        };
+
+        // 1. Boot with DLSS-G: Steam hooks first, then PostFgPresentHook attaches.
+        simulateSteamOnCreateSwapChain();
+        CHECK(gOurSlot.Attach(fakeVtable, kSlot, reinterpret_cast<void*>(ourHook)));
+        CHECK(fakeVtable[kSlot] == reinterpret_cast<void*>(ourHook));
+        CHECK(gOurSlot.live);
+        CHECK(reinterpret_cast<Fn>(fakeVtable[kSlot])(10) == 11);
+        CHECK(gOurCalls == 1 && gSteamCalls == 1 && gRealCalls == 1 && gMaxDepth <= 2);
+
+        // 2. Provider switch (DLSS-G -> XeFG): Detach restores vtable to Steam before
+        // XeFG calls CreateSwapChainForHwnd, so Steam does NOT record ourHook as its original.
+        CHECK(gOurSlot.Detach(fakeVtable, kSlot, reinterpret_cast<void*>(ourHook)));
+        CHECK(!gOurSlot.live);
+        CHECK(fakeVtable[kSlot] == reinterpret_cast<void*>(steamHook));
+        simulateSteamOnCreateSwapChain();
+        CHECK(gSteamOrig == realDxgi);
+        CHECK(gOurSlot.Attach(fakeVtable, kSlot, reinterpret_cast<void*>(ourHook)));
+        CHECK(reinterpret_cast<Fn>(fakeVtable[kSlot])(20) == 21);
+        CHECK(gOurCalls == 2 && gSteamCalls == 2 && gRealCalls == 2 && gMaxDepth <= 2);
+
+        // 3. Late-loading overlay chains on top of ourHook: Detach must leave the chain
+        // intact with live==true so a subsequent Attach does NOT re-patch and form a cycle.
+        gLateOrig = reinterpret_cast<Fn>(fakeVtable[kSlot]);
+        fakeVtable[kSlot] = reinterpret_cast<void*>(lateOverlayHook);
+        CHECK(!gOurSlot.Detach(fakeVtable, kSlot, reinterpret_cast<void*>(ourHook)));
+        CHECK(gOurSlot.live);
+        CHECK(fakeVtable[kSlot] == reinterpret_cast<void*>(lateOverlayHook));
+        CHECK(gOurSlot.Attach(fakeVtable, kSlot, reinterpret_cast<void*>(ourHook)));
+        CHECK(fakeVtable[kSlot] == reinterpret_cast<void*>(lateOverlayHook));
+        CHECK(reinterpret_cast<Fn>(fakeVtable[kSlot])(30) == 31);
+        CHECK(gLateCalls == 1 && gOurCalls == 3 && gSteamCalls == 3 && gRealCalls == 3 && gMaxDepth <= 3);
+    }
 }
 
 int main()
@@ -792,6 +883,7 @@ int main()
     TestTimestampedMouseRing();
     TestNgxParameterContract();
     TestBuiltinD3D12WarpExecution();
+    TestVtableRehookNoCycle();
 
     if (gFailures) {
         std::fprintf(stderr, "Reflex2LatewarpTests FAILED (%d failures)\n", gFailures);

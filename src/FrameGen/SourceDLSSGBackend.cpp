@@ -2200,6 +2200,12 @@ namespace TheosRenderPipeline::SourceDLSSG
 			}
 			if (SUCCEEDED(created)) {
 				const bool proxyPresenter = !native && replacementProvider_ != FrameGenerationProvider::ANR;
+				if ((!capturedRealChain || !capturedRealQueue) && !native && replacementProvider_ == FrameGenerationProvider::XeFG) {
+					// Same-provider XeFG rebuilds reuse replacementNative_ via ResizeBuffers1
+					// without calling IDXGIFactory2::CreateSwapChainForHwnd.
+					if (!capturedRealChain) { capturedRealChain = xefg_.NativeSwapChain(); }
+					if (!capturedRealQueue) { capturedRealQueue = xefg_.NativeQueue(); }
+				}
 				if (capturedRealChain && capturedRealQueue) {
 					AttachReflex2PostFgHook(capturedRealChain, capturedRealQueue.Get());
 				} else if (!proxyPresenter) {
