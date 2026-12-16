@@ -1,6 +1,7 @@
 #include <PCH.h>
 #include "OverlayGameInput.h"
 #include "OverlayUI.h"
+#include "FrameGen/Reflex2CameraPredictor.h"
 
 namespace TheosRenderPipeline::Overlay
 {
@@ -19,6 +20,7 @@ namespace TheosRenderPipeline::Overlay
                         RE::BSWin32MouseDevice::Keys::kWheelUp, RE::BSWin32MouseDevice::Keys::kWheelDown)) {
                     OverlayUI::GetSingleton()->ObserveGameWheel(wheel);
                 }
+                TheosRenderPipeline::Reflex2::RawMouseInput::Get().OnGameInputPoll();
                 return RE::BSEventNotifyControl::kContinue;
             }
         };

@@ -106,6 +106,11 @@ set(ARP_BASELINE_SOURCES
     src/FrameGen/WorldAttachedUIPolicy.h
     src/FrameGen/WorldUIComposePass.h
     src/FrameGen/WorldUIComposePass.cpp
+    src/FrameGen/Reflex2Settings.h
+    src/FrameGen/Reflex2RuntimeProbe.h
+    src/FrameGen/Reflex2CameraPredictor.h
+    src/FrameGen/Reflex2LatewarpPass.h
+    src/FrameGen/Reflex2LatewarpPass.cpp
     src/WorldAttachedUIHooks.h
     src/WorldAttachedUIHooks.cpp
     src/DRS.cpp

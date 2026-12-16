@@ -243,6 +243,70 @@ void OverlayUI::DrawLabGenerationControls(const FrameView& view)
     DrawSettingsHelp(TR("On by default; turning it off lasts until the game restarts. Underwater, Skyrim writes no real motion, "
                      "and generated frames show an offset copy. When nearly the whole frame disagrees with the camera, "
                      "NR and generation get the camera's motion instead."));
+    {
+        namespace R2 = TheosRenderPipeline::Reflex2;
+        if (ImGui::TreeNode(TR("Reflex 2 Frame Warp (Prototype, Lab)")))
+        {
+            auto r2 = sourceBackend.Reflex2Configuration();
+            const auto st = sourceBackend.Reflex2State();
+            bool r2Changed = false;
+            if (ImGui::Checkbox(TR("Enable Reflex 2 Frame Warp"), &r2.enabled)) { r2Changed = true; }
+            const char* backends[] = {
+                TR("Auto (NVIDIA if present, else Built-in)"),
+                "NVIDIA nvngx_latewarp.dll",
+                TR("Built-in D3D12 shader"),
+            };
+            int backendIdx = std::clamp(static_cast<int>(r2.backend), 0, 2);
+            if (ImGui::Combo(TR("Warp backend"), &backendIdx, backends, 3)) {
+                r2.backend = static_cast<R2::BackendMode>(backendIdx);
+                r2Changed = true;
+            }
+            if (ImGui::SliderFloat(TR("Warp strength"), &r2.strength, 0.0f, 2.0f, "%.2f")) { r2Changed = true; }
+            if (ImGui::SliderFloat(TR("Max warp angle"), &r2.maxWarpDegrees, 1.0f, 25.0f, "%.1f deg")) { r2Changed = true; }
+            if (ImGui::Checkbox(TR("Allow 3rd person"), &r2.allowThirdPerson)) { r2Changed = true; }
+            if (ImGui::Checkbox(TR("Use GPU MatrixBuffer (late submit update)"), &r2.useMatrixBuffer)) { r2Changed = true; }
+            if (ImGui::SliderFloat(TR("Test yaw offset (session)"), &r2.testYawDegrees, -10.0f, 10.0f, "%.2f deg")) { r2Changed = true; }
+            if (ImGui::SliderFloat(TR("Test pitch offset (session)"), &r2.testPitchDegrees, -10.0f, 10.0f, "%.2f deg")) { r2Changed = true; }
+            if (ImGui::Button(TR("Reset test offset"))) {
+                r2.testYawDegrees = 0.0f;
+                r2.testPitchDegrees = 0.0f;
+                r2Changed = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(TR("Recalibrate mouse"))) { sourceBackend.ResetReflex2Calibration(); }
+            ImGui::SameLine();
+            if (ImGui::Button(TR("Rescan DLL"))) { sourceBackend.RefreshReflex2Probe(); }
+            if (r2Changed) {
+                sourceBackend.ConfigureReflex2(r2);
+                settingsDraft.sourceDLSSG.reflex2 = r2;
+                settingsDraft.sourceDLSSG.reflex2.testYawDegrees = 0.0f;
+                settingsDraft.sourceDLSSG.reflex2.testPitchDegrees = 0.0f;
+            }
+            ImGui::TextWrapped(TR("Status: %s | backend: %s | raw input: %s"),
+                st.status.c_str(),
+                st.activeLastFrame ? R2::BackendModeName(st.activeBackend) : TR("idle"),
+                st.rawInputActive ? TR("active") : TR("stopped"));
+            ImGui::TextWrapped(TR("Runtime: %s"),
+                st.runtimeSummary.empty()
+                    ? TR("nvngx_latewarp.dll not found (drop into SKSE\\Plugins\\TheosRenderPipeline\\Reflex2\\)")
+                    : st.runtimeSummary.c_str());
+            ImGui::Text(TR("Frames warped: %llu | skipped: %llu | last warp: yaw %+.2f deg, pitch %+.2f deg (raw %+lld, %+lld)"),
+                static_cast<unsigned long long>(st.warpedFrames),
+                static_cast<unsigned long long>(st.skippedFrames),
+                st.lastYawDegrees, st.lastPitchDegrees,
+                static_cast<long long>(st.lastLateRawX),
+                static_cast<long long>(st.lastLateRawY));
+            ImGui::Text(TR("Calibration: X=%s (%.4f deg/cnt, n=%u) | Y=%s (%.4f deg/cnt, n=%u)"),
+                st.calibration.calibratedX ? TR("ok") : TR("pending"),
+                st.calibration.radPerCountX * R2::kRadToDeg, st.calibration.samplesX,
+                st.calibration.calibratedY ? TR("ok") : TR("pending"),
+                st.calibration.radPerCountY * R2::kRadToDeg, st.calibration.samplesY);
+            DrawSettingsHelp(TR("Prototype Reflex 2 Frame Warp. Runs when frame generation is off. Drop nvngx_latewarp.dll into "
+                             "Data\\SKSE\\Plugins\\TheosRenderPipeline\\Reflex2\\ for NVIDIA's runtime, or use the Built-in D3D12 shader. "
+                             "Use Test yaw/pitch offset to verify world warping with stationary HUD."));
+            ImGui::TreePop();
+        }
+    }
     auto& inputs = TheosRenderPipeline::FGInputDebugView::Get();
     bool showInputs = inputs.Enabled();
     if (ImGui::Checkbox(TR("Show frame generation inputs (Lab)"), &showInputs))

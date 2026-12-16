@@ -1,0 +1,803 @@
+#include "Reflex2LatewarpPass.h"
+#include "D3D12Helpers.h"
+
+#include <d3dcompiler.h>
+#if !defined(TRP_REFLEX2_NO_NGX)
+#include <nvsdk_ngx.h>
+#endif
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <format>
+
+namespace TheosRenderPipeline::Reflex2
+{
+    namespace
+    {
+        using Microsoft::WRL::ComPtr;
+        using D3D12Helpers::BarrierBatch;
+
+#if !defined(TRP_REFLEX2_NO_NGX)
+        // NVIDIA's public sample application ID accepted by NGX core for local feature init.
+        constexpr unsigned long long kLatewarpAppId = 231313132ull;
+        constexpr NVSDK_NGX_Feature kLatewarpFeature = NVSDK_NGX_Feature_Reserved15; // 15
+#endif
+
+        void SetNgxSubrect(NVSDK_NGX_Parameter* params, const char* key, UINT width, UINT height)
+        {
+            char name[128]{};
+            std::snprintf(name, sizeof(name), "%s.Subrect.Base.X", key);
+            params->Set(name, 0u);
+            std::snprintf(name, sizeof(name), "%s.Subrect.Base.Y", key);
+            params->Set(name, 0u);
+            std::snprintf(name, sizeof(name), "%s.Subrect.Width", key);
+            params->Set(name, width);
+            std::snprintf(name, sizeof(name), "%s.Subrect.Height", key);
+            params->Set(name, height);
+        }
+
+        struct alignas(16) BuiltinWarpCB
+        {
+            float targetToRendered[16]{};
+            std::uint32_t outputWidth{};
+            std::uint32_t outputHeight{};
+            std::uint32_t depthWidth{};
+            std::uint32_t depthHeight{};
+            std::uint32_t hasUI{};
+            std::uint32_t premultipliedUI{};
+            std::uint32_t hasNoWarpMask{};
+            std::uint32_t pad{};
+        };
+        constexpr UINT kBuiltinCBAlignedSize = (sizeof(BuiltinWarpCB) + 255u) & ~255u;
+
+        // Depth-aware camera reprojection compute shader with premultiplied UI composition.
+        // Uses row_major matrix multiplication matching DirectXMath:
+        //   renderedClip = float4(targetNdc.x, targetNdc.y, depth, 1.0) * TargetToRendered
+        constexpr char kBuiltinWarpShader[] = R"(
+cbuffer WarpConstants : register(b0)
+{
+    row_major float4x4 TargetToRendered;
+    uint OutputWidth;
+    uint OutputHeight;
+    uint DepthWidth;
+    uint DepthHeight;
+    uint HasUI;
+    uint PremultipliedUI;
+    uint HasNoWarpMask;
+    uint Pad;
+};
+
+Texture2D<float4> HudlessTex : register(t0);
+Texture2D<float> DepthTex : register(t1);
+Texture2D<float4> UITex : register(t2);
+Texture2D<float> NoWarpMaskTex : register(t3);
+RWTexture2D<float4> OutputTex : register(u0);
+SamplerState LinearClamp : register(s0);
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= OutputWidth || id.y >= OutputHeight) return;
+
+    const float2 uv = (float2(id.xy) + 0.5) / float2(OutputWidth, OutputHeight);
+    const int2 depthCoord = clamp(
+        int2(uv * float2(DepthWidth, DepthHeight)),
+        int2(0, 0),
+        int2(int(DepthWidth) - 1, int(DepthHeight) - 1));
+
+    bool skipWarp = false;
+    if (HasNoWarpMask != 0) {
+        if (NoWarpMaskTex.Load(int3(depthCoord, 0)) > 0.0) {
+            skipWarp = true;
+        }
+    }
+
+    float4 worldColor = HudlessTex.Load(int3(id.xy, 0));
+    if (!skipWarp) {
+        const float depth = DepthTex.Load(int3(depthCoord, 0));
+        const float2 ndc = float2(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0);
+        const float4 renderedClip = mul(float4(ndc.x, ndc.y, depth, 1.0), TargetToRendered);
+        if (renderedClip.w > 1e-5) {
+            const float2 srcNdc = renderedClip.xy / renderedClip.w;
+            const float2 srcUV = float2(srcNdc.x * 0.5 + 0.5, 0.5 - srcNdc.y * 0.5);
+            if (srcUV.x >= 0.0 && srcUV.x <= 1.0 && srcUV.y >= 0.0 && srcUV.y <= 1.0) {
+                worldColor = HudlessTex.SampleLevel(LinearClamp, srcUV, 0);
+            }
+        }
+    }
+
+    if (HasUI != 0) {
+        const float4 ui = UITex.Load(int3(id.xy, 0));
+        const float a = saturate(ui.a);
+        if (PremultipliedUI != 0) {
+            worldColor.rgb = worldColor.rgb * (1.0 - a) + ui.rgb;
+        } else {
+            worldColor.rgb = lerp(worldColor.rgb, ui.rgb, a);
+        }
+        worldColor.a = 1.0;
+    }
+
+    OutputTex[id.xy] = worldColor;
+}
+)";
+    }
+
+    void PopulateNgxParameters(NVSDK_NGX_Parameter* params, const NgxEvalBinding& b)
+    {
+        if (!params) { return; }
+        params->Set("Latewarp.Backbuffer", static_cast<ID3D12Resource*>(nullptr));
+        params->Set("Latewarp.HudlessColor", b.hudless);
+        params->Set("Latewarp.UIColorAlpha", b.ui);
+        params->Set("Depth", b.depth);
+        params->Set("MotionVectors", static_cast<ID3D12Resource*>(nullptr));
+        params->Set("Latewarp.NoWarpMask", b.noWarpMask);
+        params->Set("Output", b.output);
+
+        SetNgxSubrect(params, "Latewarp.Backbuffer", 0u, 0u);
+        SetNgxSubrect(params, "Latewarp.HudlessColor", b.outputWidth, b.outputHeight);
+        SetNgxSubrect(params, "Latewarp.UIColorAlpha", b.ui ? b.outputWidth : 0u, b.ui ? b.outputHeight : 0u);
+        SetNgxSubrect(params, "Latewarp.Depth", b.depthWidth ? b.depthWidth : b.outputWidth,
+            b.depthHeight ? b.depthHeight : b.outputHeight);
+        SetNgxSubrect(params, "Latewarp.MV", 0u, 0u);
+        SetNgxSubrect(params, "Latewarp.Output", b.outputWidth, b.outputHeight);
+        SetNgxSubrect(params, "Latewarp.NoWarpMask", b.noWarpMask ? b.maskWidth : 0u, b.noWarpMask ? b.maskHeight : 0u);
+
+        params->Set("Latewarp.MatrixBuffer", static_cast<void*>(b.matrixBuffer));
+        if (!b.matrixBuffer && b.targetWorldToView && b.targetViewToClip &&
+            b.renderedWorldToView && b.renderedViewToClip) {
+            params->Set("Latewarp.WorldToViewMatrix", b.targetWorldToView);
+            params->Set("Latewarp.ViewToClipMatrix", b.targetViewToClip);
+            params->Set("Latewarp.PrevRenderedWorldToViewMatrix", b.renderedWorldToView);
+            params->Set("Latewarp.PrevRenderedViewToClipMatrix", b.renderedViewToClip);
+        }
+
+        params->Set("Latewarp.DepthInverted", b.depthInverted ? 1u : 0u);
+        params->Set("Latewarp.EvalFlags", 0u);
+        params->Set("Latewarp.UsePremultiplyUIAlpha", b.premultipliedUI ? 1u : 0u);
+        params->Set("Latewarp.IsRenderedFrame", 0u);
+        params->Set("Latewarp.FrameID", b.frameId);
+    }
+
+    LatewarpPass::~LatewarpPass()
+    {
+        ResetAfterRetirement();
+    }
+
+    void LatewarpPass::ConfigureRuntime(const RuntimeProbeResult& probe, const std::filesystem::path& logDir)
+    {
+        runtimeProbe_ = probe;
+        ngxLogDir_ = logDir;
+        if (!probe.Available()) {
+            ngxStatus_ = probe.rejectionReason.empty() ? "nvngx_latewarp.dll not found" : probe.rejectionReason;
+        }
+    }
+
+    DXGI_FORMAT LatewarpPass::TypedUAVFormat(DXGI_FORMAT format) noexcept
+    {
+        switch (format) {
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+            return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+            return DXGI_FORMAT_R10G10B10A2_UNORM;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+            return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        default:
+            return DXGI_FORMAT_UNKNOWN;
+        }
+    }
+
+    DXGI_FORMAT LatewarpPass::TypedSRVFormat(DXGI_FORMAT format) noexcept
+    {
+        return TypedUAVFormat(format);
+    }
+
+    DXGI_FORMAT LatewarpPass::DepthSRVFormat(DXGI_FORMAT format) noexcept
+    {
+        switch (format) {
+        case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_R32_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT:
+            return DXGI_FORMAT_R32_FLOAT;
+        case DXGI_FORMAT_R24G8_TYPELESS:
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+            return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+            return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        default:
+            return DXGI_FORMAT_UNKNOWN;
+        }
+    }
+
+    HRESULT LatewarpPass::EnsureOutputTarget(ID3D12Device* device, UINT width, UINT height, DXGI_FORMAT format)
+    {
+        const DXGI_FORMAT uavFormat = TypedUAVFormat(format);
+        if (uavFormat == DXGI_FORMAT_UNKNOWN) { return DXGI_ERROR_UNSUPPORTED; }
+        if (output_ && outputWidth_ == width && outputHeight_ == height && outputFormat_ == uavFormat) {
+            return S_OK;
+        }
+        output_.Reset();
+        outputWidth_ = 0;
+        outputHeight_ = 0;
+        outputFormat_ = DXGI_FORMAT_UNKNOWN;
+        const HRESULT hr = D3D12Helpers::CreateDefaultTexture2D(
+            device, width, height, uavFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &output_);
+        if (FAILED(hr)) { return hr; }
+        outputWidth_ = width;
+        outputHeight_ = height;
+        outputFormat_ = uavFormat;
+        return S_OK;
+    }
+
+    HRESULT LatewarpPass::EnsureMatrixBuffers(ID3D12Device* device)
+    {
+        for (std::size_t i = 0; i < matrixBuffers_.size(); ++i) {
+            if (matrixBuffers_[i] && matrixMapped_[i]) { continue; }
+            D3D12_HEAP_PROPERTIES heap{};
+            heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+            D3D12_RESOURCE_DESC desc{};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            desc.Width = 256; // 128-byte [M, invM] payload, 256-byte aligned.
+            desc.Height = 1;
+            desc.DepthOrArraySize = 1;
+            desc.MipLevels = 1;
+            desc.SampleDesc.Count = 1;
+            desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&matrixBuffers_[i]));
+            if (FAILED(hr)) { return hr; }
+            D3D12_RANGE readRange{ 0, 0 };
+            void* mapped = nullptr;
+            hr = matrixBuffers_[i]->Map(0, &readRange, &mapped);
+            if (FAILED(hr)) { matrixBuffers_[i].Reset(); return hr; }
+            matrixMapped_[i] = static_cast<float*>(mapped);
+            DirectX::XMFLOAT4X4 id{};
+            DirectX::XMStoreFloat4x4(&id, DirectX::XMMatrixIdentity());
+            std::memcpy(matrixMapped_[i], &id, sizeof(id));
+            std::memcpy(matrixMapped_[i] + 16, &id, sizeof(id));
+        }
+        return S_OK;
+    }
+
+    HRESULT LatewarpPass::EnsureShaderPipeline(ID3D12Device* device)
+    {
+        if (shaderRoot_ && shaderPso_) { return S_OK; }
+
+        ComPtr<ID3DBlob> csBlob;
+        ComPtr<ID3DBlob> errBlob;
+        HRESULT hr = ::D3DCompile(kBuiltinWarpShader, std::strlen(kBuiltinWarpShader),
+            "TRP_Reflex2Warp.hlsl", nullptr, nullptr, "main", "cs_5_0",
+            D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &csBlob, &errBlob);
+        if (FAILED(hr)) {
+            shaderStatus_ = errBlob
+                ? std::format("shader compile failed: {}", static_cast<const char*>(errBlob->GetBufferPointer()))
+                : std::format("shader compile failed (0x{:08X})", static_cast<std::uint32_t>(hr));
+            return hr;
+        }
+
+        D3D12_DESCRIPTOR_RANGE srvRange{};
+        srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        srvRange.NumDescriptors = 4; // t0..t3
+        srvRange.BaseShaderRegister = 0;
+
+        D3D12_DESCRIPTOR_RANGE uavRange{};
+        uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        uavRange.NumDescriptors = 1; // u0
+        uavRange.BaseShaderRegister = 0;
+
+        std::array<D3D12_ROOT_PARAMETER, 3> params{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        params[0].Descriptor.ShaderRegister = 0;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable = { 1, &srvRange };
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[2].DescriptorTable = { 1, &uavRange };
+        params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        D3D12_STATIC_SAMPLER_DESC sampler{};
+        sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.MaxLOD = D3D12_FLOAT32_MAX;
+        sampler.ShaderRegister = 0;
+        sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+        rsDesc.NumParameters = static_cast<UINT>(params.size());
+        rsDesc.pParameters = params.data();
+        rsDesc.NumStaticSamplers = 1;
+        rsDesc.pStaticSamplers = &sampler;
+
+        ComPtr<ID3DBlob> sigBlob;
+        hr = ::D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errBlob);
+        if (FAILED(hr)) {
+            shaderStatus_ = std::format("root signature serialize failed (0x{:08X})", static_cast<std::uint32_t>(hr));
+            return hr;
+        }
+        hr = device->CreateRootSignature(0, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(),
+            IID_PPV_ARGS(&shaderRoot_));
+        if (FAILED(hr)) {
+            shaderStatus_ = std::format("CreateRootSignature failed (0x{:08X})", static_cast<std::uint32_t>(hr));
+            return hr;
+        }
+
+        D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+        psoDesc.pRootSignature = shaderRoot_.Get();
+        psoDesc.CS = { csBlob->GetBufferPointer(), csBlob->GetBufferSize() };
+        hr = device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&shaderPso_));
+        if (FAILED(hr)) {
+            shaderRoot_.Reset();
+            shaderStatus_ = std::format("CreateComputePipelineState failed (0x{:08X})", static_cast<std::uint32_t>(hr));
+            return hr;
+        }
+
+        for (std::size_t i = 0; i < SourceDLSSG::kCommandSlots; ++i) {
+            D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
+            heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            heapDesc.NumDescriptors = 5; // 4 SRVs + 1 UAV
+            heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+            hr = device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&shaderHeaps_[i]));
+            if (FAILED(hr)) { return hr; }
+
+            D3D12_HEAP_PROPERTIES uploadHeap{};
+            uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+            D3D12_RESOURCE_DESC cbDesc{};
+            cbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            cbDesc.Width = kBuiltinCBAlignedSize;
+            cbDesc.Height = 1;
+            cbDesc.DepthOrArraySize = 1;
+            cbDesc.MipLevels = 1;
+            cbDesc.SampleDesc.Count = 1;
+            cbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            hr = device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &cbDesc,
+                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&shaderCBs_[i]));
+            if (FAILED(hr)) { return hr; }
+            D3D12_RANGE readRange{ 0, 0 };
+            hr = shaderCBs_[i]->Map(0, &readRange, &shaderCBMapped_[i]);
+            if (FAILED(hr)) { return hr; }
+        }
+
+        shaderStatus_ = "ready";
+        return S_OK;
+    }
+
+    bool LatewarpPass::EnsureNvidiaInitialized([[maybe_unused]] ID3D12Device* device)
+    {
+#if defined(TRP_REFLEX2_NO_NGX)
+        ngxStatus_ = "NGX disabled in this build";
+        return false;
+#else
+        if (ngxTried_) { return ngxReady_; }
+        ngxTried_ = true;
+        if (!runtimeProbe_.Available()) {
+            ngxStatus_ = runtimeProbe_.rejectionReason.empty()
+                ? "nvngx_latewarp.dll not found"
+                : runtimeProbe_.rejectionReason;
+            return false;
+        }
+        std::error_code ec;
+        const auto logDir = ngxLogDir_.empty() ? runtimeProbe_.path.parent_path() : ngxLogDir_;
+        std::filesystem::create_directories(logDir, ec);
+
+        const auto featureDir = runtimeProbe_.path.parent_path().wstring();
+        const wchar_t* paths[] = { featureDir.c_str() };
+        NVSDK_NGX_FeatureCommonInfo common{};
+        common.PathListInfo.Path = paths;
+        common.PathListInfo.Length = 1;
+        common.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_ON;
+
+        // Streamline may already have initialized NGX on this D3D12 device; this registers
+        // Latewarp's search directory without ever tearing down shared NGX core on exit.
+        const auto initRes = NVSDK_NGX_D3D12_Init(
+            kLatewarpAppId, logDir.c_str(), device, &common, NVSDK_NGX_Version_API);
+        if (!NVSDK_NGX_SUCCEED(initRes)) {
+            ngxStatus_ = std::format("NGX init failed (0x{:08X})", static_cast<std::uint32_t>(initRes));
+            return false;
+        }
+        const auto paramRes = NVSDK_NGX_D3D12_AllocateParameters(&ngxParams_);
+        if (!NVSDK_NGX_SUCCEED(paramRes) || !ngxParams_) {
+            ngxParams_ = nullptr;
+            ngxStatus_ = std::format("NGX AllocateParameters failed (0x{:08X})", static_cast<std::uint32_t>(paramRes));
+            return false;
+        }
+        ngxReady_ = true;
+        ngxStatus_ = "ready (" + runtimeProbe_.summary + ")";
+        return true;
+#endif
+    }
+
+    bool LatewarpPass::UpdateMatrixBufferForSlot(std::size_t slot,
+        const DirectX::XMFLOAT4X4& targetWorldToView,
+        const DirectX::XMFLOAT4X4& targetViewToClip,
+        const DirectX::XMFLOAT4X4& renderedWorldToView,
+        const DirectX::XMFLOAT4X4& renderedViewToClip) noexcept
+    {
+        if (slot >= matrixMapped_.size() || !matrixMapped_[slot]) { return false; }
+        float mats[32]{};
+        const bool ok = BuildLatewarpMatrixBuffer(mats, targetWorldToView, targetViewToClip,
+            renderedWorldToView, renderedViewToClip);
+        std::memcpy(matrixMapped_[slot], mats, sizeof(mats));
+        return ok;
+    }
+
+    HRESULT LatewarpPass::RecordNvidia([[maybe_unused]] ID3D12Device* device,
+        [[maybe_unused]] ID3D12GraphicsCommandList* list,
+        [[maybe_unused]] std::size_t slot,
+        [[maybe_unused]] const WarpInputs& inputs,
+        std::string* outStatus)
+    {
+#if defined(TRP_REFLEX2_NO_NGX)
+        if (outStatus) { *outStatus = "NGX disabled in this build"; }
+        return E_NOTIMPL;
+#else
+        if (!EnsureNvidiaInitialized(device)) {
+            if (outStatus) { *outStatus = ngxStatus_; }
+            return E_FAIL;
+        }
+        const auto dstDesc = inputs.destination->GetDesc();
+        const auto depthDesc = inputs.depth->GetDesc();
+        const UINT width = static_cast<UINT>(dstDesc.Width);
+        const UINT height = dstDesc.Height;
+        const UINT depthW = static_cast<UINT>(depthDesc.Width);
+        const UINT depthH = depthDesc.Height;
+
+        HRESULT hr = EnsureOutputTarget(device, width, height, dstDesc.Format);
+        if (FAILED(hr)) {
+            ngxStatus_ = std::format("unsupported output format {} (0x{:08X})",
+                static_cast<unsigned>(dstDesc.Format), static_cast<std::uint32_t>(hr));
+            if (outStatus) { *outStatus = ngxStatus_; }
+            return hr;
+        }
+
+        if (inputs.useMatrixBuffer) {
+            hr = EnsureMatrixBuffers(device);
+            if (FAILED(hr)) {
+                ngxStatus_ = std::format("MatrixBuffer allocation failed (0x{:08X})", static_cast<std::uint32_t>(hr));
+                if (outStatus) { *outStatus = ngxStatus_; }
+                return hr;
+            }
+            UpdateMatrixBufferForSlot(slot, inputs.targetWorldToView, inputs.targetViewToClip,
+                inputs.renderedWorldToView, inputs.renderedViewToClip);
+        }
+
+        if (!ngxFeature_ || ngxWidth_ != width || ngxHeight_ != height) {
+            if (ngxFeature_) {
+                NVSDK_NGX_D3D12_ReleaseFeature(ngxFeature_);
+                ngxFeature_ = nullptr;
+                ngxWidth_ = ngxHeight_ = 0;
+            }
+            ngxParams_->Set("Latewarp.Output.Width", width);
+            ngxParams_->Set("Latewarp.Output.Height", height);
+            const auto createRes = NVSDK_NGX_D3D12_CreateFeature(list, kLatewarpFeature, ngxParams_, &ngxFeature_);
+            if (!NVSDK_NGX_SUCCEED(createRes) || !ngxFeature_) {
+                ngxFeature_ = nullptr;
+                ngxReady_ = false; // Do not retry a refused feature every frame.
+                ngxStatus_ = std::format("NGX CreateFeature(15) failed (0x{:08X})", static_cast<std::uint32_t>(createRes));
+                if (outStatus) { *outStatus = ngxStatus_; }
+                return E_FAIL;
+            }
+            ngxWidth_ = width;
+            ngxHeight_ = height;
+        }
+
+        BarrierBatch enter(list);
+        enter.Add(inputs.hudless, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        enter.Add(inputs.depth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (inputs.ui) {
+            enter.Add(inputs.ui, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+        if (inputs.noWarpMask) {
+            enter.Add(inputs.noWarpMask, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+        enter.Add(output_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        enter.Flush();
+
+        NgxEvalBinding binding{};
+        binding.hudless = inputs.hudless;
+        binding.depth = inputs.depth;
+        binding.ui = inputs.ui;
+        binding.noWarpMask = inputs.noWarpMask;
+        binding.output = output_.Get();
+        binding.matrixBuffer = inputs.useMatrixBuffer ? matrixBuffers_[slot].Get() : nullptr;
+        binding.outputWidth = width;
+        binding.outputHeight = height;
+        binding.depthWidth = depthW;
+        binding.depthHeight = depthH;
+        if (inputs.noWarpMask) {
+            const auto md = inputs.noWarpMask->GetDesc();
+            binding.maskWidth = static_cast<UINT>(md.Width);
+            binding.maskHeight = md.Height;
+        }
+        binding.depthInverted = inputs.depthInverted;
+        binding.premultipliedUI = inputs.premultipliedUI;
+        binding.frameId = ++ngxFrameId_;
+
+        if (!inputs.useMatrixBuffer) {
+            std::memcpy(ngxMatrices_[0], &inputs.targetWorldToView, sizeof(float) * 16);
+            std::memcpy(ngxMatrices_[1], &inputs.targetViewToClip, sizeof(float) * 16);
+            std::memcpy(ngxMatrices_[2], &inputs.renderedWorldToView, sizeof(float) * 16);
+            std::memcpy(ngxMatrices_[3], &inputs.renderedViewToClip, sizeof(float) * 16);
+            binding.targetWorldToView = ngxMatrices_[0];
+            binding.targetViewToClip = ngxMatrices_[1];
+            binding.renderedWorldToView = ngxMatrices_[2];
+            binding.renderedViewToClip = ngxMatrices_[3];
+        }
+
+        PopulateNgxParameters(ngxParams_, binding);
+        const auto evalRes = NVSDK_NGX_D3D12_EvaluateFeature(list, ngxFeature_, ngxParams_, nullptr);
+
+        // Restore input states to COMMON and copy output -> destination on success.
+        if (NVSDK_NGX_SUCCEED(evalRes)) {
+            BarrierBatch toCopy(list);
+            toCopy.Add(inputs.hudless, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+            toCopy.Add(inputs.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+            if (inputs.ui) {
+                toCopy.Add(inputs.ui, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+            }
+            if (inputs.noWarpMask) {
+                toCopy.Add(inputs.noWarpMask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+            }
+            toCopy.Add(output_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            toCopy.Add(inputs.destination, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            toCopy.Flush();
+
+            list->CopyResource(inputs.destination, output_.Get());
+
+            BarrierBatch exit(list);
+            exit.Add(output_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+            exit.Add(inputs.destination, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+            exit.Flush();
+
+            ngxStatus_ = "active (" + runtimeProbe_.summary + ")";
+            if (outStatus) { *outStatus = ngxStatus_; }
+            return S_OK;
+        }
+
+        // Restore states even on failure so the caller's command list stays coherent.
+        BarrierBatch restore(list);
+        restore.Add(inputs.hudless, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        restore.Add(inputs.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        if (inputs.ui) {
+            restore.Add(inputs.ui, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        }
+        if (inputs.noWarpMask) {
+            restore.Add(inputs.noWarpMask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        }
+        restore.Add(output_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        restore.Flush();
+
+        ngxStatus_ = std::format("NGX EvaluateFeature failed (0x{:08X})", static_cast<std::uint32_t>(evalRes));
+        if (outStatus) { *outStatus = ngxStatus_; }
+        return E_FAIL;
+#endif
+    }
+
+    HRESULT LatewarpPass::RecordBuiltinShader(ID3D12Device* device, ID3D12GraphicsCommandList* list, std::size_t slot,
+        const WarpInputs& inputs, std::string* outStatus)
+    {
+        HRESULT hr = EnsureShaderPipeline(device);
+        if (FAILED(hr)) {
+            if (outStatus) { *outStatus = shaderStatus_; }
+            return hr;
+        }
+        const auto dstDesc = inputs.destination->GetDesc();
+        const auto hudDesc = inputs.hudless->GetDesc();
+        const auto depthDesc = inputs.depth->GetDesc();
+        const UINT width = static_cast<UINT>(dstDesc.Width);
+        const UINT height = dstDesc.Height;
+
+        const DXGI_FORMAT hudSrvFmt = TypedSRVFormat(hudDesc.Format);
+        const DXGI_FORMAT depthSrvFmt = DepthSRVFormat(depthDesc.Format);
+        if (hudSrvFmt == DXGI_FORMAT_UNKNOWN || depthSrvFmt == DXGI_FORMAT_UNKNOWN) {
+            shaderStatus_ = std::format("unsupported guide format hud={} depth={}",
+                static_cast<unsigned>(hudDesc.Format), static_cast<unsigned>(depthDesc.Format));
+            if (outStatus) { *outStatus = shaderStatus_; }
+            return DXGI_ERROR_UNSUPPORTED;
+        }
+        hr = EnsureOutputTarget(device, width, height, dstDesc.Format);
+        if (FAILED(hr)) {
+            shaderStatus_ = std::format("unsupported output format {} (0x{:08X})",
+                static_cast<unsigned>(dstDesc.Format), static_cast<std::uint32_t>(hr));
+            if (outStatus) { *outStatus = shaderStatus_; }
+            return hr;
+        }
+
+        float mats[32]{};
+        if (!BuildLatewarpMatrixBuffer(mats, inputs.targetWorldToView, inputs.targetViewToClip,
+                inputs.renderedWorldToView, inputs.renderedViewToClip)) {
+            if (outStatus) { *outStatus = "invalid camera matrix"; }
+            return S_FALSE;
+        }
+
+        BuiltinWarpCB cb{};
+        std::memcpy(cb.targetToRendered, mats, sizeof(float) * 16);
+        cb.outputWidth = width;
+        cb.outputHeight = height;
+        cb.depthWidth = static_cast<UINT>(depthDesc.Width);
+        cb.depthHeight = depthDesc.Height;
+        cb.hasUI = inputs.ui ? 1u : 0u;
+        cb.premultipliedUI = inputs.premultipliedUI ? 1u : 0u;
+        cb.hasNoWarpMask = inputs.noWarpMask ? 1u : 0u;
+        std::memcpy(shaderCBMapped_[slot], &cb, sizeof(cb));
+
+        const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        const auto cpuBase = shaderHeaps_[slot]->GetCPUDescriptorHandleForHeapStart();
+        const auto gpuBase = shaderHeaps_[slot]->GetGPUDescriptorHandleForHeapStart();
+        const auto cpuAt = [&](UINT idx) { return D3D12_CPU_DESCRIPTOR_HANDLE{ cpuBase.ptr + static_cast<SIZE_T>(idx) * stride }; };
+        const auto gpuAt = [&](UINT idx) { return D3D12_GPU_DESCRIPTOR_HANDLE{ gpuBase.ptr + static_cast<UINT64>(idx) * stride }; };
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Texture2D.MipLevels = 1;
+
+        // t0: HudlessColor
+        srv.Format = hudSrvFmt;
+        device->CreateShaderResourceView(inputs.hudless, &srv, cpuAt(0));
+
+        // t1: Depth
+        srv.Format = depthSrvFmt;
+        device->CreateShaderResourceView(inputs.depth, &srv, cpuAt(1));
+
+        // t2: UI (or null SRV)
+        if (inputs.ui) {
+            const DXGI_FORMAT uiFmt = TypedSRVFormat(inputs.ui->GetDesc().Format);
+            srv.Format = uiFmt != DXGI_FORMAT_UNKNOWN ? uiFmt : hudSrvFmt;
+            device->CreateShaderResourceView(inputs.ui, &srv, cpuAt(2));
+        } else {
+            srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            device->CreateShaderResourceView(nullptr, &srv, cpuAt(2));
+        }
+
+        // t3: NoWarpMask (or null SRV)
+        if (inputs.noWarpMask) {
+            srv.Format = DXGI_FORMAT_R8_UNORM;
+            device->CreateShaderResourceView(inputs.noWarpMask, &srv, cpuAt(3));
+        } else {
+            srv.Format = DXGI_FORMAT_R8_UNORM;
+            device->CreateShaderResourceView(nullptr, &srv, cpuAt(3));
+        }
+
+        // u0: Output
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+        uav.Format = outputFormat_;
+        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        device->CreateUnorderedAccessView(output_.Get(), nullptr, &uav, cpuAt(4));
+
+        BarrierBatch enter(list);
+        enter.Add(inputs.hudless, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        enter.Add(inputs.depth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (inputs.ui) {
+            enter.Add(inputs.ui, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+        if (inputs.noWarpMask) {
+            enter.Add(inputs.noWarpMask, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+        enter.Add(output_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        enter.Flush();
+
+        ID3D12DescriptorHeap* heaps[] = { shaderHeaps_[slot].Get() };
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetComputeRootSignature(shaderRoot_.Get());
+        list->SetPipelineState(shaderPso_.Get());
+        list->SetComputeRootConstantBufferView(0, shaderCBs_[slot]->GetGPUVirtualAddress());
+        list->SetComputeRootDescriptorTable(1, gpuAt(0));
+        list->SetComputeRootDescriptorTable(2, gpuAt(4));
+        list->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
+
+        BarrierBatch toCopy(list);
+        toCopy.Add(inputs.hudless, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        toCopy.Add(inputs.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        if (inputs.ui) {
+            toCopy.Add(inputs.ui, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        }
+        if (inputs.noWarpMask) {
+            toCopy.Add(inputs.noWarpMask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        }
+        toCopy.Add(output_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        toCopy.Add(inputs.destination, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        toCopy.Flush();
+
+        list->CopyResource(inputs.destination, output_.Get());
+
+        BarrierBatch exit(list);
+        exit.Add(output_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        exit.Add(inputs.destination, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        exit.Flush();
+
+        shaderStatus_ = "active (Built-in D3D12 shader)";
+        if (outStatus) { *outStatus = shaderStatus_; }
+        return S_OK;
+    }
+
+    HRESULT LatewarpPass::Record(ID3D12Device* device, ID3D12GraphicsCommandList* list, std::size_t slot,
+        BackendMode requestedBackend, const WarpInputs& inputs,
+        BackendMode* outUsedBackend, std::string* outStatus)
+    {
+        if (!device || !list || slot >= SourceDLSSG::kCommandSlots ||
+            !inputs.hudless || !inputs.depth || !inputs.destination) {
+            if (outStatus) { *outStatus = "missing warp inputs"; }
+            return S_FALSE;
+        }
+
+        if (requestedBackend == BackendMode::NvidiaLatewarp) {
+            const HRESULT hr = RecordNvidia(device, list, slot, inputs, outStatus);
+            if (outUsedBackend) { *outUsedBackend = BackendMode::NvidiaLatewarp; }
+            return hr;
+        }
+        if (requestedBackend == BackendMode::BuiltinShader) {
+            const HRESULT hr = RecordBuiltinShader(device, list, slot, inputs, outStatus);
+            if (outUsedBackend) { *outUsedBackend = BackendMode::BuiltinShader; }
+            return hr;
+        }
+
+        // Auto: try NVIDIA nvngx_latewarp.dll when available; fall back seamlessly to Built-in shader.
+        if (runtimeProbe_.Available() && (!ngxTried_ || ngxReady_)) {
+            const HRESULT hr = RecordNvidia(device, list, slot, inputs, outStatus);
+            if (SUCCEEDED(hr)) {
+                if (outUsedBackend) { *outUsedBackend = BackendMode::NvidiaLatewarp; }
+                return hr;
+            }
+        }
+        const HRESULT hr = RecordBuiltinShader(device, list, slot, inputs, outStatus);
+        if (outUsedBackend) { *outUsedBackend = BackendMode::BuiltinShader; }
+        return hr;
+    }
+
+    void LatewarpPass::ResetAfterRetirement()
+    {
+#if !defined(TRP_REFLEX2_NO_NGX)
+        if (ngxFeature_) {
+            NVSDK_NGX_D3D12_ReleaseFeature(ngxFeature_);
+            ngxFeature_ = nullptr;
+        }
+        if (ngxParams_) {
+            NVSDK_NGX_D3D12_DestroyParameters(ngxParams_);
+            ngxParams_ = nullptr;
+        }
+        ngxWidth_ = 0;
+        ngxHeight_ = 0;
+        ngxReady_ = false;
+        ngxTried_ = false;
+#endif
+        output_.Reset();
+        outputWidth_ = 0;
+        outputHeight_ = 0;
+        outputFormat_ = DXGI_FORMAT_UNKNOWN;
+
+        const D3D12_RANGE emptyRange{ 0, 0 };
+        for (std::size_t i = 0; i < matrixBuffers_.size(); ++i) {
+            if (matrixBuffers_[i] && matrixMapped_[i]) {
+                matrixBuffers_[i]->Unmap(0, &emptyRange);
+                matrixMapped_[i] = nullptr;
+            }
+            matrixBuffers_[i].Reset();
+        }
+        for (std::size_t i = 0; i < shaderCBs_.size(); ++i) {
+            if (shaderCBs_[i] && shaderCBMapped_[i]) {
+                shaderCBs_[i]->Unmap(0, &emptyRange);
+                shaderCBMapped_[i] = nullptr;
+            }
+            shaderCBs_[i].Reset();
+            shaderHeaps_[i].Reset();
+        }
+        shaderPso_.Reset();
+        shaderRoot_.Reset();
+    }
+}

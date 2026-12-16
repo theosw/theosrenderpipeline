@@ -38,6 +38,7 @@
 #include "PipelineCache.h"
 #include "XeFGSettleGate.h"
 #include "AnrHost.h"
+#include "Reflex2LatewarpPass.h"
 #if defined(ARP_DEVELOPER_DIAGNOSTICS)
 #include "FrameGen/SourceOutputCapture.h"
 #endif
@@ -258,6 +259,11 @@ namespace TheosRenderPipeline::SourceDLSSG
 		}
 		HDROutput::Settings HDROutputConfiguration() const { std::scoped_lock lock(hdrMutex_); return hdrSettings_; }
 		HDROutputState HDRState() const { std::scoped_lock lock(hdrMutex_); return hdrState_; }
+		void ConfigureReflex2(const Reflex2::Settings& a_settings);
+		Reflex2::Settings Reflex2Configuration() const;
+		Reflex2::Telemetry Reflex2State() const;
+		void ResetReflex2Calibration();
+		void RefreshReflex2Probe();
 		// Native swapchain format for a game-facing format. Renderer-owned HDR
 		// keeps 8-bit producers unchanged and presents RGB10A2 underneath.
 		DXGI_FORMAT NativeFormat(DXGI_FORMAT a_gameFormat) const
@@ -527,6 +533,31 @@ namespace TheosRenderPipeline::SourceDLSSG
 #endif
 		std::unique_ptr<HDRPass> hdrPass_;
 		std::unique_ptr<WorldUIComposePass> worldUIComposePass_;
+		struct Reflex2MatrixUpdate
+		{
+			bool active{};
+			std::size_t slot{};
+			Reflex2::Settings settings{};
+			DirectX::XMFLOAT4X4 renderedWorldToView{};
+			DirectX::XMFLOAT4X4 renderedViewToClip{};
+		};
+		void RecordReflex2Warp(ID3D12GraphicsCommandList* list, ID3D12Resource* destination,
+			bool prepared, bool generationAllowed, bool transitionBlocked, bool windowFocused,
+			bool rendererHDR, bool hdrLayersComposed, Reflex2MatrixUpdate& outMatrixUpdate);
+		void RefreshReflex2MatrixBeforeSubmit(const Reflex2MatrixUpdate& update);
+		mutable std::mutex reflex2Mutex_;
+		Reflex2::Settings reflex2Settings_{};
+		Reflex2::RuntimeProbeResult reflex2Probe_{};
+		bool reflex2ProbeDone_{};
+		Reflex2::Telemetry reflex2Telemetry_{};
+		std::unique_ptr<Reflex2::LatewarpPass> reflex2Pass_;
+		Reflex2::SensitivityCalibrator reflex2Calibrator_{};
+		sl::Constants reflex2PrevCamera_{};
+		bool reflex2PrevCameraValid_{};
+		std::int64_t reflex2PrevPolledX_{}, reflex2PrevPolledY_{};
+		std::int64_t reflex2FramePolledX_{}, reflex2FramePolledY_{};
+		bool reflex2FramePrepared_{};
+		bool reflex2LoggedActive_{};
 		// Renderer-owned HDR output (render thread except the guarded settings/state).
 		mutable std::mutex hdrMutex_;
 		HDROutput::Settings hdrSettings_;

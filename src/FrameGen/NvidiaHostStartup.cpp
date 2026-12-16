@@ -123,6 +123,7 @@ HRESULT NvidiaHost::CreateSwapChain(IDXGIFactory* a_factory, ID3D11Device* a_dev
     backend.ConfigureMFGUnlock(settings.sourceDLSSGMFGUnlock);
     backend.ConfigureRTX30(settings.rtx30LegacyDLSSG, settings.emulateRTX30OnRTX40);
     backend.ConfigureHDROutput(settings.sourceDLSSG.hdrOutput);
+    backend.ConfigureReflex2(settings.sourceDLSSG.reflex2);
     TheosRenderPipeline::SourceDLSSG::NeuralOptions options;
     options.runtimePath = TheosRenderPipeline::PluginPaths::FromUtf8(settings.neuralRenderingRuntimePath);
     options.automaticRuntime = TheosRenderPipeline::SourceDLSSG::IsAutomaticNeuralRuntime(settings.configuredRuntimePaths.neural);

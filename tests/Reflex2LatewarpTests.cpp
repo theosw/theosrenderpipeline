@@ -1,0 +1,589 @@
+#include "FrameGen/Reflex2CameraPredictor.h"
+#include "FrameGen/Reflex2LatewarpPass.h"
+#include "FrameGen/Reflex2RuntimeProbe.h"
+#include "FrameGen/Reflex2Settings.h"
+#include "FrameGen/ResearchNgxParameters.h"
+
+#include <SimpleIni.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <vector>
+
+using namespace TheosRenderPipeline::Reflex2;
+using Microsoft::WRL::ComPtr;
+
+namespace
+{
+    int gFailures = 0;
+
+    void Check(bool cond, const char* expr, int line)
+    {
+        if (!cond) {
+            std::fprintf(stderr, "FAIL line %d: %s\n", line, expr);
+            ++gFailures;
+        }
+    }
+#define CHECK(expr) Check(static_cast<bool>(expr), #expr, __LINE__)
+
+    sl::Constants MakeTestCamera(bool reversedZ = false, bool rightHandedProj = false)
+    {
+        using namespace DirectX;
+        sl::Constants c{};
+        // Skyrim Z-up world: East = +X (right), North = +Y (fwd), Up = +Z (up).
+        c.cameraRight = { 1.0f, 0.0f, 0.0f };
+        c.cameraFwd = { 0.0f, 1.0f, 0.0f };
+        c.cameraUp = { 0.0f, 0.0f, 1.0f };
+        c.cameraPos = { 100.0f, -250.0f, 42.0f };
+        c.cameraNear = 0.1f;
+        c.cameraFar = 1000.0f;
+        c.cameraFOV = 60.0f * kDegToRad;
+        c.cameraAspectRatio = 1.0f;
+        c.depthInverted = reversedZ ? sl::eTrue : sl::eFalse;
+
+        const float nearZ = reversedZ ? c.cameraFar : c.cameraNear;
+        const float farZ = reversedZ ? c.cameraNear : c.cameraFar;
+        const XMMATRIX proj = rightHandedProj
+            ? XMMatrixPerspectiveFovRH(c.cameraFOV, c.cameraAspectRatio, nearZ, farZ)
+            : XMMatrixPerspectiveFovLH(c.cameraFOV, c.cameraAspectRatio, nearZ, farZ);
+        XMFLOAT4X4 p{};
+        XMStoreFloat4x4(&p, proj);
+        std::memcpy(&c.cameraViewToClip, &p, sizeof(p));
+        return c;
+    }
+
+    // Writes a tiny valid PE32+ DLL image containing the four required NGX Latewarp export names.
+    bool WriteSyntheticPeDll(const std::filesystem::path& path, const std::vector<const char*>& exports)
+    {
+        std::vector<std::uint8_t> image(0x2000, 0);
+        auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(image.data());
+        dos->e_magic = IMAGE_DOS_SIGNATURE;
+        dos->e_lfanew = 0x80;
+
+        auto* peSig = reinterpret_cast<DWORD*>(image.data() + 0x80);
+        *peSig = IMAGE_NT_SIGNATURE;
+
+        auto* coff = reinterpret_cast<IMAGE_FILE_HEADER*>(image.data() + 0x84);
+        coff->Machine = IMAGE_FILE_MACHINE_AMD64;
+        coff->NumberOfSections = 1;
+        coff->SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+        coff->Characteristics = IMAGE_FILE_DLL;
+
+        auto* opt = reinterpret_cast<IMAGE_OPTIONAL_HEADER64*>(image.data() + 0x84 + sizeof(IMAGE_FILE_HEADER));
+        opt->Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+        opt->NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+        opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress = 0x1000;
+        opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].Size = 0x400;
+
+        auto* sec = reinterpret_cast<IMAGE_SECTION_HEADER*>(
+            image.data() + 0x84 + sizeof(IMAGE_FILE_HEADER) + sizeof(IMAGE_OPTIONAL_HEADER64));
+        std::memcpy(sec->Name, ".edata", 6);
+        sec->Misc.VirtualSize = 0x1000;
+        sec->VirtualAddress = 0x1000;
+        sec->SizeOfRawData = 0x1000;
+        sec->PointerToRawData = 0x1000;
+
+        auto* expDir = reinterpret_cast<IMAGE_EXPORT_DIRECTORY*>(image.data() + 0x1000);
+        expDir->NumberOfNames = static_cast<DWORD>(exports.size());
+        expDir->AddressOfNames = 0x1040;
+
+        auto* nameRvas = reinterpret_cast<DWORD*>(image.data() + 0x1040);
+        std::size_t strCursor = 0x1100;
+        for (std::size_t i = 0; i < exports.size(); ++i) {
+            const std::size_t len = std::strlen(exports[i]) + 1;
+            nameRvas[i] = static_cast<DWORD>(strCursor);
+            std::memcpy(image.data() + strCursor, exports[i], len);
+            strCursor += len;
+        }
+
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        if (!out) { return false; }
+        out.write(reinterpret_cast<const char*>(image.data()), static_cast<std::streamsize>(image.size()));
+        return static_cast<bool>(out);
+    }
+
+    void TestSettingsRoundTrip()
+    {
+        CSimpleIniA ini;
+        ini.SetUnicode();
+        Settings orig{};
+        orig.enabled = true;
+        orig.backend = BackendMode::NvidiaLatewarp;
+        orig.runtimePath = "TheosRenderPipeline/Reflex2/nvngx_latewarp.dll";
+        orig.allowThirdPerson = true;
+        orig.useMatrixBuffer = true;
+        orig.strength = 1.25f;
+        orig.maxWarpDegrees = 15.0f;
+        orig.testYawDegrees = 4.5f;   // Session-only; must not persist.
+        orig.testPitchDegrees = -2.0f;
+
+        StoreSettings(ini, orig);
+        const Settings loaded = LoadSettings(ini);
+        CHECK(loaded.enabled == true);
+        CHECK(loaded.backend == BackendMode::NvidiaLatewarp);
+        CHECK(loaded.runtimePath == orig.runtimePath);
+        CHECK(loaded.allowThirdPerson == true);
+        CHECK(loaded.useMatrixBuffer == true);
+        CHECK(std::abs(loaded.strength - 1.25f) < 1e-4f);
+        CHECK(std::abs(loaded.maxWarpDegrees - 15.0f) < 1e-4f);
+        CHECK(loaded.testYawDegrees == 0.0f);
+        CHECK(loaded.testPitchDegrees == 0.0f);
+
+        Settings bad{};
+        bad.backend = static_cast<BackendMode>(99);
+        bad.strength = -5.0f;
+        bad.maxWarpDegrees = 100.0f;
+        const Settings clean = SanitizeSettings(bad);
+        CHECK(clean.backend == BackendMode::Auto);
+        CHECK(clean.strength == 0.0f);
+        CHECK(clean.maxWarpDegrees == 25.0f);
+    }
+
+    void TestRuntimeProbe()
+    {
+        const auto tmp = std::filesystem::temp_directory_path() / "trp_reflex2_probe_test";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp, ec);
+        std::filesystem::create_directories(tmp / "TheosRenderPipeline" / "Reflex2", ec);
+
+        // Missing file.
+        const auto missing = ProbeRuntime({}, tmp);
+        CHECK(!missing.Available());
+
+        // Non-PE junk file.
+        const auto dllPath = tmp / "TheosRenderPipeline" / "Reflex2" / "nvngx_latewarp.dll";
+        {
+            std::ofstream f(dllPath, std::ios::binary);
+            f << "not a PE image";
+        }
+        const auto invalid = ProbeRuntime({}, tmp);
+        CHECK(!invalid.Available());
+
+        // PE missing one export.
+        CHECK(WriteSyntheticPeDll(dllPath, {
+            "NVSDK_NGX_D3D12_Init_Ext",
+            "NVSDK_NGX_D3D12_CreateFeature",
+            "NVSDK_NGX_D3D12_EvaluateFeature",
+        }));
+        const auto incomplete = ProbeRuntime({}, tmp);
+        CHECK(!incomplete.Available());
+
+        // Valid PE with all four required NGX Latewarp exports.
+        CHECK(WriteSyntheticPeDll(dllPath, {
+            "NVSDK_NGX_D3D12_Init_Ext",
+            "NVSDK_NGX_D3D12_CreateFeature",
+            "NVSDK_NGX_D3D12_EvaluateFeature",
+            "NVSDK_NGX_D3D12_GetFeatureRequirements",
+        }));
+        const auto valid = ProbeRuntime({}, tmp);
+        CHECK(valid.Available());
+        CHECK(valid.build == RuntimeBuild::Custom);
+        CHECK(valid.sha256.size() == 64);
+
+        std::filesystem::remove_all(tmp, ec);
+    }
+
+    void TestCameraMath()
+    {
+        using namespace DirectX;
+        for (bool reversedZ : { false, true }) {
+            for (bool rh : { false, true }) {
+                const auto cam = MakeTestCamera(reversedZ, rh);
+                const auto rendered = ReconstructCameraRelativeMatrices(cam);
+                CHECK(rendered.valid);
+                CHECK(rendered.depthInverted == reversedZ);
+
+                // Identity check at 0 deg.
+                const auto zeroTarget = BuildRotatedCamera(cam, 0.0f, 0.0f);
+                CHECK(zeroTarget.valid);
+                float mats[32]{};
+                CHECK(BuildLatewarpMatrixBuffer(mats, zeroTarget.worldToView, zeroTarget.viewToClip,
+                    rendered.worldToView, rendered.viewToClip));
+                for (int r = 0; r < 4; ++r) {
+                    for (int col = 0; col < 4; ++col) {
+                        const float expected = (r == col) ? 1.0f : 0.0f;
+                        CHECK(std::abs(mats[r * 4 + col] - expected) < 1e-4f);
+                        CHECK(std::abs(mats[16 + r * 4 + col] - expected) < 1e-4f);
+                    }
+                }
+
+                // Turning RIGHT (+5 deg): a world point that was at rendered center (ndc 0,0)
+                // must project to target NDC x < 0 (shifted LEFT on screen), and inverse(M) maps
+                // target center (0,0) back to rendered NDC x > 0 (looking slightly right in old frame).
+                const float yaw = 5.0f * kDegToRad;
+                const auto rightTarget = BuildRotatedCamera(cam, yaw, 0.0f);
+                CHECK(rightTarget.valid);
+                CHECK(BuildLatewarpMatrixBuffer(mats, rightTarget.worldToView, rightTarget.viewToClip,
+                    rendered.worldToView, rendered.viewToClip));
+
+                const XMMATRIX m = XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(mats));
+                const XMMATRIX invM = XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(mats + 16));
+                XMFLOAT4X4 prod{};
+                XMStoreFloat4x4(&prod, m * invM);
+                for (int r = 0; r < 4; ++r) {
+                    for (int col = 0; col < 4; ++col) {
+                        CHECK(std::abs(prod.m[r][col] - (r == col ? 1.0f : 0.0f)) < 1e-4f);
+                    }
+                }
+
+                // Target center (0, 0, 0.5, 1) * M -> rendered NDC should have x > 0!
+                XMFLOAT4 srcClip{};
+                XMStoreFloat4(&srcClip, XMVector4Transform(XMVectorSet(0.0f, 0.0f, 0.5f, 1.0f), m));
+                const float srcNdcX = srcClip.x / srcClip.w;
+                const float expectedNdcX = std::tan(yaw) * rendered.viewToClip._11;
+                CHECK(std::abs(srcNdcX - expectedNdcX) < 1e-3f);
+
+                // Pitching UP (+4 deg): target center (0, 0, 0.5, 1) * M -> rendered NDC y > 0!
+                const float pitch = 4.0f * kDegToRad;
+                const auto upTarget = BuildRotatedCamera(cam, 0.0f, pitch);
+                CHECK(upTarget.valid);
+                CHECK(BuildLatewarpMatrixBuffer(mats, upTarget.worldToView, upTarget.viewToClip,
+                    rendered.worldToView, rendered.viewToClip));
+                const XMMATRIX mUp = XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(mats));
+                XMStoreFloat4(&srcClip, XMVector4Transform(XMVectorSet(0.0f, 0.0f, 0.5f, 1.0f), mUp));
+                const float srcNdcY = srcClip.y / srcClip.w;
+                const float expectedNdcY = std::tan(pitch) * rendered.viewToClip._22;
+                CHECK(std::abs(srcNdcY - expectedNdcY) < 1e-3f);
+
+                // MeasureCameraRotation recovers yaw & pitch from rotated camera constants.
+                sl::Constants rotatedC = cam;
+                const float dir = rendered.viewToClip._34 > 0.0f ? 1.0f : -1.0f;
+                const auto combo = BuildRotatedCamera(cam, 3.0f * kDegToRad, -2.0f * kDegToRad);
+                rotatedC.cameraRight = { combo.worldToView._11, combo.worldToView._21, combo.worldToView._31 };
+                rotatedC.cameraUp = { combo.worldToView._12, combo.worldToView._22, combo.worldToView._32 };
+                rotatedC.cameraFwd = { dir * combo.worldToView._13, dir * combo.worldToView._23, dir * combo.worldToView._33 };
+                float measYaw{}, measPitch{};
+                CHECK(MeasureCameraRotation(cam, rotatedC, measYaw, measPitch));
+                CHECK(std::abs(measYaw - 3.0f * kDegToRad) < 1e-3f);
+                CHECK(std::abs(measPitch - (-2.0f * kDegToRad)) < 1e-3f);
+            }
+        }
+    }
+
+    void TestSensitivityCalibration()
+    {
+        SensitivityCalibrator cal;
+        const float trueRadX = 0.0022f;
+        const float trueRadY = -0.0019f; // Normal (non-inverted) mouse: +dy looks down (-pitch).
+
+        for (int i = 0; i < 10; ++i) {
+            const std::int64_t dx = 20 + i * 3;
+            const std::int64_t dy = -15 - i * 2;
+            cal.Observe(dx, dy, static_cast<float>(dx) * trueRadX, static_cast<float>(dy) * trueRadY);
+        }
+        // Inject a wild outlier frame and confirm it is rejected.
+        cal.Observe(5, 5, 0.45f, -0.45f);
+
+        const auto state = cal.State();
+        CHECK(state.calibratedX);
+        CHECK(state.calibratedY);
+        CHECK(std::abs(state.radPerCountX - trueRadX) < 1e-4f);
+        CHECK(std::abs(state.radPerCountY - trueRadY) < 1e-4f);
+
+        float yaw{}, pitch{};
+        CHECK(cal.Predict(50, -40, 1.0f, 12.0f, yaw, pitch));
+        CHECK(std::abs(yaw - 50.0f * trueRadX) < 5e-3f);
+        CHECK(std::abs(pitch - (-40.0f * trueRadY)) < 5e-3f);
+
+        // Verify angle clamping.
+        CHECK(cal.Predict(50000, -50000, 1.0f, 10.0f, yaw, pitch));
+        CHECK(std::abs(yaw - 10.0f * kDegToRad) < 1e-4f);
+        CHECK(std::abs(pitch - 10.0f * kDegToRad) < 1e-4f);
+
+        // Verify inverted-Y learns positive radPerCountY automatically.
+        cal.Reset();
+        CHECK(!cal.State().calibratedX);
+        for (int i = 0; i < 5; ++i) {
+            cal.Observe(30, 30, 30.0f * 0.002f, 30.0f * 0.002f);
+        }
+        CHECK(cal.State().calibratedY);
+        CHECK(cal.State().radPerCountY > 0.0018f);
+    }
+
+    void TestNgxParameterContract()
+    {
+        TheosRenderPipeline::ResearchParameters params;
+        auto* fakeHudless = reinterpret_cast<ID3D12Resource*>(static_cast<std::uintptr_t>(0x1000));
+        auto* fakeDepth = reinterpret_cast<ID3D12Resource*>(static_cast<std::uintptr_t>(0x2000));
+        auto* fakeUI = reinterpret_cast<ID3D12Resource*>(static_cast<std::uintptr_t>(0x3000));
+        auto* fakeOut = reinterpret_cast<ID3D12Resource*>(static_cast<std::uintptr_t>(0x4000));
+        float m0[16]{}, m1[16]{}, m2[16]{}, m3[16]{};
+
+        NgxEvalBinding b{};
+        b.hudless = fakeHudless;
+        b.depth = fakeDepth;
+        b.ui = fakeUI;
+        b.output = fakeOut;
+        b.outputWidth = 2560;
+        b.outputHeight = 1440;
+        b.depthWidth = 1707;
+        b.depthHeight = 960;
+        b.depthInverted = false;
+        b.premultipliedUI = true;
+        b.frameId = 42;
+        b.targetWorldToView = m0;
+        b.targetViewToClip = m1;
+        b.renderedWorldToView = m2;
+        b.renderedViewToClip = m3;
+
+        PopulateNgxParameters(&params, b);
+
+        ID3D12Resource* gotRes = nullptr;
+        CHECK(NVSDK_NGX_SUCCEED(params.Get("Latewarp.HudlessColor", &gotRes)) && gotRes == fakeHudless);
+        CHECK(NVSDK_NGX_SUCCEED(params.Get("Depth", &gotRes)) && gotRes == fakeDepth);
+        CHECK(NVSDK_NGX_SUCCEED(params.Get("Latewarp.UIColorAlpha", &gotRes)) && gotRes == fakeUI);
+        CHECK(NVSDK_NGX_SUCCEED(params.Get("Output", &gotRes)) && gotRes == fakeOut);
+        CHECK(NVSDK_NGX_SUCCEED(params.Get("Latewarp.Backbuffer", &gotRes)) && gotRes == nullptr);
+
+        unsigned int u = 0;
+        CHECK(NVSDK_NGX_SUCCEED(params.Get("Latewarp.Depth.Subrect.Width", &u)) && u == 1707u);
+        CHECK(NVSDK_NGX_SUCCEED(params.Get("Latewarp.Depth.Subrect.Height", &u)) && u == 960u);
+        CHECK(NVSDK_NGX_SUCCEED(params.Get("Latewarp.Output.Subrect.Width", &u)) && u == 2560u);
+        CHECK(NVSDK_NGX_SUCCEED(params.Get("Latewarp.DepthInverted", &u)) && u == 0u);
+        CHECK(NVSDK_NGX_SUCCEED(params.Get("Latewarp.UsePremultiplyUIAlpha", &u)) && u == 1u);
+        CHECK(NVSDK_NGX_SUCCEED(params.Get("Latewarp.IsRenderedFrame", &u)) && u == 0u);
+        CHECK(NVSDK_NGX_SUCCEED(params.Get("Latewarp.FrameID", &u)) && u == 42u);
+
+        void* ptr = nullptr;
+        CHECK(NVSDK_NGX_SUCCEED(params.Get("Latewarp.WorldToViewMatrix", &ptr)) && ptr == m0);
+        CHECK(NVSDK_NGX_SUCCEED(params.Get("Latewarp.PrevRenderedViewToClipMatrix", &ptr)) && ptr == m3);
+    }
+
+    void TestBuiltinD3D12WarpExecution()
+    {
+        ComPtr<IDXGIFactory4> factory;
+        if (FAILED(::CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+            std::fprintf(stderr, "Skipping D3D12 test: no DXGI factory\n");
+            return;
+        }
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<ID3D12Device> device;
+        if (FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter))) ||
+            FAILED(::D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) {
+            if (FAILED(::D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) {
+                std::fprintf(stderr, "Skipping D3D12 test: no D3D12 device\n");
+                return;
+            }
+        }
+
+        D3D12_COMMAND_QUEUE_DESC qDesc{};
+        qDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        ComPtr<ID3D12CommandQueue> queue;
+        CHECK(SUCCEEDED(device->CreateCommandQueue(&qDesc, IID_PPV_ARGS(&queue))));
+        ComPtr<ID3D12CommandAllocator> alloc;
+        CHECK(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))));
+        ComPtr<ID3D12GraphicsCommandList> list;
+        CHECK(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list))));
+        ComPtr<ID3D12Fence> fence;
+        CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
+        HANDLE fenceEvent = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+        constexpr UINT kW = 128;
+        constexpr UINT kH = 128;
+        auto createTex = [&](DXGI_FORMAT fmt, ComPtr<ID3D12Resource>& out) {
+            D3D12_HEAP_PROPERTIES heap{ D3D12_HEAP_TYPE_DEFAULT };
+            D3D12_RESOURCE_DESC desc{};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            desc.Width = kW;
+            desc.Height = kH;
+            desc.DepthOrArraySize = 1;
+            desc.MipLevels = 1;
+            desc.Format = fmt;
+            desc.SampleDesc.Count = 1;
+            return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&out)));
+        };
+
+        ComPtr<ID3D12Resource> hudless, ui, depth, dest;
+        CHECK(createTex(DXGI_FORMAT_R8G8B8A8_UNORM, hudless));
+        CHECK(createTex(DXGI_FORMAT_R8G8B8A8_UNORM, ui));
+        CHECK(createTex(DXGI_FORMAT_R32_FLOAT, depth));
+        CHECK(createTex(DXGI_FORMAT_R8G8B8A8_UNORM, dest));
+
+        auto uploadTex = [&](ID3D12Resource* target, const void* pixels, UINT bpp, ComPtr<ID3D12Resource>& staging) {
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+            UINT rows{};
+            UINT64 rowBytes{}, totalBytes{};
+            const auto desc = target->GetDesc();
+            device->GetCopyableFootprints(&desc, 0, 1, 0, &fp, &rows, &rowBytes, &totalBytes);
+
+            D3D12_HEAP_PROPERTIES upHeap{ D3D12_HEAP_TYPE_UPLOAD };
+            D3D12_RESOURCE_DESC bufDesc{};
+            bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            bufDesc.Width = totalBytes;
+            bufDesc.Height = 1;
+            bufDesc.DepthOrArraySize = 1;
+            bufDesc.MipLevels = 1;
+            bufDesc.SampleDesc.Count = 1;
+            bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            CHECK(SUCCEEDED(device->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&staging))));
+
+            std::uint8_t* dst = nullptr;
+            D3D12_RANGE none{ 0, 0 };
+            CHECK(SUCCEEDED(staging->Map(0, &none, reinterpret_cast<void**>(&dst))));
+            const auto* src = static_cast<const std::uint8_t*>(pixels);
+            for (UINT y = 0; y < kH; ++y) {
+                std::memcpy(dst + fp.Offset + static_cast<std::size_t>(y) * fp.Footprint.RowPitch,
+                    src + static_cast<std::size_t>(y) * kW * bpp, static_cast<std::size_t>(kW) * bpp);
+            }
+            staging->Unmap(0, nullptr);
+
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition = { target, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST };
+            list->ResourceBarrier(1, &b);
+
+            D3D12_TEXTURE_COPY_LOCATION srcLoc{ staging.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, fp };
+            D3D12_TEXTURE_COPY_LOCATION dstLoc{ target, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+            list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+
+            b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+            list->ResourceBarrier(1, &b);
+        };
+
+        // World: black background with a bright RED vertical band at x in [62..66].
+        std::vector<std::uint8_t> hudPixels(kW * kH * 4, 0);
+        for (UINT y = 0; y < kH; ++y) {
+            for (UINT x = 0; x < kW; ++x) {
+                const std::size_t idx = (static_cast<std::size_t>(y) * kW + x) * 4;
+                hudPixels[idx + 3] = 255;
+                if (x >= 62 && x <= 66) { hudPixels[idx + 0] = 255; }
+            }
+        }
+        // UI: transparent except a bright GREEN 3x3 crosshair at (64, 64), premultiplied alpha.
+        std::vector<std::uint8_t> uiPixels(kW * kH * 4, 0);
+        for (UINT y = 63; y <= 65; ++y) {
+            for (UINT x = 63; x <= 65; ++x) {
+                const std::size_t idx = (static_cast<std::size_t>(y) * kW + x) * 4;
+                uiPixels[idx + 1] = 255;
+                uiPixels[idx + 3] = 255;
+            }
+        }
+        // Uniform mid-scene depth.
+        std::vector<float> depthPixels(kW * kH, 0.5f);
+
+        ComPtr<ID3D12Resource> s1, s2, s3;
+        uploadTex(hudless.Get(), hudPixels.data(), 4, s1);
+        uploadTex(ui.Get(), uiPixels.data(), 4, s2);
+        uploadTex(depth.Get(), depthPixels.data(), 4, s3);
+
+        const auto cam = MakeTestCamera(false, false);
+        const float yawDeg = 5.0f;
+        const auto rendered = ReconstructCameraRelativeMatrices(cam);
+        const auto target = BuildRotatedCamera(cam, yawDeg * kDegToRad, 0.0f);
+
+        WarpInputs in{};
+        in.hudless = hudless.Get();
+        in.depth = depth.Get();
+        in.ui = ui.Get();
+        in.destination = dest.Get();
+        in.depthInverted = false;
+        in.premultipliedUI = true;
+        in.renderedWorldToView = rendered.worldToView;
+        in.renderedViewToClip = rendered.viewToClip;
+        in.targetWorldToView = target.worldToView;
+        in.targetViewToClip = target.viewToClip;
+
+        LatewarpPass pass;
+        BackendMode used{};
+        std::string status;
+        const HRESULT hr = pass.Record(device.Get(), list.Get(), 0, BackendMode::BuiltinShader, in, &used, &status);
+        CHECK(hr == S_OK);
+        CHECK(used == BackendMode::BuiltinShader);
+
+        // Readback dest.
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        UINT rows{};
+        UINT64 rowBytes{}, totalBytes{};
+        const auto dstDesc = dest->GetDesc();
+        device->GetCopyableFootprints(&dstDesc, 0, 1, 0, &fp, &rows, &rowBytes, &totalBytes);
+
+        D3D12_HEAP_PROPERTIES rbHeap{ D3D12_HEAP_TYPE_READBACK };
+        D3D12_RESOURCE_DESC rbDesc{};
+        rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rbDesc.Width = totalBytes;
+        rbDesc.Height = 1;
+        rbDesc.DepthOrArraySize = 1;
+        rbDesc.MipLevels = 1;
+        rbDesc.SampleDesc.Count = 1;
+        rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ComPtr<ID3D12Resource> readback;
+        CHECK(SUCCEEDED(device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))));
+
+        D3D12_RESOURCE_BARRIER toSrc{};
+        toSrc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toSrc.Transition = { dest.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE };
+        list->ResourceBarrier(1, &toSrc);
+        D3D12_TEXTURE_COPY_LOCATION srcLoc{ dest.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+        D3D12_TEXTURE_COPY_LOCATION dstLoc{ readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, fp };
+        list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+
+        CHECK(SUCCEEDED(list->Close()));
+        ID3D12CommandList* lists[] = { list.Get() };
+        queue->ExecuteCommandLists(1, lists);
+        CHECK(SUCCEEDED(queue->Signal(fence.Get(), 1)));
+        if (fence->GetCompletedValue() < 1) {
+            CHECK(SUCCEEDED(fence->SetEventOnCompletion(1, fenceEvent)));
+            ::WaitForSingleObject(fenceEvent, 10000);
+        }
+        ::CloseHandle(fenceEvent);
+
+        const std::uint8_t* mapped = nullptr;
+        D3D12_RANGE readRange{ 0, static_cast<SIZE_T>(totalBytes) };
+        CHECK(SUCCEEDED(readback->Map(0, &readRange, reinterpret_cast<void**>(const_cast<std::uint8_t**>(&mapped)))));
+
+        const auto pixelAt = [&](UINT x, UINT y) {
+            return mapped + fp.Offset + static_cast<std::size_t>(y) * fp.Footprint.RowPitch + static_cast<std::size_t>(x) * 4;
+        };
+
+        // 1. UI crosshair at (64, 64) must remain stationary and pure GREEN!
+        const auto* uiCenter = pixelAt(64, 64);
+        CHECK(uiCenter[0] < 10 && uiCenter[1] > 240 && uiCenter[2] < 10);
+
+        // 2. Red world stripe on row y=20 (away from UI) must have shifted LEFT to ~64 - 0.5*128*tan(5 deg)*fx.
+        double redCentroidX = 0.0;
+        double redWeight = 0.0;
+        for (UINT x = 0; x < kW; ++x) {
+            const double r = pixelAt(x, 20)[0];
+            redCentroidX += static_cast<double>(x) * r;
+            redWeight += r;
+        }
+        CHECK(redWeight > 200.0);
+        const double actualX = redCentroidX / redWeight;
+        const double expectedShiftPx = 0.5 * kW * std::tan(yawDeg * kDegToRad) * rendered.viewToClip._11;
+        const double expectedX = 64.0 - expectedShiftPx;
+        CHECK(std::abs(actualX - expectedX) < 1.5);
+
+        const D3D12_RANGE noWrite{ 0, 0 };
+        readback->Unmap(0, &noWrite);
+        pass.ResetAfterRetirement();
+    }
+}
+
+int main()
+{
+    TestSettingsRoundTrip();
+    TestRuntimeProbe();
+    TestCameraMath();
+    TestSensitivityCalibration();
+    TestNgxParameterContract();
+    TestBuiltinD3D12WarpExecution();
+
+    if (gFailures) {
+        std::fprintf(stderr, "Reflex2LatewarpTests FAILED (%d failures)\n", gFailures);
+        return 1;
+    }
+    std::printf("Reflex2LatewarpTests PASSED\n");
+    return 0;
+}

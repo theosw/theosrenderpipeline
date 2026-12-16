@@ -215,6 +215,7 @@ RendererSettingsResult RendererSettingsController::Apply(const RendererSettingsD
         source.ConfigureXeFG(frameGen_.settings.sourceDLSSG.xefg);
         // The backend applies Enabled at the next present boundary.
         source.ConfigureHDROutput(frameGen_.settings.sourceDLSSG.hdrOutput);
+        source.ConfigureReflex2(frameGen_.settings.sourceDLSSG.reflex2);
         TheosRenderPipeline::SourceDLSSG::NeuralOptions options;
         options.enabled = frameGen_.settings.sourceDLSSG.neuralEnabled &&
             NeuralSettingsUnavailable(upscaler_.mUpscaleType, capabilities) == nullptr;
