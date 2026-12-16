@@ -38,7 +38,12 @@ namespace TheosRenderPipeline::Reflex2
         bool allowThirdPerson{ false };
         bool useMatrixBuffer{ false };
         bool edgeBlend{ false };
+        bool fillEdgesAndHoles{ true };
         int inputDelayMs{ 0 };
+        // Maximum mouse lead time taken back per frame (ms; 0 = unlimited).
+        // Separate 3rd-person cap keeps orbit parallax & character halos tight.
+        int maxLeadMs{ 20 };
+        int thirdPersonLeadMs{ 8 };
         float strength{ 1.0f };
         float maxWarpDegrees{ 12.0f };
         // Per-flip warp cap under frame generation. 8 deg leaves room for normal
@@ -47,7 +52,8 @@ namespace TheosRenderPipeline::Reflex2
         // Depth-based 1st-person no-warp mask distance in Skyrim world units (~1.43 cm/unit;
         // 55 units ~ 78 cm covers first-person arms and held weapons). 0 disables the mask.
         float noWarpDistance{ 55.0f };
-        // Session-only verification offsets (degrees); never persisted to INI.
+        // Session-only verification controls; never persisted to INI.
+        bool debugView{ false };
         float testYawDegrees{ 0.0f };
         float testPitchDegrees{ 0.0f };
 
@@ -58,6 +64,8 @@ namespace TheosRenderPipeline::Reflex2
     {
         if (!ValidBackendMode(static_cast<int>(s.backend))) { s.backend = BackendMode::Auto; }
         s.inputDelayMs = std::clamp(s.inputDelayMs, 0, 40);
+        s.maxLeadMs = std::clamp(s.maxLeadMs, 0, 200);
+        s.thirdPersonLeadMs = std::clamp(s.thirdPersonLeadMs, 0, 200);
         s.strength = std::clamp(std::isfinite(s.strength) ? s.strength : 1.0f, 0.0f, 2.5f);
         s.maxWarpDegrees = std::clamp(std::isfinite(s.maxWarpDegrees) ? s.maxWarpDegrees : 12.0f, 0.5f, 25.0f);
         s.fgMaxWarpDegrees = std::clamp(std::isfinite(s.fgMaxWarpDegrees) ? s.fgMaxWarpDegrees : 8.0f, 0.5f, 25.0f);
@@ -81,7 +89,10 @@ namespace TheosRenderPipeline::Reflex2
         s.allowThirdPerson = ini.GetBoolValue(section, "AllowThirdPerson", false);
         s.useMatrixBuffer = ini.GetBoolValue(section, "UseMatrixBuffer", false);
         s.edgeBlend = ini.GetBoolValue(section, "EdgeBlend", false);
+        s.fillEdgesAndHoles = ini.GetBoolValue(section, "FillEdgesAndHoles", true);
         s.inputDelayMs = static_cast<int>(ini.GetLongValue(section, "InputDelayMs", 0));
+        s.maxLeadMs = static_cast<int>(ini.GetLongValue(section, "MaxLeadMs", 20));
+        s.thirdPersonLeadMs = static_cast<int>(ini.GetLongValue(section, "ThirdPersonLeadMs", 8));
         s.strength = static_cast<float>(ini.GetDoubleValue(section, "Strength", 1.0));
         s.maxWarpDegrees = static_cast<float>(ini.GetDoubleValue(section, "MaxWarpDegrees", 12.0));
         s.fgMaxWarpDegrees = static_cast<float>(ini.GetDoubleValue(section, "FGMaxWarpDegrees", 8.0));
@@ -105,7 +116,10 @@ namespace TheosRenderPipeline::Reflex2
         ini.SetBoolValue(section, "AllowThirdPerson", value.allowThirdPerson);
         ini.SetBoolValue(section, "UseMatrixBuffer", value.useMatrixBuffer);
         ini.SetBoolValue(section, "EdgeBlend", value.edgeBlend);
+        ini.SetBoolValue(section, "FillEdgesAndHoles", value.fillEdgesAndHoles);
         ini.SetLongValue(section, "InputDelayMs", value.inputDelayMs);
+        ini.SetLongValue(section, "MaxLeadMs", value.maxLeadMs);
+        ini.SetLongValue(section, "ThirdPersonLeadMs", value.thirdPersonLeadMs);
         ini.SetDoubleValue(section, "Strength", value.strength);
         ini.SetDoubleValue(section, "MaxWarpDegrees", value.maxWarpDegrees);
         ini.SetDoubleValue(section, "FGMaxWarpDegrees", value.fgMaxWarpDegrees);

@@ -129,6 +129,7 @@ private:
 	bool showDeveloperControls{ false };
 	float reflex2TestYaw_{ 0.0f };
 	float reflex2TestPitch_{ 0.0f };
+	bool reflex2DebugView_{ false };
     // Presets tab: 0 selects Base; preset IDs are nonzero.
     std::uint32_t presetSelected{}, presetShown{};
     int presetTime{3}, presetWeatherGroup{};

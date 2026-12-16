@@ -5,6 +5,7 @@
 #include <d3dcompiler.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -456,10 +457,13 @@ void main(uint3 id : SV_DispatchThreadID)
             batchFifo_.clear();
             activeBatchSlot_ = -1;
             lastCompletedSlot_ = -1;
+            prevRealSlot_ = -1;
             flipInBatch_ = 0;
             nextSnapshotSeq_ = 0;
             loggedFirstActive_ = false;
             loggedFirstFailure_ = false;
+            failWindowMask_ = 0;
+            circuitBreakUntilQpc_ = 0;
             qpcFreq_ = freq.QuadPart;
             prevPresentQpc_ = 0;
             lastBurstStartQpc_ = 0;
@@ -782,6 +786,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 batchFifo_.clear();
                 activeBatchSlot_ = -1;
                 lastCompletedSlot_ = -1;
+                prevRealSlot_ = -1;
                 flipInBatch_ = 0;
             }
 
@@ -790,8 +795,10 @@ void main(uint3 id : SV_DispatchThreadID)
             }
 
             const int pinnedRead = readingSlot_.load(std::memory_order_acquire);
+            const int pinnedPrev = readingPrevSlot_.load(std::memory_order_acquire);
             auto slotInUse = [&](int idx) {
-                if (idx == activeBatchSlot_ || idx == lastCompletedSlot_ || idx == pinnedRead) { return true; }
+                if (idx == activeBatchSlot_ || idx == lastCompletedSlot_ || idx == prevRealSlot_ ||
+                    idx == pinnedRead || idx == pinnedPrev) { return true; }
                 for (int q : batchFifo_) {
                     if (q == idx) { return true; }
                 }
@@ -898,6 +905,7 @@ void main(uint3 id : SV_DispatchThreadID)
             batchFifo_.clear();
             activeBatchSlot_ = -1;
             lastCompletedSlot_ = -1;
+            prevRealSlot_ = -1;
             flipInBatch_ = 0;
             for (auto& s : snapshots_) { s.valid = false; }
         }
@@ -933,6 +941,7 @@ void main(uint3 id : SV_DispatchThreadID)
             batchFifo_.clear();
             activeBatchSlot_ = -1;
             lastCompletedSlot_ = -1;
+            prevRealSlot_ = -1;
             flipInBatch_ = 0;
             for (auto& s : snapshots_) {
                 if (!retired) {
@@ -1070,6 +1079,15 @@ void main(uint3 id : SV_DispatchThreadID)
             !device_ || !queue_) {
             return;
         }
+        if (circuitBreakUntilQpc_ > 0) {
+            if (nowQpc.QuadPart < circuitBreakUntilQpc_) {
+                telSkipped_.fetch_add(1, std::memory_order_relaxed);
+                telSkipPassFail_.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            circuitBreakUntilQpc_ = 0;
+            failWindowMask_ = 0;
+        }
 
         const double dtMs = (prevPresentQpc_ > 0 && qpcFreq_ > 0)
             ? (static_cast<double>(nowQpc.QuadPart - prevPresentQpc_) * 1000.0 / static_cast<double>(qpcFreq_))
@@ -1113,8 +1131,9 @@ void main(uint3 id : SV_DispatchThreadID)
             }
         }
 
-        // Short lock on fifoMutex_ ONLY to select & pin the active GPU-completed snapshot.
+        // Short lock on fifoMutex_ ONLY to select & pin the active + previous GPU-completed snapshots.
         int chosenSlot = -1;
+        int prevDonorSlot = -1;
         unsigned k = 0;
         unsigned mult = 1;
         {
@@ -1144,6 +1163,9 @@ void main(uint3 id : SV_DispatchThreadID)
                     }
                 }
                 if (bestSlot >= 0) {
+                    if (lastCompletedSlot_ >= 0 && lastCompletedSlot_ != bestSlot && isSlotReady(lastCompletedSlot_)) {
+                        prevRealSlot_ = lastCompletedSlot_;
+                    }
                     chosenSlot = bestSlot;
                     lastCompletedSlot_ = bestSlot;
                     k = tag->index;
@@ -1173,6 +1195,9 @@ void main(uint3 id : SV_DispatchThreadID)
                         }
                     }
                     if (freshest >= 0) {
+                        if (lastCompletedSlot_ >= 0 && lastCompletedSlot_ != freshest && isSlotReady(lastCompletedSlot_)) {
+                            prevRealSlot_ = lastCompletedSlot_;
+                        }
                         activeBatchSlot_ = freshest;
                         lastCompletedSlot_ = freshest;
                         flipInBatch_ = 0;
@@ -1198,13 +1223,24 @@ void main(uint3 id : SV_DispatchThreadID)
             }
             if (chosenSlot >= 0) {
                 readingSlot_.store(chosenSlot, std::memory_order_release);
+                const std::uint64_t chosenSeq = snapshots_[static_cast<std::size_t>(chosenSlot)].seq;
+                if (prevRealSlot_ >= 0 && prevRealSlot_ != chosenSlot && isSlotReady(prevRealSlot_) &&
+                    snapshots_[static_cast<std::size_t>(prevRealSlot_)].seq < chosenSeq) {
+                    prevDonorSlot = prevRealSlot_;
+                    readingPrevSlot_.store(prevDonorSlot, std::memory_order_release);
+                }
             }
         }
-        struct ReleaseReadPin
+        struct ReleaseReadPins
         {
             std::atomic<int>& pin;
-            ~ReleaseReadPin() { pin.store(-1, std::memory_order_release); }
-        } readPin{ readingSlot_ };
+            std::atomic<int>& prevPin;
+            ~ReleaseReadPins()
+            {
+                pin.store(-1, std::memory_order_release);
+                prevPin.store(-1, std::memory_order_release);
+            }
+        } readPins{ readingSlot_, readingPrevSlot_ };
 
         if (chosenSlot < 0) {
             telSkipped_.fetch_add(1, std::memory_order_relaxed);
@@ -1239,9 +1275,12 @@ void main(uint3 id : SV_DispatchThreadID)
         const auto counts = RawMouseInput::Get().Snapshot();
         std::int64_t sampleX = counts.totalX;
         std::int64_t sampleY = counts.totalY;
-        // Combine optional user InputDelayMs with RTX 50 HFM burst staggering
-        // (earlierQpc = burstPeriod * (N - 1 - k) / N) so all N frames follow the
-        // real 1000 Hz mouse curve and can optionally trade a few ms for tighter edges.
+        // Combine optional user InputDelayMs, RTX 50 HFM burst staggering, and per-camera
+        // MaxLeadMs (1P) / ThirdPersonLeadMs (3P) caps on the 1000 Hz mouse ring buffer.
+        const std::int64_t floorQpc = (isGenerated && snap.params.prevPolledValid && snap.params.prevPolledQpc > 0 &&
+            snap.params.polledQpc >= snap.params.prevPolledQpc)
+            ? (snap.params.prevPolledQpc + ((snap.params.polledQpc - snap.params.prevPolledQpc) * static_cast<std::int64_t>(k + 1u)) / static_cast<std::int64_t>(mult))
+            : snap.params.polledQpc;
         std::int64_t totalBackQpc = 0;
         if (settings.inputDelayMs > 0 && qpcFreq_ > 0) {
             totalBackQpc += (qpcFreq_ * static_cast<std::int64_t>(settings.inputDelayMs)) / 1000;
@@ -1249,12 +1288,13 @@ void main(uint3 id : SV_DispatchThreadID)
         if (isGenerated && inBurstMode_ && !tag && smoothedBurstQpc_ > 0) {
             totalBackQpc += (smoothedBurstQpc_ * static_cast<std::int64_t>(mult - 1u - k)) / static_cast<std::int64_t>(mult);
         }
-        if (totalBackQpc > 0) {
-            const std::int64_t floorQpc = (isGenerated && snap.params.prevPolledValid && snap.params.prevPolledQpc > 0 &&
-                snap.params.polledQpc >= snap.params.prevPolledQpc)
-                ? (snap.params.prevPolledQpc + ((snap.params.polledQpc - snap.params.prevPolledQpc) * static_cast<std::int64_t>(k + 1u)) / static_cast<std::int64_t>(mult))
-                : snap.params.polledQpc;
-            RawMouseInput::Get().SampleAtQpc(nowQpc.QuadPart - totalBackQpc, floorQpc, sampleX, sampleY);
+        std::int64_t targetSampleQpc = nowQpc.QuadPart - totalBackQpc;
+        const int activeLeadMs = snap.params.inFirstPerson ? settings.maxLeadMs : settings.thirdPersonLeadMs;
+        if (activeLeadMs > 0 && qpcFreq_ > 0 && floorQpc > 0) {
+            targetSampleQpc = ClampLeadQpc(targetSampleQpc, floorQpc, activeLeadMs, qpcFreq_);
+        }
+        if (targetSampleQpc < nowQpc.QuadPart) {
+            RawMouseInput::Get().SampleAtQpc(targetSampleQpc, floorQpc, sampleX, sampleY);
         }
 
         double lateDx = 0.0;
@@ -1415,6 +1455,8 @@ void main(uint3 id : SV_DispatchThreadID)
         inputs.depthInverted = renderedCam.depthInverted;
         inputs.premultipliedUI = true;
         inputs.edgeBlend = settings.edgeBlend;
+        inputs.fillEdgesAndHoles = settings.fillEdgesAndHoles;
+        inputs.debugView = settings.debugView;
         // Post-FG runs immediately before native Present, so pointer matrices give minimal
         // latency while letting nvngx_latewarp.dll use its lower-noise gather kernel (< 2 deg).
         inputs.useMatrixBuffer = false;
@@ -1431,16 +1473,46 @@ void main(uint3 id : SV_DispatchThreadID)
                 inputs.depthSourceViewToClip = depthSrcCam.viewToClip;
             }
         }
+        bool usedPrevDonor = false;
+        if (settings.fillEdgesAndHoles) {
+            // Generated frames sit between prevCamera and curCamera, so snap.clean (cur real frame)
+            // already sees further along the turn and fills uncovered edges & disocclusion holes.
+            if (isGenerated && snap.hasClean && snap.clean && snap.depth &&
+                BuildClipToDonorMatrix(renderedConst, targetCam, snap.params.curCamera, inputs.targetToNext)) {
+                inputs.nextRealColor = snap.clean.Get();
+                inputs.nextRealDepth = snap.depth.Get();
+                inputs.hasNextReal = true;
+            }
+            if (prevDonorSlot >= 0) {
+                auto& prevSnap = snapshots_[static_cast<std::size_t>(prevDonorSlot)];
+                const double prevAgeMs = (prevSnap.params.captureQpc > 0 && qpcFreq_ > 0)
+                    ? (static_cast<double>(nowQpc.QuadPart - prevSnap.params.captureQpc) * 1000.0 / static_cast<double>(qpcFreq_))
+                    : 0.0;
+                if (prevSnap.hasClean && prevSnap.clean && prevSnap.depth && prevAgeMs <= 160.0 &&
+                    BuildClipToDonorMatrix(renderedConst, targetCam, prevSnap.params.curCamera, inputs.targetToPrev)) {
+                    inputs.prevRealColor = prevSnap.clean.Get();
+                    inputs.prevRealDepth = prevSnap.depth.Get();
+                    inputs.hasPrevReal = true;
+                    usedPrevDonor = true;
+                }
+            }
+        }
 
         BackendMode usedBackend = BackendMode::BuiltinShader;
         std::string passStatus;
         const HRESULT hr = pass_.Record(device_.Get(), list_.Get(), slot, settings.backend, inputs,
             &usedBackend, &passStatus);
+        failWindowMask_ = (failWindowMask_ << 1) | (hr != S_OK ? 1u : 0u);
         if (hr != S_OK) {
             list_->Close();
             telSkipped_.fetch_add(1, std::memory_order_relaxed);
             telSkipPassFail_.fetch_add(1, std::memory_order_relaxed);
             telActiveLast_.store(false, std::memory_order_release);
+            if (std::popcount(failWindowMask_) >= 6 && qpcFreq_ > 0) {
+                circuitBreakUntilQpc_ = nowQpc.QuadPart + qpcFreq_;
+                failWindowMask_ = 0;
+                logger::warn("[Reflex2] 6 post-FG warp failures in 32 frames; pausing warp for 1 s to prevent flicker");
+            }
             const std::string errStr = passStatus.empty() ? "Post-FG warp pass failed" : passStatus;
             {
                 std::scoped_lock slock(statusMutex_);
@@ -1475,6 +1547,9 @@ void main(uint3 id : SV_DispatchThreadID)
         }
         slotFenceValues_[slot] = signalVal;
         snap.lastReadFenceValue.store(signalVal, std::memory_order_release);
+        if (usedPrevDonor && prevDonorSlot >= 0) {
+            snapshots_[static_cast<std::size_t>(prevDonorSlot)].lastReadFenceValue.store(signalVal, std::memory_order_release);
+        }
 
         telActiveLast_.store(true, std::memory_order_release);
         telNvidiaReady_.store(pass_.NvidiaReady(), std::memory_order_release);

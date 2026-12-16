@@ -235,7 +235,7 @@ namespace TheosRenderPipeline::Reflex2
         void RetainUnretired(Microsoft::WRL::ComPtr<IUnknown> obj);
 
         static constexpr std::size_t kCommandRingSlots = LatewarpPass::kWarpSlots; // 8 slots
-        static constexpr std::size_t kSnapshotSlots = 6;
+        static constexpr std::size_t kSnapshotSlots = 8;
 
         struct SnapshotSlot
         {
@@ -284,7 +284,9 @@ namespace TheosRenderPipeline::Reflex2
         std::deque<int> batchFifo_;
         int activeBatchSlot_{ -1 };
         int lastCompletedSlot_{ -1 };
+        int prevRealSlot_{ -1 };
         std::atomic<int> readingSlot_{ -1 };
+        std::atomic<int> readingPrevSlot_{ -1 };
         unsigned flipInBatch_{ 0 };
         std::uint64_t nextSnapshotSeq_{ 0 };
         std::size_t recordCursor_{ 0 };
@@ -319,6 +321,10 @@ namespace TheosRenderPipeline::Reflex2
         std::filesystem::path logDir_;
         bool loggedFirstActive_{ false };
         bool loggedFirstFailure_{ false };
+        // Failure-burst circuit breaker: 6 failed warps in 32 attempts pauses warp for 1 s
+        // so the display never flickers between warped and unwarped frames.
+        std::uint32_t failWindowMask_{ 0 };
+        std::int64_t circuitBreakUntilQpc_{ 0 };
 
         // Per-Present QPC cadence tracking (detects HFM burst boundaries & staggers mouse timestamps).
         std::int64_t qpcFreq_{ 0 };

@@ -34,6 +34,18 @@ namespace TheosRenderPipeline::Reflex2
         bool premultipliedUI{ true };
         bool useMatrixBuffer{ false };
         bool edgeBlend{ false };
+        bool fillEdgesAndHoles{ true };
+        bool debugView{ false };
+        // Optional real-frame donors for filling uncovered edges and disocclusion holes
+        // behind held objects (1P weapons / 3P player) instead of NVIDIA's single-frame inpaint.
+        ID3D12Resource* nextRealColor{};
+        ID3D12Resource* nextRealDepth{};
+        float targetToNext[16]{};
+        bool hasNextReal{ false };
+        ID3D12Resource* prevRealColor{};
+        ID3D12Resource* prevRealDepth{};
+        float targetToPrev[16]{};
+        bool hasPrevReal{ false };
         // Optional generated-frame depth alignment: when true, reprojects `depth` from
         // `depthSource*` (curCamera, phase=1.0) back to `rendered*` (interpolated phase)
         // before running Latewarp so world depth silhouettes match generated frame color.
@@ -126,7 +138,7 @@ namespace TheosRenderPipeline::Reflex2
         HRESULT RecordNvidia(ID3D12Device* device, ID3D12GraphicsCommandList* list, std::size_t slot,
             const WarpInputs& inputs, ID3D12Resource* activeMask, std::string* outStatus);
         HRESULT RecordFinishNgx(ID3D12Device* device, ID3D12GraphicsCommandList* list, std::size_t slot,
-            const WarpInputs& inputs, ID3D12Resource* warped);
+            const WarpInputs& inputs, ID3D12Resource* activeMask, ID3D12Resource* warped);
         HRESULT RecordBuiltinShader(ID3D12Device* device, ID3D12GraphicsCommandList* list, std::size_t slot,
             const WarpInputs& inputs, ID3D12Resource* activeMask, std::string* outStatus,
             ID3D12Resource* finishNgxSource = nullptr);

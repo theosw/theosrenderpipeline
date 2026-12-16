@@ -279,6 +279,76 @@ namespace TheosRenderPipeline::Reflex2
         return true;
     }
 
+    // Builds a row-major clip-to-clip matrix mapping Target NDC (anchored at renderedConst.cameraPos)
+    // into Donor clip space (anchored at donorConst.cameraPos), accounting for both rotation and
+    // world translation (walking / 3rd-person orbit) between the rendered frame and a real donor frame.
+    inline bool BuildClipToDonorMatrix(
+        const sl::Constants& renderedConst,
+        const CameraMatrices& targetCam,
+        const sl::Constants& donorConst,
+        float out16[16]) noexcept
+    {
+        using namespace DirectX;
+        const auto writeIdentity = [&] {
+            XMFLOAT4X4 id{};
+            XMStoreFloat4x4(&id, XMMatrixIdentity());
+            std::memcpy(out16, &id, sizeof(id));
+        };
+        if (!targetCam.valid || !detail::IsFiniteMatrix(targetCam.worldToView) ||
+            !detail::IsFiniteMatrix(targetCam.viewToClip) ||
+            !detail::IsFiniteVec3(renderedConst.cameraPos) || !detail::IsFiniteVec3(donorConst.cameraPos)) {
+            writeIdentity();
+            return false;
+        }
+        const auto donorBase = ReconstructCameraRelativeMatrices(donorConst);
+        if (!donorBase.valid) {
+            writeIdentity();
+            return false;
+        }
+        const float direction = donorConst.cameraViewToClip[2].w > 0.0f ? 1.0f : -1.0f;
+        const XMVECTOR dRight = XMVector3Normalize(XMVectorSet(donorConst.cameraRight.x, donorConst.cameraRight.y, donorConst.cameraRight.z, 0.0f));
+        const XMVECTOR dUp = XMVector3Normalize(XMVectorSet(donorConst.cameraUp.x, donorConst.cameraUp.y, donorConst.cameraUp.z, 0.0f));
+        const XMVECTOR dFwd = XMVector3Normalize(XMVectorSet(donorConst.cameraFwd.x, donorConst.cameraFwd.y, donorConst.cameraFwd.z, 0.0f));
+        const XMVECTOR eyeRelRendered = XMVectorSet(
+            donorConst.cameraPos.x - renderedConst.cameraPos.x,
+            donorConst.cameraPos.y - renderedConst.cameraPos.y,
+            donorConst.cameraPos.z - renderedConst.cameraPos.z,
+            0.0f);
+        const XMFLOAT4X4 donorViewRel = detail::PackCameraRelativeView(dRight, dUp, dFwd, direction, eyeRelRendered);
+        if (!detail::IsFiniteMatrix(donorViewRel)) {
+            writeIdentity();
+            return false;
+        }
+        const XMMATRIX vpTarget = XMLoadFloat4x4(&targetCam.worldToView) * XMLoadFloat4x4(&targetCam.viewToClip);
+        const XMMATRIX vpDonor = XMLoadFloat4x4(&donorViewRel) * XMLoadFloat4x4(&donorBase.viewToClip);
+        XMVECTOR detTarget{};
+        const XMMATRIX invTarget = XMMatrixInverse(&detTarget, vpTarget);
+        if (!std::isfinite(XMVectorGetX(detTarget)) || std::abs(XMVectorGetX(detTarget)) < 1e-12f) {
+            writeIdentity();
+            return false;
+        }
+        const XMMATRIX m = invTarget * vpDonor;
+        XMFLOAT4X4 packed{};
+        XMStoreFloat4x4(&packed, m);
+        if (!detail::IsFiniteMatrix(packed)) {
+            writeIdentity();
+            return false;
+        }
+        std::memcpy(out16, &packed, sizeof(packed));
+        return true;
+    }
+
+    // Clamps a target mouse-sample QPC so the warp never leads the frame's camera by
+    // more than maxLeadMs (0 = unlimited), while never dropping below floorQpc.
+    inline std::int64_t ClampLeadQpc(std::int64_t targetQpc, std::int64_t floorQpc,
+        int maxLeadMs, std::int64_t qpcFreq) noexcept
+    {
+        if (maxLeadMs <= 0 || qpcFreq <= 0 || floorQpc <= 0) { return targetQpc; }
+        const std::int64_t leadQpc = (qpcFreq * static_cast<std::int64_t>(maxLeadMs)) / 1000;
+        const std::int64_t capQpc = floorQpc + leadQpc;
+        return targetQpc > capQpc ? capQpc : targetQpc;
+    }
+
     // Measures inter-frame (deltaYawRad, deltaPitchRad) via exact world-Z heading and
     // elevation decomposition (matching BuildRotatedCamera's yaw-around-world-Z then pitch
     // with zero cos(pitch) distortion and zero yaw-induced pitch coupling).
@@ -370,6 +440,13 @@ namespace TheosRenderPipeline::Reflex2
         out.cameraFwd = { f.x, f.y, f.z };
         out.cameraRight = { r.x, r.y, r.z };
         out.cameraUp = { u.x, u.y, u.z };
+        if (detail::IsFiniteVec3(prev.cameraPos) && detail::IsFiniteVec3(cur.cameraPos)) {
+            out.cameraPos = {
+                prev.cameraPos.x + (cur.cameraPos.x - prev.cameraPos.x) * t,
+                prev.cameraPos.y + (cur.cameraPos.y - prev.cameraPos.y) * t,
+                prev.cameraPos.z + (cur.cameraPos.z - prev.cameraPos.z) * t,
+            };
+        }
         return out;
     }
 

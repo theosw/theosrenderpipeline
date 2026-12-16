@@ -198,12 +198,14 @@ namespace TheosRenderPipeline::SourceDLSSG
 		std::vector<const wchar_t*> paths{ directory_.c_str() };
 		std::wstring reflex2DirStr;
 		{
-			std::error_code r2ec;
-			const auto reflex2Dir = PluginPaths::Directory() / L"TheosRenderPipeline" / L"Reflex2";
-			if (std::filesystem::is_regular_file(reflex2Dir / L"nvngx_latewarp.dll", r2ec)) {
-				reflex2DirStr = reflex2Dir.wstring();
-				paths.push_back(reflex2DirStr.c_str());
-				logger::info("[SourceDLSSG] adding Reflex2 plugin path for NGX discovery: {}", reflex2Dir.string());
+			const auto candidate = Reflex2::FindCandidateRuntime({}, PluginPaths::Directory(), directory_);
+			if (!candidate.empty()) {
+				const auto reflex2Dir = candidate.parent_path();
+				if (!PluginPaths::EqualPath(reflex2Dir, directory_)) {
+					reflex2DirStr = reflex2Dir.wstring();
+					paths.push_back(reflex2DirStr.c_str());
+					logger::info("[SourceDLSSG] adding Reflex2 plugin path for NGX discovery: {}", reflex2Dir.string());
+				}
 			}
 		}
 		const sl::Feature features[]{ sl::kFeatureReflex, sl::kFeatureDLSS_G };
@@ -2615,7 +2617,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 			fgParams.depthInverted = frameConstants_.depthInverted == sl::eTrue;
 			fgParams.depth = warpDepth;
 			fgParams.ui = warpUI;
-			fgParams.clean = (warpUI && (hdr10Layers || reflex2HudlessCurrent_)) ? warpHudless : nullptr;
+			fgParams.clean = (hdr10Layers || reflex2HudlessCurrent_) ? warpHudless : nullptr;
 			fgParams.objects = ((inFirstPerson || settings.allowThirdPerson) && reflex2ObjectsCurrent_)
 				? objectMask_.texture12.Get() : nullptr;
 
@@ -2663,13 +2665,20 @@ namespace TheosRenderPipeline::SourceDLSSG
 		const auto counts = rawInput.Snapshot();
 		std::int64_t sampleX = counts.totalX;
 		std::int64_t sampleY = counts.totalY;
-		if (settings.inputDelayMs > 0) {
+		const int activeLeadMs = inFirstPerson ? settings.maxLeadMs : settings.thirdPersonLeadMs;
+		if (settings.inputDelayMs > 0 || activeLeadMs > 0) {
 			LARGE_INTEGER nowQpc{}, freq{};
 			::QueryPerformanceCounter(&nowQpc);
 			::QueryPerformanceFrequency(&freq);
 			if (freq.QuadPart > 0) {
 				const std::int64_t backQpc = (freq.QuadPart * static_cast<std::int64_t>(settings.inputDelayMs)) / 1000;
-				rawInput.SampleAtQpc(nowQpc.QuadPart - backQpc, reflex2FramePolledQpc_, sampleX, sampleY);
+				std::int64_t targetQpc = nowQpc.QuadPart - backQpc;
+				if (activeLeadMs > 0 && reflex2FramePolledQpc_ > 0) {
+					targetQpc = Reflex2::ClampLeadQpc(targetQpc, reflex2FramePolledQpc_, activeLeadMs, freq.QuadPart);
+				}
+				if (targetQpc < nowQpc.QuadPart) {
+					rawInput.SampleAtQpc(targetQpc, reflex2FramePolledQpc_, sampleX, sampleY);
+				}
 			}
 		}
 		const bool suppressMouse = overlayVisible || !lookingEnabled;
@@ -2733,6 +2742,8 @@ namespace TheosRenderPipeline::SourceDLSSG
 		inputs.premultipliedUI = true;
 		inputs.useMatrixBuffer = settings.useMatrixBuffer;
 		inputs.edgeBlend = settings.edgeBlend;
+		inputs.fillEdgesAndHoles = settings.fillEdgesAndHoles;
+		inputs.debugView = settings.debugView;
 		inputs.noWarpDistance = inFirstPerson ? settings.noWarpDistance : 0.0f;
 		inputs.renderedWorldToView = renderedCam.worldToView;
 		inputs.renderedViewToClip = renderedCam.viewToClip;
@@ -2792,13 +2803,22 @@ namespace TheosRenderPipeline::SourceDLSSG
 		const auto counts = rawInput.Snapshot();
 		std::int64_t sampleX = counts.totalX;
 		std::int64_t sampleY = counts.totalY;
-		if (update.settings.inputDelayMs > 0) {
+		auto* playerCam = RE::PlayerCamera::GetSingleton();
+		const bool inFirstPerson = playerCam && playerCam->IsInFirstPerson();
+		const int activeLeadMs = inFirstPerson ? update.settings.maxLeadMs : update.settings.thirdPersonLeadMs;
+		if (update.settings.inputDelayMs > 0 || activeLeadMs > 0) {
 			LARGE_INTEGER nowQpc{}, freq{};
 			::QueryPerformanceCounter(&nowQpc);
 			::QueryPerformanceFrequency(&freq);
 			if (freq.QuadPart > 0) {
 				const std::int64_t backQpc = (freq.QuadPart * static_cast<std::int64_t>(update.settings.inputDelayMs)) / 1000;
-				rawInput.SampleAtQpc(nowQpc.QuadPart - backQpc, reflex2FramePolledQpc_, sampleX, sampleY);
+				std::int64_t targetQpc = nowQpc.QuadPart - backQpc;
+				if (activeLeadMs > 0 && reflex2FramePolledQpc_ > 0) {
+					targetQpc = Reflex2::ClampLeadQpc(targetQpc, reflex2FramePolledQpc_, activeLeadMs, freq.QuadPart);
+				}
+				if (targetQpc < nowQpc.QuadPart) {
+					rawInput.SampleAtQpc(targetQpc, reflex2FramePolledQpc_, sampleX, sampleY);
+				}
 			}
 		}
 		const bool suppressMouse = overlayVisible || !lookingEnabled;

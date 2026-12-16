@@ -516,12 +516,26 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                     r2LiveChanged |= changed;
                     return changed;
                 });
+                SettingRow(TR("Max lead (1P)"), nullptr, false, !r2.enabled, [&] {
+                    const bool changed = ImGui::SliderInt("##r2MaxLead", &r2.maxLeadMs, 0, 60,
+                        r2.maxLeadMs == 0 ? TR("Unlimited") : TR("%d ms"));
+                    DrawSettingsHelp(TR("Maximum mouse latency taken back per frame in 1st person (default 20 ms). Lower values shrink uncovered screen edges during fast turns."));
+                    r2LiveChanged |= changed;
+                    return changed;
+                });
                 SettingRow(TR("3rd person"), nullptr, false, !r2.enabled, [&] {
                     const bool changed = ImGui::Checkbox("##r2ThirdPerson", &r2.allowThirdPerson);
                     DrawSettingsHelp(TR("Allow Frame Warp while in 3rd-person camera (experimental; orbit parallax can shift around the character)."));
                     ImGui::SameLine();
                     ImGui::AlignTextToFramePadding();
                     ImGui::TextDisabled("%s", TR("experimental"));
+                    r2LiveChanged |= changed;
+                    return changed;
+                });
+                SettingRow(TR("Max lead (3P)"), nullptr, false, !r2.enabled || !r2.allowThirdPerson, [&] {
+                    const bool changed = ImGui::SliderInt("##r2ThirdPersonLead", &r2.thirdPersonLeadMs, 0, 40,
+                        r2.thirdPersonLeadMs == 0 ? TR("Unlimited") : TR("%d ms"));
+                    DrawSettingsHelp(TR("Shorter lead cap in 3rd person (default 8 ms) to keep orbit parallax and halos around the player character small."));
                     r2LiveChanged |= changed;
                     return changed;
                 });
@@ -535,14 +549,19 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                 if (ImGui::SliderFloat(TR("Test pitch offset (session)"), &reflex2TestPitch_, -10.0f, 10.0f, TR("%.2f deg"))) { r2LiveChanged = true; }
                 if (ImGui::SliderInt(TR("Input delay"), &r2.inputDelayMs, 0, 40, TR("%d ms"))) { r2LiveChanged = true; }
                 DrawSettingsHelp(TR("Samples a slightly older mouse report to shrink uncovered screen borders on lower base FPS or wide displays."));
+                if (ImGui::Checkbox(TR("Fill edges & holes from real frames"), &r2.fillEdgesAndHoles)) { r2LiveChanged = true; }
+                DrawSettingsHelp(TR("Reprojects real frames before and after generated frames to fill uncovered screen edges and disocclusion holes behind weapons or the 3rd-person player."));
                 if (ImGui::Checkbox(TR("Smooth uncovered edges"), &r2.edgeBlend)) { r2LiveChanged = true; }
-                DrawSettingsHelp(TR("Applies a directional motion blur along newly uncovered screen borders before compositing the HUD."));
+                DrawSettingsHelp(TR("Applies a directional motion blur along newly uncovered screen borders when neither real donor frame covers them."));
+                if (ImGui::Checkbox(TR("Debug overlay tint (session)"), &reflex2DebugView_)) { r2LiveChanged = true; }
+                DrawSettingsHelp(TR("Tints warped frames: green = held mask, blue = next real frame fill, cyan = previous real frame fill, orange = unfilled edge, magenta = HUD."));
                 if (ImGui::Checkbox(TR("Use GPU MatrixBuffer"), &r2.useMatrixBuffer)) { r2LiveChanged = true; }
                 DrawSettingsHelp(TR("Uploads warp matrices via a GPU buffer instead of pointer matrices (NVIDIA backend). Off uses NVIDIA's lower-noise gather kernel for small turns."));
                 if (ImGui::SmallButton(TR("Reset test offset")))
                 {
                     reflex2TestYaw_ = 0.0f;
                     reflex2TestPitch_ = 0.0f;
+                    reflex2DebugView_ = false;
                     r2LiveChanged = true;
                 }
                 ImGui::SameLine();
@@ -579,9 +598,11 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                 auto live = r2;
                 live.testYawDegrees = reflex2TestYaw_;
                 live.testPitchDegrees = reflex2TestPitch_;
+                live.debugView = reflex2DebugView_;
                 ConfigureReflex2Live(live);
                 r2.testYawDegrees = 0.0f;
                 r2.testPitchDegrees = 0.0f;
+                r2.debugView = false;
             }
         }
 

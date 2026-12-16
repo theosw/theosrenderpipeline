@@ -121,11 +121,15 @@ namespace
         orig.allowThirdPerson = true;
         orig.useMatrixBuffer = true;
         orig.edgeBlend = true;
+        orig.fillEdgesAndHoles = false;
         orig.inputDelayMs = 12;
+        orig.maxLeadMs = 28;
+        orig.thirdPersonLeadMs = 11;
         orig.strength = 1.25f;
         orig.maxWarpDegrees = 15.0f;
         orig.fgMaxWarpDegrees = 9.5f;
         orig.noWarpDistance = 72.5f;
+        orig.debugView = true;        // Session-only; must not persist.
         orig.testYawDegrees = 4.5f;   // Session-only; must not persist.
         orig.testPitchDegrees = -2.0f;
 
@@ -138,17 +142,23 @@ namespace
         CHECK(loaded.allowThirdPerson == true);
         CHECK(loaded.useMatrixBuffer == true);
         CHECK(loaded.edgeBlend == true);
+        CHECK(loaded.fillEdgesAndHoles == false);
         CHECK(loaded.inputDelayMs == 12);
+        CHECK(loaded.maxLeadMs == 28);
+        CHECK(loaded.thirdPersonLeadMs == 11);
         CHECK(std::abs(loaded.strength - 1.25f) < 1e-4f);
         CHECK(std::abs(loaded.maxWarpDegrees - 15.0f) < 1e-4f);
         CHECK(std::abs(loaded.fgMaxWarpDegrees - 9.5f) < 1e-4f);
         CHECK(std::abs(loaded.noWarpDistance - 72.5f) < 1e-4f);
+        CHECK(loaded.debugView == false);
         CHECK(loaded.testYawDegrees == 0.0f);
         CHECK(loaded.testPitchDegrees == 0.0f);
 
         Settings bad{};
         bad.backend = static_cast<BackendMode>(99);
         bad.inputDelayMs = 999;
+        bad.maxLeadMs = 999;
+        bad.thirdPersonLeadMs = -5;
         bad.strength = -5.0f;
         bad.maxWarpDegrees = 100.0f;
         bad.fgMaxWarpDegrees = 50.0f;
@@ -156,6 +166,8 @@ namespace
         const Settings clean = SanitizeSettings(bad);
         CHECK(clean.backend == BackendMode::Auto);
         CHECK(clean.inputDelayMs == 40);
+        CHECK(clean.maxLeadMs == 200);
+        CHECK(clean.thirdPersonLeadMs == 0);
         CHECK(clean.strength == 0.0f);
         CHECK(clean.maxWarpDegrees == 25.0f);
         CHECK(clean.fgMaxWarpDegrees == 25.0f);
@@ -169,8 +181,8 @@ namespace
         std::filesystem::remove_all(tmp, ec);
         std::filesystem::create_directories(tmp / "TheosRenderPipeline" / "Reflex2", ec);
 
-        // Missing file.
-        const auto missing = ProbeRuntime({}, tmp);
+        // Missing file (disable Steam host scan so the test is deterministic).
+        const auto missing = ProbeRuntime({}, tmp, {}, false);
         CHECK(!missing.Available());
 
         // Non-PE junk file.
@@ -668,16 +680,34 @@ namespace
             }
         }
 
-        ComPtr<ID3D12Resource> s1, s2, s3, s4;
+        // Supply a bright BLUE NextReal donor frame aligned to the target camera so the newly
+        // uncovered right border strip (where srcUV.x > 1.0 in the rendered frame) fills with BLUE.
+        ComPtr<ID3D12Resource> donorColor;
+        CHECK(createTex(DXGI_FORMAT_R8G8B8A8_UNORM, donorColor));
+        std::vector<std::uint8_t> donorPixels(kW * kH * 4, 0);
+        for (UINT i = 0; i < kW * kH; ++i) {
+            donorPixels[i * 4 + 0] = 0;
+            donorPixels[i * 4 + 1] = 0;
+            donorPixels[i * 4 + 2] = 255;
+            donorPixels[i * 4 + 3] = 255;
+        }
+        ComPtr<ID3D12Resource> s1, s2, s3, s4, s5;
         uploadTex(hudless.Get(), hudPixels.data(), 4, s1);
         uploadTex(ui.Get(), uiPixels.data(), 4, s2);
         uploadTex(depth.Get(), depthPixels.data(), 4, s3);
         uploadTex(backbuf.Get(), backPixels.data(), 4, s4);
+        uploadTex(donorColor.Get(), donorPixels.data(), 4, s5);
 
         const auto cam = MakeTestCamera(false, false);
         const float yawDeg = 5.0f;
         const auto rendered = ReconstructCameraRelativeMatrices(cam);
         const auto target = BuildRotatedCamera(cam, yawDeg * kDegToRad, 0.0f);
+        // Donor camera matching target rotation (like cur real frame further along the turn).
+        sl::Constants donorCam = cam;
+        const float cY = std::cos(-yawDeg * kDegToRad);
+        const float sY = std::sin(-yawDeg * kDegToRad);
+        donorCam.cameraFwd = { -sY, cY, 0.0f };
+        donorCam.cameraRight = { cY, sY, 0.0f };
 
         WarpInputs in{};
         in.backbuffer = backbuf.Get();
@@ -687,11 +717,16 @@ namespace
         in.destination = dest.Get();
         in.depthInverted = false;
         in.premultipliedUI = true;
+        in.fillEdgesAndHoles = true;
         in.noWarpDistance = 0.5f; // Masks y >= 96 (near foreground), warps y < 96 (far world).
         in.renderedWorldToView = rendered.worldToView;
         in.renderedViewToClip = rendered.viewToClip;
         in.targetWorldToView = target.worldToView;
         in.targetViewToClip = target.viewToClip;
+        in.nextRealColor = donorColor.Get();
+        in.nextRealDepth = depth.Get(); // Intentionally aliases inputs.depth to test barrier dedup!
+        in.hasNextReal = BuildClipToDonorMatrix(cam, target, donorCam, in.targetToNext);
+        CHECK(in.hasNextReal);
 
         LatewarpPass pass;
         BackendMode used{};
@@ -776,9 +811,65 @@ namespace
         CHECK(fgWeight > 200.0);
         CHECK(std::abs((fgCentroidX / fgWeight) - 64.0) < 0.5);
 
+        // 4. Newly uncovered right border pixel (x=125, y=20) must be filled with BLUE from NextReal donor!
+        const auto* rightEdge = pixelAt(125, 20);
+        CHECK(rightEdge[0] < 10 && rightEdge[1] < 10 && rightEdge[2] > 240);
+
         const D3D12_RANGE noWrite{ 0, 0 };
         readback->Unmap(0, &noWrite);
         pass.ResetAfterRetirement();
+    }
+
+    void TestDonorMatrixLeadCapAndSteamVdf()
+    {
+        using namespace DirectX;
+        // 1. BuildClipToDonorMatrix with BOTH yaw rotation and world translation.
+        const auto renderedConst = MakeTestCamera(false, false);
+        const auto targetCam = BuildRotatedCamera(renderedConst, 4.0f * kDegToRad, 0.0f);
+        sl::Constants donorConst = renderedConst;
+        donorConst.cameraPos.x += 12.0f; // Camera walked 12 units right (+X)
+        donorConst.cameraPos.y += 5.0f;  // and 5 units forward (+Y)
+
+        float t2d[16]{};
+        CHECK(BuildClipToDonorMatrix(renderedConst, targetCam, donorConst, t2d));
+
+        // Pick a world point 100 units ahead of renderedConst: p_rel = (0, 100, 0).
+        const XMMATRIX vpTarget = XMLoadFloat4x4(&targetCam.worldToView) * XMLoadFloat4x4(&targetCam.viewToClip);
+        const XMVECTOR clipT = XMVector4Transform(XMVectorSet(0.0f, 100.0f, 0.0f, 1.0f), vpTarget);
+        const XMVECTOR ndcT = XMVectorScale(clipT, 1.0f / XMVectorGetW(clipT));
+
+        XMFLOAT4X4 mT2D{};
+        std::memcpy(&mT2D, t2d, sizeof(mT2D));
+        const XMVECTOR clipD = XMVector4Transform(XMVectorSet(XMVectorGetX(ndcT), XMVectorGetY(ndcT), XMVectorGetZ(ndcT), 1.0f), XMLoadFloat4x4(&mT2D));
+        const XMVECTOR ndcD = XMVectorScale(clipD, 1.0f / XMVectorGetW(clipD));
+
+        // Expected NDC in donorConst directly: p_donor_rel = (-12, 95, 0).
+        const auto donorBase = ReconstructCameraRelativeMatrices(donorConst);
+        const XMMATRIX vpDonor = XMLoadFloat4x4(&donorBase.worldToView) * XMLoadFloat4x4(&donorBase.viewToClip);
+        const XMVECTOR clipExp = XMVector4Transform(XMVectorSet(-12.0f, 95.0f, 0.0f, 1.0f), vpDonor);
+        const XMVECTOR ndcExp = XMVectorScale(clipExp, 1.0f / XMVectorGetW(clipExp));
+
+        CHECK(std::abs(XMVectorGetX(ndcD) - XMVectorGetX(ndcExp)) < 1e-3f);
+        CHECK(std::abs(XMVectorGetY(ndcD) - XMVectorGetY(ndcExp)) < 1e-3f);
+        CHECK(std::abs(XMVectorGetZ(ndcD) - XMVectorGetZ(ndcExp)) < 1e-3f);
+
+        // 2. ClampLeadQpc: 10 MHz clock, floor=1000000, now=1400000 (40 ms lead).
+        constexpr std::int64_t kFreq = 10'000'000;
+        CHECK(ClampLeadQpc(1'400'000, 1'000'000, 20, kFreq) == 1'200'000); // clamped to 20 ms
+        CHECK(ClampLeadQpc(1'400'000, 1'000'000, 8, kFreq) == 1'080'000);  // clamped to 8 ms (3P)
+        CHECK(ClampLeadQpc(1'050'000, 1'000'000, 20, kFreq) == 1'050'000); // under cap -> unchanged
+        CHECK(ClampLeadQpc(1'400'000, 1'000'000, 0, kFreq) == 1'400'000);  // 0 = unlimited
+
+        // 3. ParseSteamLibraryFoldersVdf parses escaped library paths cleanly.
+        const std::string vdf =
+            "\"libraryfolders\"\n{\n"
+            "\t\"0\"\n\t{\n\t\t\"path\"\t\t\"C:\\\\Program Files (x86)\\\\Steam\"\n\t}\n"
+            "\t\"1\"\n\t{\n\t\t\"path\"\t\t\"D:\\\\SteamLibrary\"\n\t}\n"
+            "}\n";
+        const auto libs = detail::ParseSteamLibraryFoldersVdf(vdf);
+        CHECK(libs.size() == 2);
+        CHECK(libs[0] == std::filesystem::path(L"C:\\Program Files (x86)\\Steam"));
+        CHECK(libs[1] == std::filesystem::path(L"D:\\SteamLibrary"));
     }
 
     // Reproduces the live provider-switch stack overflow (0xC00000FD) when a third-party
@@ -883,6 +974,7 @@ int main()
     TestTimestampedMouseRing();
     TestNgxParameterContract();
     TestBuiltinD3D12WarpExecution();
+    TestDonorMatrixLeadCapAndSteamVdf();
     TestVtableRehookNoCycle();
 
     if (gFailures) {

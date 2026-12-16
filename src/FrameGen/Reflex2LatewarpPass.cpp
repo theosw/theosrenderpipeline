@@ -175,6 +175,8 @@ void main(uint3 id : SV_DispatchThreadID)
         struct alignas(16) BuiltinWarpCB
         {
             float targetToRendered[16]{};
+            float targetToNext[16]{};
+            float targetToPrev[16]{};
             std::uint32_t outputWidth{};
             std::uint32_t outputHeight{};
             std::uint32_t depthWidth{};
@@ -186,16 +188,25 @@ void main(uint3 id : SV_DispatchThreadID)
             std::uint32_t edgeBlend{};
             std::uint32_t finishNgx{};
             std::uint32_t depthInverted{};
+            std::uint32_t hasNextReal{};
+            std::uint32_t hasPrevReal{};
+            std::uint32_t fillEdgesAndHoles{};
+            std::uint32_t debugView{};
             std::uint32_t padding{};
         };
         constexpr UINT kBuiltinCBAlignedSize = (sizeof(BuiltinWarpCB) + 255u) & ~255u;
 
-        // Depth-aware camera reprojection compute shader + post-NGX finish pass
-        // (directional motion-edge blur matching chasmlol's SMEAR_SOURCE + crisp HUD-last composite).
+        // Depth-aware camera reprojection compute shader + post-NGX finish pass:
+        //   - Real-frame donor edge & disocclusion-hole filling (NextReal then PrevReal)
+        //   - Optional directional motion-edge blur fallback for edges outside both donors
+        //   - Optional diagnostic debug tint overlay
+        //   - Crisp HUD-laid-on-last composite
         constexpr char kBuiltinWarpShader[] = R"(
 cbuffer WarpConstants : register(b0)
 {
     row_major float4x4 TargetToRendered;
+    row_major float4x4 TargetToNext;
+    row_major float4x4 TargetToPrev;
     uint OutputWidth;
     uint OutputHeight;
     uint DepthWidth;
@@ -207,6 +218,11 @@ cbuffer WarpConstants : register(b0)
     uint EdgeBlend;
     uint FinishNgx;
     uint DepthInverted;
+    uint HasNextReal;
+    uint HasPrevReal;
+    uint FillEdgesAndHoles;
+    uint DebugView;
+    uint Padding;
 };
 
 Texture2D<float4> HudlessTex : register(t0);
@@ -214,11 +230,53 @@ Texture2D<float> DepthTex : register(t1);
 Texture2D<float4> UITex : register(t2);
 Texture2D<float> NoWarpMaskTex : register(t3);
 Texture2D<float4> BackbufferTex : register(t4);
+Texture2D<float4> NextRealColorTex : register(t5);
+Texture2D<float> NextRealDepthTex : register(t6);
+Texture2D<float4> PrevRealColorTex : register(t7);
+Texture2D<float> PrevRealDepthTex : register(t8);
 RWTexture2D<float4> OutputTex : register(u0);
 SamplerState LinearClamp : register(s0);
 
-// Directional motion-edge blur along the warp shift direction (only on newly uncovered
-// screen borders; never blends the unwarped frame on top, eliminating border double-vision).
+bool IsFurtherOrEqual(float candidateZ, float refZ)
+{
+    // Reverse-Z: smaller Z is further away. Standard-Z: larger Z is further away.
+    const float eps = max(0.0005, abs(refZ) * 0.02);
+    return (DepthInverted != 0) ? (candidateZ <= refZ + eps) : (candidateZ >= refZ - eps);
+}
+
+bool TrySampleDonor(
+    Texture2D<float4> donorColor,
+    Texture2D<float> donorDepth,
+    row_major float4x4 targetToDonor,
+    float2 ndc,
+    float guessZ,
+    bool rejectCloserThanRef,
+    float refForegroundZ,
+    out float3 outRgb)
+{
+    outRgb = float3(0.0, 0.0, 0.0);
+    float z = guessZ;
+    float2 duv = float2(-1.0, -1.0);
+    [unroll]
+    for (int step = 0; step < 2; ++step) {
+        const float4 clip = mul(float4(ndc, z, 1.0), targetToDonor);
+        if (clip.w <= 1e-5) { return false; }
+        const float2 dndc = clip.xy / clip.w;
+        duv = float2(dndc.x * 0.5 + 0.5, 0.5 - dndc.y * 0.5);
+        if (duv.x < 0.002 || duv.x > 0.998 || duv.y < 0.002 || duv.y > 0.998) { return false; }
+        const float dz = donorDepth.SampleLevel(LinearClamp, duv, 0);
+        if (!isfinite(dz)) { return false; }
+        z = dz;
+    }
+    if (rejectCloserThanRef && !IsFurtherOrEqual(z, refForegroundZ)) {
+        return false;
+    }
+    outRgb = donorColor.SampleLevel(LinearClamp, duv, 0).rgb;
+    return true;
+}
+
+// Directional motion-edge blur along the warp shift direction (fallback when neither
+// NextReal nor PrevReal covers an uncovered border strip).
 float4 BlurUncoveredEdge(float2 uv, float4 centerColor)
 {
     const float2 size = float2(OutputWidth, OutputHeight);
@@ -255,19 +313,96 @@ void main(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= OutputWidth || id.y >= OutputHeight) return;
 
-    const float2 uv = (float2(id.xy) + 0.5) / float2(OutputWidth, OutputHeight);
+    const float2 size = float2(OutputWidth, OutputHeight);
+    const float2 uv = (float2(id.xy) + 0.5) / size;
     const int2 depthCoord = clamp(
         int2(uv * float2(DepthWidth, DepthHeight)),
         int2(0, 0),
         int2(int(DepthWidth) - 1, int(DepthHeight) - 1));
 
     if (FinishNgx != 0) {
-        // HudlessTex holds NVIDIA's warped pure HUD-free world; optional directional blur
-        // softens uncovered border edges, then crisp UITex is composited last.
+        // HudlessTex holds NVIDIA's warped pure HUD-free world.
         float4 color = HudlessTex.Load(int3(id.xy, 0));
-        if (EdgeBlend != 0) {
+        const bool isHeld = (HasNoWarpMask != 0) && (NoWarpMaskTex.Load(int3(depthCoord, 0)) > 0.5);
+
+        uint fillKind = 0; // 0 = none, 1 = NextReal, 2 = PrevReal, 3 = unfilled edge
+        if (!isHeld && (FillEdgesAndHoles != 0 || DebugView != 0)) {
+            const float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+            const float farZ = (DepthInverted != 0) ? 0.0001 : 0.9999;
+            const float depth = DepthTex.Load(int3(depthCoord, 0));
+
+            // 1. Uncovered screen edge detection (far-plane + actual pixel depth).
+            float edgeWeight = 0.0;
+            const float4 farClip = mul(float4(ndc, farZ, 1.0), TargetToRendered);
+            if (farClip.w > 1e-5) {
+                const float2 cameFar = farClip.xy / farClip.w;
+                const float overFar = max((abs(cameFar.x) - 1.0) * size.x, (abs(cameFar.y) - 1.0) * size.y) * 0.5;
+                edgeWeight = smoothstep(-2.0, 1.5, overFar);
+            }
+
+            // 2. Disocclusion hole detection behind held weapon / 3rd-person player:
+            // pixel P is NOT held, yet where P came from in the rendered frame IS held.
+            float holeWeight = 0.0;
+            float holeForegroundZ = depth;
+            const float4 pixClip = mul(float4(ndc, depth, 1.0), TargetToRendered);
+            if (pixClip.w > 1e-5) {
+                const float2 camePix = pixClip.xy / pixClip.w;
+                const float overPix = max((abs(camePix.x) - 1.0) * size.x, (abs(camePix.y) - 1.0) * size.y) * 0.5;
+                edgeWeight = max(edgeWeight, smoothstep(-2.0, 1.5, overPix));
+
+                if (HasNoWarpMask != 0 && edgeWeight < 0.99) {
+                    const float2 srcUV = float2(camePix.x * 0.5 + 0.5, 0.5 - camePix.y * 0.5);
+                    if (srcUV.x >= 0.0 && srcUV.x <= 1.0 && srcUV.y >= 0.0 && srcUV.y <= 1.0) {
+                        const float m = NoWarpMaskTex.SampleLevel(LinearClamp, srcUV, 0);
+                        if (m > 0.25) {
+                            holeWeight = smoothstep(0.25, 0.75, m);
+                            holeForegroundZ = DepthTex.SampleLevel(LinearClamp, srcUV, 0);
+                        }
+                    }
+                }
+            }
+
+            const float fillW = max(edgeWeight, holeWeight);
+            if (fillW > 0.01) {
+                const bool isHole = (holeWeight > edgeWeight);
+                const float guessZ = isHole ? farZ : farZ;
+                bool filled = false;
+                if (FillEdgesAndHoles != 0) {
+                    float3 donorRgb = float3(0.0, 0.0, 0.0);
+                    if (HasNextReal != 0 &&
+                        TrySampleDonor(NextRealColorTex, NextRealDepthTex, TargetToNext, ndc, guessZ, isHole, holeForegroundZ, donorRgb)) {
+                        color.rgb = lerp(color.rgb, donorRgb, fillW);
+                        fillKind = 1;
+                        filled = true;
+                    } else if (HasPrevReal != 0 &&
+                        TrySampleDonor(PrevRealColorTex, PrevRealDepthTex, TargetToPrev, ndc, guessZ, isHole, holeForegroundZ, donorRgb)) {
+                        color.rgb = lerp(color.rgb, donorRgb, fillW);
+                        fillKind = 2;
+                        filled = true;
+                    }
+                }
+                if (!filled && edgeWeight > 0.05) {
+                    fillKind = 3;
+                }
+            }
+        }
+
+        if (EdgeBlend != 0 && fillKind != 1 && fillKind != 2) {
             color = BlurUncoveredEdge(uv, color);
         }
+
+        if (DebugView != 0) {
+            if (isHeld) {
+                color.rgb = lerp(color.rgb, float3(0.1, 0.95, 0.2), 0.35);
+            } else if (fillKind == 1) {
+                color.rgb = lerp(color.rgb, float3(0.15, 0.45, 1.0), 0.45);
+            } else if (fillKind == 2) {
+                color.rgb = lerp(color.rgb, float3(0.1, 0.9, 0.95), 0.45);
+            } else if (fillKind == 3) {
+                color.rgb = lerp(color.rgb, float3(1.0, 0.55, 0.1), 0.45);
+            }
+        }
+
         if (HasUI != 0) {
             const float4 ui = UITex.Load(int3(id.xy, 0));
             const float a = saturate(ui.a);
@@ -275,6 +410,9 @@ void main(uint3 id : SV_DispatchThreadID)
                 color.rgb = color.rgb * (1.0 - a) + ui.rgb;
             } else {
                 color.rgb = lerp(color.rgb, ui.rgb, a);
+            }
+            if (DebugView != 0 && a > 0.08) {
+                color.rgb = lerp(color.rgb, float3(1.0, 0.15, 0.85), 0.35 * a);
             }
             color.a = 1.0;
         }
@@ -293,8 +431,12 @@ void main(uint3 id : SV_DispatchThreadID)
     float4 worldColor = hudDst;
     if (!skipWarp) {
         const float depth = DepthTex.Load(int3(depthCoord, 0));
+        const float farZ = (DepthInverted != 0) ? 0.0001 : 0.9999;
         const float2 ndc = float2(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0);
         const float4 renderedClip = mul(float4(ndc.x, ndc.y, depth, 1.0), TargetToRendered);
+        bool needDonor = true;
+        bool isHole = false;
+        float holeForegroundZ = depth;
         if (renderedClip.w > 1e-5) {
             const float2 srcNdc = renderedClip.xy / renderedClip.w;
             const float2 srcUV = float2(srcNdc.x * 0.5 + 0.5, 0.5 - srcNdc.y * 0.5);
@@ -307,11 +449,24 @@ void main(uint3 id : SV_DispatchThreadID)
                         int2(int(DepthWidth) - 1, int(DepthHeight) - 1));
                     if (NoWarpMaskTex.Load(int3(srcDepthCoord, 0)) > 0.0) {
                         srcMasked = true;
+                        isHole = true;
+                        holeForegroundZ = DepthTex.Load(int3(srcDepthCoord, 0));
                     }
                 }
                 if (!srcMasked) {
                     worldColor = HudlessTex.SampleLevel(LinearClamp, srcUV, 0);
+                    needDonor = false;
                 }
+            }
+        }
+        if (needDonor && FillEdgesAndHoles != 0) {
+            float3 donorRgb = float3(0.0, 0.0, 0.0);
+            if (HasNextReal != 0 &&
+                TrySampleDonor(NextRealColorTex, NextRealDepthTex, TargetToNext, ndc, farZ, isHole, holeForegroundZ, donorRgb)) {
+                worldColor = float4(donorRgb, 1.0);
+            } else if (HasPrevReal != 0 &&
+                TrySampleDonor(PrevRealColorTex, PrevRealDepthTex, TargetToPrev, ndc, farZ, isHole, holeForegroundZ, donorRgb)) {
+                worldColor = float4(donorRgb, 1.0);
             }
         }
     }
@@ -909,7 +1064,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
         D3D12_DESCRIPTOR_RANGE srvRange{};
         srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        srvRange.NumDescriptors = 5; // t0..t4
+        srvRange.NumDescriptors = 9; // t0..t8
         srvRange.BaseShaderRegister = 0;
 
         D3D12_DESCRIPTOR_RANGE uavRange{};
@@ -985,7 +1140,7 @@ void main(uint3 id : SV_DispatchThreadID)
         for (std::size_t i = 0; i < kWarpSlots; ++i) {
             D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
             heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-            heapDesc.NumDescriptors = 6; // 5 SRVs + 1 UAV
+            heapDesc.NumDescriptors = 10; // 9 SRVs + 1 UAV
             heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
             hr = device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&shaderHeaps_[i]));
             if (FAILED(hr)) { cleanupShaderSlots(); return hr; }
@@ -1179,10 +1334,13 @@ void main(uint3 id : SV_DispatchThreadID)
         PopulateNgxParameters(ngxParams_, binding);
         const auto evalRes = NVSDK_NGX_D3D12_EvaluateFeature(list, ngxFeature_, ngxParams_, nullptr);
 
-        // Restore input states to COMMON; run finish pass (edge blend + crisp UI) or copy.
+        // Restore input states to COMMON; run finish pass (donor edge/hole fill + crisp UI) or copy.
         if (NVSDK_NGX_SUCCEED(evalRes)) {
             const bool wantEdgeBlend = inputs.edgeBlend && !inputs.useMatrixBuffer;
-            const bool wantFinish = (inputs.ui != nullptr) || wantEdgeBlend;
+            const bool wantDonorFill = inputs.fillEdgesAndHoles && !inputs.useMatrixBuffer &&
+                ((inputs.hasNextReal && inputs.nextRealColor && inputs.nextRealDepth) ||
+                 (inputs.hasPrevReal && inputs.prevRealColor && inputs.prevRealDepth));
+            const bool wantFinish = (inputs.ui != nullptr) || wantEdgeBlend || wantDonorFill || inputs.debugView;
             BarrierBatch toNext(list);
             toNext.Add(inputs.hudless, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
             toNext.Add(inputs.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
@@ -1192,7 +1350,7 @@ void main(uint3 id : SV_DispatchThreadID)
             if (wantFinish) {
                 toNext.Add(output_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
                 toNext.Flush();
-                if (RecordFinishNgx(device, list, slot, inputs, output_.Get()) == S_OK) {
+                if (RecordFinishNgx(device, list, slot, inputs, activeMask, output_.Get()) == S_OK) {
                     ngxStatus_ = "active (" + runtimeProbe_.summary + ")";
                     if (outStatus) { *outStatus = ngxStatus_; }
                     return S_OK;
@@ -1237,13 +1395,13 @@ void main(uint3 id : SV_DispatchThreadID)
     }
 
     HRESULT LatewarpPass::RecordFinishNgx(ID3D12Device* device, ID3D12GraphicsCommandList* list,
-        std::size_t slot, const WarpInputs& inputs, ID3D12Resource* warped)
+        std::size_t slot, const WarpInputs& inputs, ID3D12Resource* activeMask, ID3D12Resource* warped)
     {
         if (!device || !list || slot >= kWarpSlots || !inputs.hudless || !inputs.depth ||
             !inputs.destination || !warped) {
             return E_INVALIDARG;
         }
-        return RecordBuiltinShader(device, list, slot, inputs, nullptr, nullptr, warped);
+        return RecordBuiltinShader(device, list, slot, inputs, activeMask, nullptr, warped);
     }
 
     HRESULT LatewarpPass::RecordBuiltinShader(ID3D12Device* device, ID3D12GraphicsCommandList* list, std::size_t slot,
@@ -1295,8 +1453,17 @@ void main(uint3 id : SV_DispatchThreadID)
             return S_FALSE;
         }
 
+        const bool validNextReal = inputs.hasNextReal && inputs.nextRealColor && inputs.nextRealDepth &&
+            TypedSRVFormat(inputs.nextRealColor->GetDesc().Format) != DXGI_FORMAT_UNKNOWN &&
+            DepthSRVFormat(inputs.nextRealDepth->GetDesc().Format) != DXGI_FORMAT_UNKNOWN;
+        const bool validPrevReal = inputs.hasPrevReal && inputs.prevRealColor && inputs.prevRealDepth &&
+            TypedSRVFormat(inputs.prevRealColor->GetDesc().Format) != DXGI_FORMAT_UNKNOWN &&
+            DepthSRVFormat(inputs.prevRealDepth->GetDesc().Format) != DXGI_FORMAT_UNKNOWN;
+
         BuiltinWarpCB cb{};
         std::memcpy(cb.targetToRendered, mats, sizeof(float) * 16);
+        if (validNextReal) { std::memcpy(cb.targetToNext, inputs.targetToNext, sizeof(float) * 16); }
+        if (validPrevReal) { std::memcpy(cb.targetToPrev, inputs.targetToPrev, sizeof(float) * 16); }
         cb.outputWidth = width;
         cb.outputHeight = height;
         cb.depthWidth = static_cast<UINT>(depthDesc.Width);
@@ -1308,6 +1475,10 @@ void main(uint3 id : SV_DispatchThreadID)
         cb.edgeBlend = (inputs.edgeBlend && !(finishNgx && source.useMatrixBuffer)) ? 1u : 0u;
         cb.finishNgx = finishNgx ? 1u : 0u;
         cb.depthInverted = inputs.depthInverted ? 1u : 0u;
+        cb.hasNextReal = validNextReal ? 1u : 0u;
+        cb.hasPrevReal = validPrevReal ? 1u : 0u;
+        cb.fillEdgesAndHoles = (inputs.fillEdgesAndHoles && !(finishNgx && source.useMatrixBuffer)) ? 1u : 0u;
+        cb.debugView = inputs.debugView ? 1u : 0u;
         std::memcpy(shaderCBMapped_[slot], &cb, sizeof(cb));
 
         const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -1321,7 +1492,7 @@ void main(uint3 id : SV_DispatchThreadID)
         srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         srv.Texture2D.MipLevels = 1;
 
-        // t0: HudlessColor
+        // t0: HudlessColor (or warped NGX output when finishNgx)
         srv.Format = hudSrvFmt;
         device->CreateShaderResourceView(inputs.hudless, &srv, cpuAt(0));
 
@@ -1353,23 +1524,65 @@ void main(uint3 id : SV_DispatchThreadID)
             device->CreateShaderResourceView(nullptr, &srv, cpuAt(4));
         }
 
+        // t5/t6: NextRealColor / NextRealDepth (or null SRVs)
+        if (validNextReal) {
+            srv.Format = TypedSRVFormat(inputs.nextRealColor->GetDesc().Format);
+            device->CreateShaderResourceView(inputs.nextRealColor, &srv, cpuAt(5));
+            srv.Format = DepthSRVFormat(inputs.nextRealDepth->GetDesc().Format);
+            device->CreateShaderResourceView(inputs.nextRealDepth, &srv, cpuAt(6));
+        } else {
+            srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            device->CreateShaderResourceView(nullptr, &srv, cpuAt(5));
+            srv.Format = DXGI_FORMAT_R32_FLOAT;
+            device->CreateShaderResourceView(nullptr, &srv, cpuAt(6));
+        }
+
+        // t7/t8: PrevRealColor / PrevRealDepth (or null SRVs)
+        if (validPrevReal) {
+            srv.Format = TypedSRVFormat(inputs.prevRealColor->GetDesc().Format);
+            device->CreateShaderResourceView(inputs.prevRealColor, &srv, cpuAt(7));
+            srv.Format = DepthSRVFormat(inputs.prevRealDepth->GetDesc().Format);
+            device->CreateShaderResourceView(inputs.prevRealDepth, &srv, cpuAt(8));
+        } else {
+            srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            device->CreateShaderResourceView(nullptr, &srv, cpuAt(7));
+            srv.Format = DXGI_FORMAT_R32_FLOAT;
+            device->CreateShaderResourceView(nullptr, &srv, cpuAt(8));
+        }
+
         // u0: Output
         D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
         uav.Format = outputFormat_;
         uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        device->CreateUnorderedAccessView(targetOut, nullptr, &uav, cpuAt(5));
+        device->CreateUnorderedAccessView(targetOut, nullptr, &uav, cpuAt(9));
+
+        // Deduplicate SRV resource transitions (e.g. nextRealDepth may alias inputs.depth on real frames).
+        std::array<ID3D12Resource*, 9> srvResources{};
+        std::size_t srvCount = 0;
+        auto pushSrv = [&](ID3D12Resource* r) {
+            if (!r) { return; }
+            for (std::size_t i = 0; i < srvCount; ++i) {
+                if (srvResources[i] == r) { return; }
+            }
+            if (srvCount < srvResources.size()) { srvResources[srvCount++] = r; }
+        };
+        pushSrv(inputs.hudless);
+        pushSrv(inputs.backbuffer);
+        pushSrv(inputs.depth);
+        pushSrv(inputs.ui);
+        pushSrv(activeMask);
+        if (validNextReal) {
+            pushSrv(inputs.nextRealColor);
+            pushSrv(inputs.nextRealDepth);
+        }
+        if (validPrevReal) {
+            pushSrv(inputs.prevRealColor);
+            pushSrv(inputs.prevRealDepth);
+        }
 
         BarrierBatch enter(list);
-        enter.Add(inputs.hudless, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        if (inputs.backbuffer && inputs.backbuffer != inputs.hudless) {
-            enter.Add(inputs.backbuffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        }
-        enter.Add(inputs.depth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        if (inputs.ui) {
-            enter.Add(inputs.ui, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        }
-        if (activeMask) {
-            enter.Add(activeMask, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        for (std::size_t i = 0; i < srvCount; ++i) {
+            enter.Add(srvResources[i], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
         enter.Add(targetOut, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         enter.Flush();
@@ -1380,20 +1593,12 @@ void main(uint3 id : SV_DispatchThreadID)
         list->SetPipelineState(shaderPso_.Get());
         list->SetComputeRootConstantBufferView(0, shaderCBs_[slot]->GetGPUVirtualAddress());
         list->SetComputeRootDescriptorTable(1, gpuAt(0));
-        list->SetComputeRootDescriptorTable(2, gpuAt(5));
+        list->SetComputeRootDescriptorTable(2, gpuAt(9));
         list->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
 
         BarrierBatch toCopy(list);
-        toCopy.Add(inputs.hudless, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-        if (inputs.backbuffer && inputs.backbuffer != inputs.hudless) {
-            toCopy.Add(inputs.backbuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-        }
-        toCopy.Add(inputs.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-        if (inputs.ui) {
-            toCopy.Add(inputs.ui, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-        }
-        if (activeMask) {
-            toCopy.Add(activeMask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        for (std::size_t i = 0; i < srvCount; ++i) {
+            toCopy.Add(srvResources[i], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         }
         toCopy.Add(targetOut, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         toCopy.Add(inputs.destination, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
