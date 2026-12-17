@@ -352,49 +352,92 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
             }
             const char* experimental = TR("Experimental: patches Intel's runtime in memory. The first Apply recreates the "
                                          "Intel presenter; later changes apply live.");
+            const char* fixedHelp = editPascal ? TR("GTX 10 DLSS-G releases the generated frames in order, followed by the real frame.")
+                : !editANR && !editIntel && !nvidiaReported ? TR("NVIDIA reports its supported multipliers once DLSS-G is running.")
+                : editIntel ? TR("x2 is Intel's official mode; x3 to x6 are experimental.")
+                : editANR ? TR("Applies after GPU retirement. Save as default keeps the multiplier.")
+                : TR("Generated frames per rendered frame, plus one.");
             const auto option = [&](unsigned count) {
                 if (editPascal && count > 3) return Segment{nullptr, false, TR("GTX 10 DLSS-G supports up to x4.")};
                 const bool usable = count <= usableMaximum && count <= listedMaximum;
-                return Segment{nullptr, usable, !usable ? limitReason.c_str() : editIntel && count > 1 ? experimental : nullptr};
+                return Segment{nullptr, usable, !usable ? limitReason.c_str() : editIntel && count > 1 ? experimental : fixedHelp};
             };
             SettingRow(TR("Multiplier"), nullptr, false, false, [&] {
-                const char* dynamicLabel = TR("Dynamic");
-                const float dynamicWidth = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize(dynamicLabel).x;
-                const float targetWidth = Px(52.0f);
-                ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - dynamicWidth - targetWidth - style.ItemSpacing.x * 2);
-                int index = static_cast<int>(std::clamp(requestedCount, 1u, listedMaximum)) - 1;
+                const bool dynamicDisabled = editPascal || editIntel || editANR || !supportsDynamic;
+                const char* dynamicReason = editPascal ? TR("GTX 10 DLSS-G uses a fixed multiplier.")
+                    : editIntel || editANR ? TR("NVIDIA only.")
+                    : !nvidiaReported ? TR("Available once DLSS-G is running.")
+                    : !supportsDynamic ? TR("Not supported by this NVIDIA runtime.")
+                    : request.dynamic
+                        ? (request.dynamicTargetFPS
+                            ? TR("Click to edit the dynamic target FPS (0 = display refresh; explicit targets must exceed 60 FPS).")
+                            : TR("Dynamic target: display refresh (0). Click to type a custom target FPS."))
+                        : TR("NVIDIA chooses the multiplier to reach the target FPS (display refresh by default). Click again once selected to type a custom FPS.");
+
+                auto* storage = ImGui::GetStateStorage();
+                const ImGuiID editId = ImGui::GetID("##dynamicEdit");
+                const ImGuiID draftId = ImGui::GetID("##dynamicDraft");
+                const ImGuiID frameId = ImGui::GetID("##dynamicFrame");
+                int& editing = *storage->GetIntRef(editId, 0);
+                // Drop any abandoned edit when the row stopped drawing (tab change or menu closed).
+                if (editing && storage->GetInt(frameId, -1) != ImGui::GetFrameCount() - 1) { editing = 0; }
+                storage->SetInt(frameId, ImGui::GetFrameCount());
+
+                const std::string dynamicLabel = request.dynamic && request.dynamicTargetFPS
+                    ? TRF("Dynamic {}", request.dynamicTargetFPS)
+                    : std::string(TR("Dynamic"));
+                const bool wasDynamic = request.dynamic && !dynamicDisabled;
+                int index = wasDynamic ? 5 : static_cast<int>(std::clamp(requestedCount, 1u, listedMaximum)) - 1;
                 auto s2 = option(1), s3 = option(2), s4 = option(3), s5 = option(4), s6 = option(5);
                 s2.label = "x2"; s3.label = "x3"; s4.label = "x4"; s5.label = "x5"; s6.label = "x6";
-                bool changed = Segmented("multiplier", index, {s2, s3, s4, s5, s6});
+                Segment sDyn{dynamicLabel.c_str(), !dynamicDisabled, dynamicReason};
+                SegmentedLayout layout;
+                bool changed = Segmented("multiplier", index, {s2, s3, s4, s5, s6, sDyn}, &layout);
                 if (changed)
                 {
-                    requestedCount = static_cast<unsigned>(index + 1);
-                    draft.xefg.generatedFrames = requestedCount;
-                    draft.xefg.experimentalMFG = requestedCount > 1;
+                    if (index == 5)
+                    {
+                        request.dynamic = true;
+                    }
+                    else
+                    {
+                        request.dynamic = false;
+                        requestedCount = static_cast<unsigned>(index + 1);
+                        draft.xefg.generatedFrames = requestedCount;
+                        draft.xefg.experimentalMFG = requestedCount > 1;
+                    }
                 }
-                DrawSettingsHelp(editPascal ? TR("GTX 10 DLSS-G releases the generated frames in order, followed by the real frame.") : !editANR && !editIntel && !nvidiaReported ? TR("NVIDIA reports its supported multipliers once DLSS-G is running.")
-                                 : editIntel ? TR("x2 is Intel's official mode; x3 to x6 are experimental.")
-                                 : editANR ? TR("Applies after GPU retirement. Save as default keeps the multiplier.")
-                                           : TR("Generated frames per rendered frame, plus one."));
-                ImGui::SameLine();
-                const bool dynamicDisabled = editPascal || editIntel || editANR || !supportsDynamic;
-                ImGui::BeginDisabled(dynamicDisabled);
-                changed |= ImGui::Checkbox(dynamicLabel, &request.dynamic);
-                ImGui::EndDisabled();
-                DrawSettingsHelp(editPascal ? TR("GTX 10 DLSS-G uses a fixed multiplier.") : editIntel || editANR ? TR("NVIDIA only.") : !nvidiaReported ? TR("Available once DLSS-G is running.")
-                                 : !supportsDynamic ? TR("Not supported by this NVIDIA runtime.")
-                                                    : TR("NVIDIA chooses the multiplier to reach the target FPS."));
-                ImGui::SameLine();
-                ImGui::BeginDisabled(dynamicDisabled || !request.dynamic);
-                int target = static_cast<int>(request.dynamicTargetFPS);
-                ImGui::SetNextItemWidth(targetWidth);
-                // Keep intermediate digits while typing 120; Apply validates.
-                const bool targetChanged = ImGui::InputInt("##target", &target, 0, 0, ImGuiInputTextFlags_AutoSelectAll);
-                if (targetChanged) { request.dynamicTargetFPS = static_cast<unsigned>(std::clamp(target, 0, 1000)); }
-                changed |= targetChanged;
-                ImGui::EndDisabled();
-                DrawSettingsHelp(TR("Dynamic multiplier target FPS. 0 follows the display refresh rate; "
-                                    "explicit targets must exceed 60 FPS."));
+                // First click selects Dynamic at display refresh (or saved target); clicking Dynamic
+                // again while already selected opens the inline target FPS input (like NR's Custom style).
+                if (layout.clicked == 5 && wasDynamic && !dynamicDisabled)
+                {
+                    editing = 1;
+                    storage->SetInt(draftId, static_cast<int>(request.dynamicTargetFPS));
+                }
+                if (index != 5 || dynamicDisabled) { editing = 0; }
+                if (editing)
+                {
+                    ImGui::SetCursorScreenPos(layout.lastMin);
+                    ImGui::SetNextItemWidth(layout.lastMax.x - layout.lastMin.x);
+                    if (editing == 1) { ImGui::SetKeyboardFocusHere(); editing = 2; }
+                    int number = storage->GetInt(draftId, 0);
+                    const ImVec4 selectedFill(0.23f, 0.18f, 0.08f, 1.0f);
+                    ImGui::PushStyleColor(ImGuiCol_FrameBg, selectedFill);
+                    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, selectedFill);
+                    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, selectedFill);
+                    ImGui::PushStyleColor(ImGuiCol_Text, kAmber);
+                    ImGui::InputInt("##dynamicTarget", &number, 0, 0, ImGuiInputTextFlags_AutoSelectAll | ImGuiInputTextFlags_CharsDecimal);
+                    ImGui::PopStyleColor(4);
+                    storage->SetInt(draftId, number);
+                    DrawSettingsHelp(TR("Target FPS (0 = display refresh, or > 60). Press Enter or click away to set it."));
+                    if (ImGui::IsItemDeactivated())
+                    {
+                        const auto value = static_cast<unsigned>(std::clamp(number, 0, 1000));
+                        changed |= value != request.dynamicTargetFPS;
+                        request.dynamicTargetFPS = value;
+                        editing = 0;
+                    }
+                }
                 return changed;
             });
 
