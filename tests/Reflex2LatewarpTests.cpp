@@ -117,7 +117,6 @@ namespace
         CHECK(defaults.maxLeadMs == 20);
         CHECK(defaults.thirdPersonLeadMs == 10);
         CHECK(std::abs(defaults.noWarpDistance - 85.0f) < 1e-4f);
-        CHECK(defaults.jitHfmWarp == false);
 
         Settings orig{};
         orig.enabled = true;
@@ -128,7 +127,6 @@ namespace
         orig.useMatrixBuffer = true;
         orig.edgeBlend = true;
         orig.fillEdgesAndHoles = false;
-        orig.jitHfmWarp = true;
         orig.inputDelayMs = 12;
         orig.maxLeadMs = 28;
         orig.thirdPersonLeadMs = 11;
@@ -151,7 +149,6 @@ namespace
         CHECK(loaded.useMatrixBuffer == true);
         CHECK(loaded.edgeBlend == true);
         CHECK(loaded.fillEdgesAndHoles == false);
-        CHECK(loaded.jitHfmWarp == true);
         CHECK(loaded.inputDelayMs == 12);
         CHECK(loaded.maxLeadMs == 28);
         CHECK(loaded.thirdPersonLeadMs == 11);
@@ -1770,208 +1767,6 @@ namespace
         readback->Unmap(0, &noWrite);
         pass.ResetAfterRetirement();
     }
-
-    // Verifies UpdateShaderMatricesForSlot updates TargetToRendered and TargetToNext in the
-    // persistently mapped CB AFTER command list recording and BEFORE GPU execution (JIT HFM path).
-    void TestJitDeferredShaderMatrixUpdate()
-    {
-        ComPtr<IDXGIFactory4> factory;
-        if (FAILED(::CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) { return; }
-        ComPtr<IDXGIAdapter> warpAdapter;
-        if (FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warpAdapter)))) { return; }
-        ComPtr<ID3D12Device> device;
-        if (FAILED(::D3D12CreateDevice(warpAdapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device)))) { return; }
-
-        D3D12_COMMAND_QUEUE_DESC qd{};
-        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        ComPtr<ID3D12CommandQueue> queue;
-        CHECK(SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))));
-        ComPtr<ID3D12CommandAllocator> alloc;
-        CHECK(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))));
-        ComPtr<ID3D12GraphicsCommandList> list;
-        CHECK(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list))));
-        ComPtr<ID3D12Fence> fence;
-        CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
-        HANDLE fenceEvent = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
-
-        constexpr UINT kW = 128, kH = 128;
-        auto createTex = [&](DXGI_FORMAT fmt, ComPtr<ID3D12Resource>& out) {
-            D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
-            D3D12_RESOURCE_DESC rd{};
-            rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            rd.Width = kW;
-            rd.Height = kH;
-            rd.DepthOrArraySize = 1;
-            rd.MipLevels = 1;
-            rd.Format = fmt;
-            rd.SampleDesc.Count = 1;
-            return SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&out)));
-        };
-        auto uploadTex = [&](ID3D12Resource* dst, const void* srcData, UINT bpp, ComPtr<ID3D12Resource>& staging) {
-            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
-            UINT rows{};
-            UINT64 rowBytes{}, totalBytes{};
-            const auto desc = dst->GetDesc();
-            device->GetCopyableFootprints(&desc, 0, 1, 0, &fp, &rows, &rowBytes, &totalBytes);
-            D3D12_HEAP_PROPERTIES up{ D3D12_HEAP_TYPE_UPLOAD };
-            D3D12_RESOURCE_DESC bd{};
-            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            bd.Width = totalBytes;
-            bd.Height = 1;
-            bd.DepthOrArraySize = 1;
-            bd.MipLevels = 1;
-            bd.SampleDesc.Count = 1;
-            bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-            CHECK(SUCCEEDED(device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd,
-                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&staging))));
-            void* mapped = nullptr;
-            D3D12_RANGE r{ 0, 0 };
-            CHECK(SUCCEEDED(staging->Map(0, &r, &mapped)));
-            for (UINT y = 0; y < rows; ++y) {
-                std::memcpy(static_cast<std::uint8_t*>(mapped) + fp.Offset + static_cast<std::size_t>(y) * fp.Footprint.RowPitch,
-                    static_cast<const std::uint8_t*>(srcData) + static_cast<std::size_t>(y) * kW * bpp, kW * bpp);
-            }
-            staging->Unmap(0, nullptr);
-            D3D12_RESOURCE_BARRIER b{};
-            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            b.Transition = { dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST };
-            list->ResourceBarrier(1, &b);
-            D3D12_TEXTURE_COPY_LOCATION dloc{ dst, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
-            D3D12_TEXTURE_COPY_LOCATION sloc{ staging.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, fp };
-            list->CopyTextureRegion(&dloc, 0, 0, 0, &sloc, nullptr);
-            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-            list->ResourceBarrier(1, &b);
-        };
-
-        ComPtr<ID3D12Resource> hudless, depth, donorColor, dest;
-        CHECK(createTex(DXGI_FORMAT_R8G8B8A8_UNORM, hudless));
-        CHECK(createTex(DXGI_FORMAT_R32_FLOAT, depth));
-        CHECK(createTex(DXGI_FORMAT_R8G8B8A8_UNORM, donorColor));
-        CHECK(createTex(DXGI_FORMAT_R8G8B8A8_UNORM, dest));
-
-        std::vector<std::uint8_t> hudPixels(kW * kH * 4, 0);
-        for (UINT y = 0; y < kH; ++y) {
-            for (UINT x = 0; x < kW; ++x) {
-                const std::size_t idx = (static_cast<std::size_t>(y) * kW + x) * 4;
-                hudPixels[idx + 3] = 255;
-                if (x >= 62 && x <= 66) { hudPixels[idx + 0] = 255; }
-            }
-        }
-        std::vector<float> depthPixels(kW * kH, 0.99f);
-        std::vector<std::uint8_t> donorPixels(kW * kH * 4, 0);
-        for (UINT i = 0; i < kW * kH; ++i) {
-            donorPixels[i * 4 + 2] = 255;
-            donorPixels[i * 4 + 3] = 255;
-        }
-        ComPtr<ID3D12Resource> s1, s2, s3;
-        uploadTex(hudless.Get(), hudPixels.data(), 4, s1);
-        uploadTex(depth.Get(), depthPixels.data(), 4, s2);
-        uploadTex(donorColor.Get(), donorPixels.data(), 4, s3);
-
-        const auto cam = MakeTestCamera(false, false);
-        const auto rendered = ReconstructCameraRelativeMatrices(cam);
-        const float yawDeg = 5.0f;
-        const auto jitTarget = BuildRotatedCamera(cam, yawDeg * kDegToRad, 0.0f);
-        sl::Constants donorCam = cam;
-        const float cY = std::cos(-yawDeg * kDegToRad);
-        const float sY = std::sin(-yawDeg * kDegToRad);
-        donorCam.cameraFwd = { -sY, cY, 0.0f };
-        donorCam.cameraRight = { cY, sY, 0.0f };
-
-        // Record command list with 0-degree (identity) target matrices!
-        WarpInputs in{};
-        in.hudless = hudless.Get();
-        in.depth = depth.Get();
-        in.destination = dest.Get();
-        in.depthInverted = false;
-        in.fillEdgesAndHoles = true;
-        in.renderedCamera = cam;
-        in.renderedWorldToView = rendered.worldToView;
-        in.renderedViewToClip = rendered.viewToClip;
-        in.targetWorldToView = rendered.worldToView;
-        in.targetViewToClip = rendered.viewToClip;
-        in.nextRealColor = donorColor.Get();
-        in.nextRealDepth = depth.Get();
-        in.hasNextReal = BuildClipToDonorMatrix(cam, rendered, donorCam, in.targetToNext);
-        CHECK(in.hasNextReal);
-
-        LatewarpPass pass;
-        BackendMode used{};
-        CHECK(pass.Record(device.Get(), list.Get(), 0, BackendMode::BuiltinShader, in, &used) == S_OK);
-        CHECK(used == BackendMode::BuiltinShader);
-
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
-        UINT rows{};
-        UINT64 rowBytes{}, totalBytes{};
-        const auto dstDesc = dest->GetDesc();
-        device->GetCopyableFootprints(&dstDesc, 0, 1, 0, &fp, &rows, &rowBytes, &totalBytes);
-        D3D12_HEAP_PROPERTIES rbHeap{ D3D12_HEAP_TYPE_READBACK };
-        D3D12_RESOURCE_DESC rbDesc{};
-        rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rbDesc.Width = totalBytes;
-        rbDesc.Height = 1;
-        rbDesc.DepthOrArraySize = 1;
-        rbDesc.MipLevels = 1;
-        rbDesc.SampleDesc.Count = 1;
-        rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        ComPtr<ID3D12Resource> readback;
-        CHECK(SUCCEEDED(device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
-            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))));
-        D3D12_RESOURCE_BARRIER toSrc{};
-        toSrc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        toSrc.Transition = { dest.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE };
-        list->ResourceBarrier(1, &toSrc);
-        D3D12_TEXTURE_COPY_LOCATION srcLoc{ dest.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
-        D3D12_TEXTURE_COPY_LOCATION dstLoc{ readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, fp };
-        list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
-        CHECK(SUCCEEDED(list->Close()));
-
-        // AFTER closing the command list and BEFORE ExecuteCommandLists (mirroring JIT fence wakeup):
-        // patch slot 0's shader CB to the 5-degree rotated camera + updated donor matrix!
-        CHECK(pass.UpdateShaderMatricesForSlot(0,
-            jitTarget.worldToView, jitTarget.viewToClip,
-            rendered.worldToView, rendered.viewToClip,
-            &cam, &donorCam, nullptr));
-
-        ID3D12CommandList* lists[] = { list.Get() };
-        queue->ExecuteCommandLists(1, lists);
-        CHECK(SUCCEEDED(queue->Signal(fence.Get(), 1)));
-        if (fence->GetCompletedValue() < 1) {
-            CHECK(SUCCEEDED(fence->SetEventOnCompletion(1, fenceEvent)));
-            ::WaitForSingleObject(fenceEvent, 10000);
-        }
-        ::CloseHandle(fenceEvent);
-
-        const std::uint8_t* mapped = nullptr;
-        D3D12_RANGE readRange{ 0, static_cast<SIZE_T>(totalBytes) };
-        CHECK(SUCCEEDED(readback->Map(0, &readRange, reinterpret_cast<void**>(const_cast<std::uint8_t**>(&mapped)))));
-        const auto pixelAt = [&](UINT x, UINT y) {
-            return mapped + fp.Offset + static_cast<std::size_t>(y) * fp.Footprint.RowPitch + static_cast<std::size_t>(x) * 4;
-        };
-
-        // 1. Red world stripe must have shifted LEFT to the 5-degree JIT target (NOT stayed at x=64).
-        double redCentroidX = 0.0;
-        double redWeight = 0.0;
-        for (UINT x = 0; x < kW; ++x) {
-            const double r = pixelAt(x, 40)[0];
-            redCentroidX += static_cast<double>(x) * r;
-            redWeight += r;
-        }
-        CHECK(redWeight > 200.0);
-        const double expectedShiftPx = 0.5 * kW * std::tan(yawDeg * kDegToRad) * rendered.viewToClip._11;
-        CHECK(std::abs((redCentroidX / redWeight) - (64.0 - expectedShiftPx)) < 1.5);
-
-        // 2. Uncovered right border must be filled with BLUE using the JIT-updated TargetToNext matrix!
-        const auto* rightEdge = pixelAt(125, 40);
-        CHECK(rightEdge[0] < 10 && rightEdge[1] < 10 && rightEdge[2] > 240);
-
-        const D3D12_RANGE noWrite{ 0, 0 };
-        readback->Unmap(0, &noWrite);
-        pass.ResetAfterRetirement();
-    }
 }
 
 int main()
@@ -1992,7 +1787,6 @@ int main()
     TestPacedMouseClock();
     TestBlendedHairMaskAndCacheReuse();
     TestBlendedHairDisocclusionBgCacheFill();
-    TestJitDeferredShaderMatrixUpdate();
 
     if (gFailures) {
         std::fprintf(stderr, "Reflex2LatewarpTests FAILED (%d failures)\n", gFailures);

@@ -131,8 +131,7 @@ namespace TheosRenderPipeline::Reflex2
 
         // Updates the persistently mapped compute-shader constant buffer matrices
         // (TargetToRendered, and optionally TargetToNext / TargetToPrev) for `slot`
-        // right before GPU execution (used by both Built-in shader and post-NGX finish pass
-        // under Just-In-Time HFM GPU fence gating).
+        // right before command-list submission on the native path.
         bool UpdateShaderMatricesForSlot(std::size_t slot,
             const DirectX::XMFLOAT4X4& targetWorldToView,
             const DirectX::XMFLOAT4X4& targetViewToClip,
@@ -141,13 +140,6 @@ namespace TheosRenderPipeline::Reflex2
             const sl::Constants* renderedCamera = nullptr,
             const sl::Constants* nextDonorCamera = nullptr,
             const sl::Constants* prevDonorCamera = nullptr) noexcept;
-
-        bool BgCacheCamera(sl::Constants& outCam) const noexcept
-        {
-            if (!bgCacheValid_) { return false; }
-            outCam = bgCacheCam_;
-            return true;
-        }
 
         // Caller must retire GPU work referencing owned textures/handles before calling.
         void ResetAfterRetirement();

@@ -576,8 +576,6 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                 DrawSettingsHelp(TR("Samples a slightly older mouse report to shrink uncovered screen borders on lower base FPS or wide displays."));
                 if (ImGui::Checkbox(TR("Fill edges & holes from real frames"), &r2.fillEdgesAndHoles)) { r2LiveChanged = true; }
                 DrawSettingsHelp(TR("Reprojects real frames and a rolling unoccluded background cache to fill uncovered screen edges and disocclusion holes behind weapons or the 3rd-person player."));
-                if (ImGui::Checkbox(TR("Just-in-time HFM warp"), &r2.jitHfmWarp)) { r2LiveChanged = true; }
-                DrawSettingsHelp(TR("Experimental (off by default): gates queued RTX 50 Hardware Flip Metering burst frames on a GPU fence. Can add queue stalls on DLSS-G."));
                 if (ImGui::SliderInt(TR("Mask margin"), &r2.maskMarginPx, 0, 8, TR("%d px"))) { r2LiveChanged = true; }
                 DrawSettingsHelp(TR("Expands the held 1st-person weapon and 3rd-person player mask in render pixels (default 3 px) to catch DLSS edges, hair, and weapon glows."));
                 if (ImGui::Checkbox(TR("Smooth uncovered edges"), &r2.edgeBlend)) { r2LiveChanged = true; }

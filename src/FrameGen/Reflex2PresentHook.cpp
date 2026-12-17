@@ -410,14 +410,6 @@ void main(uint3 id : SV_DispatchThreadID)
             ::CloseHandle(fenceEvent_);
             fenceEvent_ = nullptr;
         }
-        if (jitWakeEvent_) {
-            ::CloseHandle(jitWakeEvent_);
-            jitWakeEvent_ = nullptr;
-        }
-        if (jitTimer_) {
-            ::CloseHandle(jitTimer_);
-            jitTimer_ = nullptr;
-        }
     }
 
     void PostFgPresentHook::RetainUnretired(ComPtr<IUnknown> obj)
@@ -476,7 +468,6 @@ void main(uint3 id : SV_DispatchThreadID)
             providerAllowsBurst_.store(true, std::memory_order_release);
             cadence_.Reset();
             pacedClock_.Reset();
-            lastJitReleaseQpc_ = 0;
             totalNativePresents_ = 0;
             qpcBurstLogged_ = 0;
             qpcBurstLine_.clear();
@@ -500,8 +491,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
     HRESULT PostFgPresentHook::EnsureCommandRing(ID3D12Device* device)
     {
-        if (list_ && fence_ && fenceEvent_ && jitGateFence_) {
-            StartJitThreadLocked();
+        if (list_ && fence_ && fenceEvent_) {
             return S_OK;
         }
         for (std::size_t i = 0; i < allocators_.size(); ++i) {
@@ -527,219 +517,7 @@ void main(uint3 id : SV_DispatchThreadID)
             fenceEvent_ = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
             if (!fenceEvent_) { return HRESULT_FROM_WIN32(::GetLastError()); }
         }
-        if (!jitGateFence_) {
-            const HRESULT hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&jitGateFence_));
-            if (FAILED(hr)) { return hr; }
-            jitGateValue_ = 0;
-            lastJitReleaseQpc_ = 0;
-        }
-        if (!jitWakeEvent_) {
-            jitWakeEvent_ = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        }
-        if (!jitTimer_) {
-            jitTimer_ = ::CreateWaitableTimerExW(nullptr, nullptr,
-                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-            if (!jitTimer_) {
-                jitTimer_ = ::CreateWaitableTimerW(nullptr, TRUE, nullptr);
-            }
-        }
-        StartJitThreadLocked();
         return S_OK;
-    }
-
-    void PostFgPresentHook::StartJitThreadLocked()
-    {
-        if (jitThread_.joinable() || !jitGateFence_) { return; }
-        {
-            std::scoped_lock jlock(jitMutex_);
-            jitStop_ = false;
-            jitBusy_ = false;
-            jitWakeFlag_.store(false, std::memory_order_release);
-            if (jitWakeEvent_) { ::ResetEvent(jitWakeEvent_); }
-        }
-        jitThread_ = std::thread(&PostFgPresentHook::JitThreadMain, this);
-    }
-
-    void PostFgPresentHook::ExecuteJitJob(const JitJob& job)
-    {
-        LARGE_INTEGER nowQpc{};
-        ::QueryPerformanceCounter(&nowQpc);
-
-        const auto counts = RawMouseInput::Get().Snapshot();
-        double sampleX = static_cast<double>(counts.totalX);
-        double sampleY = static_cast<double>(counts.totalY);
-        std::int64_t baseTargetQpc = nowQpc.QuadPart;
-        if (job.settings.inputDelayMs > 0 && qpcFreq_ > 0) {
-            baseTargetQpc -= (qpcFreq_ * static_cast<std::int64_t>(job.settings.inputDelayMs)) / 1000;
-        }
-        const int activeLeadMs = job.inFirstPerson ? job.settings.maxLeadMs : job.settings.thirdPersonLeadMs;
-        std::int64_t targetSampleQpcX = (activeLeadMs > 0 && qpcFreq_ > 0 && job.floorQpcX > 0)
-            ? ClampLeadQpc(baseTargetQpc, job.floorQpcX, activeLeadMs, qpcFreq_)
-            : baseTargetQpc;
-        std::int64_t targetSampleQpcY = (activeLeadMs > 0 && qpcFreq_ > 0 && job.floorQpcY > 0)
-            ? ClampLeadQpc(baseTargetQpc, job.floorQpcY, activeLeadMs, qpcFreq_)
-            : baseTargetQpc;
-        if (targetSampleQpcX < nowQpc.QuadPart) {
-            double ignoredY = 0.0;
-            RawMouseInput::Get().SampleAtQpcInterp(targetSampleQpcX, job.floorQpcX, sampleX, ignoredY);
-        }
-        if (targetSampleQpcY < nowQpc.QuadPart) {
-            double ignoredX = 0.0;
-            RawMouseInput::Get().SampleAtQpcInterp(targetSampleQpcY, job.floorQpcY, ignoredX, sampleY);
-        }
-
-        double lateDx = 0.0;
-        double lateDy = 0.0;
-        if (!job.overlayVisible) {
-            double dummy = 0.0;
-            ComputeMouseOnlyFgDelta(sampleX, 0.0, job.prevPolledX, 0, job.prevPolledValidX,
-                job.polledX, 0, job.phase, lateDx, dummy);
-            ComputeMouseOnlyFgDelta(0.0, sampleY, 0, job.prevPolledY, job.prevPolledValidY,
-                0, job.polledY, job.phase, dummy, lateDy);
-        }
-
-        float totalYaw = 0.0f;
-        float totalPitch = 0.0f;
-        if (job.calibration.calibratedX && std::isfinite(lateDx)) {
-            totalYaw = static_cast<float>(lateDx * static_cast<double>(job.calibration.radPerCountX) * static_cast<double>(job.settings.strength));
-        }
-        if (job.calibration.calibratedY && std::isfinite(lateDy)) {
-            totalPitch = static_cast<float>(lateDy * static_cast<double>(job.calibration.radPerCountY) * static_cast<double>(job.settings.strength));
-        }
-        if (!std::isfinite(totalYaw)) { totalYaw = 0.0f; }
-        if (!std::isfinite(totalPitch)) { totalPitch = 0.0f; }
-
-        const float maxRad = std::clamp(job.settings.fgMaxWarpDegrees, 0.5f, 25.0f) * kDegToRad;
-        const float mag = std::hypot(totalYaw, totalPitch);
-        if (mag > maxRad && mag > 1e-6f) {
-            const float scale = maxRad / mag;
-            totalYaw *= scale;
-            totalPitch *= scale;
-        }
-        totalYaw += job.settings.testYawDegrees * kDegToRad;
-        totalPitch += job.settings.testPitchDegrees * kDegToRad;
-
-        const auto targetCam = BuildRotatedCamera(job.renderedConst, totalYaw, totalPitch, job.activeArm);
-        if (targetCam.valid) {
-            if (job.updateMatrixBuffer) {
-                pass_.UpdateMatrixBufferForSlot(job.slot,
-                    targetCam.worldToView, targetCam.viewToClip,
-                    job.renderedWorldToView, job.renderedViewToClip);
-            }
-            if (job.updateShaderCB) {
-                pass_.UpdateShaderMatricesForSlot(job.slot,
-                    targetCam.worldToView, targetCam.viewToClip,
-                    job.renderedWorldToView, job.renderedViewToClip,
-                    &job.renderedConst,
-                    job.hasNextDonor ? &job.nextDonorCam : nullptr,
-                    job.hasPrevDonor ? &job.prevDonorCam : nullptr);
-            }
-            telLastYawDeg_.store(totalYaw * kRadToDeg, std::memory_order_relaxed);
-            telLastPitchDeg_.store(totalPitch * kRadToDeg, std::memory_order_relaxed);
-            telLastLateX_.store(static_cast<std::int64_t>(std::llround(lateDx)), std::memory_order_relaxed);
-            telLastLateY_.store(static_cast<std::int64_t>(std::llround(lateDy)), std::memory_order_relaxed);
-        }
-
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (jitGateFence_) {
-            jitGateFence_->Signal(job.gateValue);
-        }
-    }
-
-    void PostFgPresentHook::JitThreadMain()
-    {
-        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-        for (;;) {
-            JitJob job{};
-            {
-                std::unique_lock jlock(jitMutex_);
-                jitCv_.wait(jlock, [&] { return jitStop_ || !jitQueue_.empty(); });
-                if (jitStop_ && jitQueue_.empty()) {
-                    break;
-                }
-                job = jitQueue_.front();
-                jitQueue_.pop_front();
-                jitBusy_ = true;
-            }
-
-            if (job.releaseQpc > 0 && qpcFreq_ > 0 && !jitWakeFlag_.load(std::memory_order_acquire)) {
-                LARGE_INTEGER now{};
-                ::QueryPerformanceCounter(&now);
-                const std::int64_t spinMarginQpc = (qpcFreq_ * 3) / 10000; // 0.3 ms
-                if (now.QuadPart + spinMarginQpc < job.releaseQpc && jitTimer_ && jitWakeEvent_) {
-                    const std::int64_t sleepQpc = job.releaseQpc - now.QuadPart - spinMarginQpc;
-                    const std::int64_t hundredNs = (sleepQpc * 10000000LL) / qpcFreq_;
-                    if (hundredNs > 0) {
-                        LARGE_INTEGER dueTime{};
-                        dueTime.QuadPart = -hundredNs;
-                        if (::SetWaitableTimer(jitTimer_, &dueTime, 0, nullptr, nullptr, FALSE)) {
-                            HANDLE handles[2] = { jitWakeEvent_, jitTimer_ };
-                            ::WaitForMultipleObjects(2, handles, FALSE, 30);
-                        }
-                    }
-                }
-                while (!jitWakeFlag_.load(std::memory_order_acquire)) {
-                    ::QueryPerformanceCounter(&now);
-                    if (now.QuadPart >= job.releaseQpc) { break; }
-                    ::YieldProcessor();
-                }
-            }
-
-            ExecuteJitJob(job);
-
-            {
-                std::scoped_lock jlock(jitMutex_);
-                jitBusy_ = false;
-            }
-            jitCv_.notify_all();
-        }
-    }
-
-    void PostFgPresentHook::FlushPendingJitGates()
-    {
-        std::deque<JitJob> remaining;
-        {
-            std::unique_lock jlock(jitMutex_);
-            remaining.swap(jitQueue_);
-            if (jitBusy_) {
-                jitWakeFlag_.store(true, std::memory_order_release);
-                if (jitWakeEvent_) { ::SetEvent(jitWakeEvent_); }
-                jitCv_.wait(jlock, [&] { return !jitBusy_; });
-                jitWakeFlag_.store(false, std::memory_order_release);
-                if (jitWakeEvent_) { ::ResetEvent(jitWakeEvent_); }
-            }
-        }
-        for (const auto& job : remaining) {
-            ExecuteJitJob(job);
-        }
-        if (jitGateFence_ && jitGateValue_ > 0) {
-            const UINT64 done = jitGateFence_->GetCompletedValue();
-            if (done != UINT64_MAX && done < jitGateValue_) {
-                jitGateFence_->Signal(jitGateValue_);
-            }
-        }
-        lastJitReleaseQpc_ = 0;
-    }
-
-    void PostFgPresentHook::StopJitThread()
-    {
-        FlushPendingJitGates();
-        {
-            std::scoped_lock jlock(jitMutex_);
-            jitStop_ = true;
-            jitWakeFlag_.store(true, std::memory_order_release);
-            if (jitWakeEvent_) { ::SetEvent(jitWakeEvent_); }
-        }
-        jitCv_.notify_all();
-        if (jitThread_.joinable()) {
-            jitThread_.join();
-        }
-        {
-            std::scoped_lock jlock(jitMutex_);
-            jitStop_ = false;
-            jitWakeFlag_.store(false, std::memory_order_release);
-            if (jitWakeEvent_) { ::ResetEvent(jitWakeEvent_); }
-        }
     }
 
     HRESULT PostFgPresentHook::EnsureBackbufferTargets(ID3D12Device* device, UINT width, UINT height, DXGI_FORMAT format)
@@ -749,7 +527,6 @@ void main(uint3 id : SV_DispatchThreadID)
         if (backbufferCopy_ && cleanHudless_ && copyWidth_ == width && copyHeight_ == height && copyFormat_ == typed) {
             return S_OK;
         }
-        FlushPendingJitGates();
         if (!WaitForFenceValue(fenceValue_)) {
             RetainUnretired(backbufferCopy_);
             RetainUnretired(cleanHudless_);
@@ -1133,7 +910,6 @@ void main(uint3 id : SV_DispatchThreadID)
             flipInBatch_ = 0;
             for (auto& s : snapshots_) { s.valid = false; }
         }
-        FlushPendingJitGates();
         pacedClock_.Reset();
         return WaitForFenceValue(fenceValue_);
     }
@@ -1161,7 +937,6 @@ void main(uint3 id : SV_DispatchThreadID)
             }
         }
         std::scoped_lock glock(gpuMutex_);
-        StopJitThread();
         const bool retired = WaitForFenceValue(fenceValue_);
         {
             std::scoped_lock flock(fifoMutex_);
@@ -1199,7 +974,6 @@ void main(uint3 id : SV_DispatchThreadID)
             RetainUnretired(cleanHudless_);
             RetainUnretired(list_);
             RetainUnretired(fence_);
-            RetainUnretired(jitGateFence_);
             RetainUnretired(queue_);
             RetainUnretired(cleanPso_);
             RetainUnretired(cleanRoot_);
@@ -1226,9 +1000,6 @@ void main(uint3 id : SV_DispatchThreadID)
         for (auto& a : allocators_) { a.Reset(); }
         fence_.Reset();
         fenceValue_ = 0;
-        jitGateFence_.Reset();
-        jitGateValue_ = 0;
-        lastJitReleaseQpc_ = 0;
         pacedClock_.Reset();
         slotFenceValues_.fill(0);
         queue_.Reset();
@@ -1341,11 +1112,6 @@ void main(uint3 id : SV_DispatchThreadID)
             dtMs = cadenceRes.dtMs;
             burstStart = cadenceRes.burstStart;
             inBurstMode = cadenceRes.inBurstMode;
-        }
-        if (burstStart || !inBurstMode) {
-            // Release any pending JIT gate from an earlier burst immediately if FPS sped up
-            // or the provider switched to paced flips so queue_ never waits on a stale timer.
-            FlushPendingJitGates();
         }
 
         // Short lock on fifoMutex_ ONLY to select & pin the active + previous GPU-completed snapshots.
@@ -1515,10 +1281,10 @@ void main(uint3 id : SV_DispatchThreadID)
         if (settings.inputDelayMs > 0 && qpcFreq_ > 0) {
             totalBackQpc += (qpcFreq_ * static_cast<std::int64_t>(settings.inputDelayMs)) / 1000;
         }
-        // On RTX 50 DLSS-G HFM bursts (when JIT is off), anchor k=0..N-1 to lastBurstStartQpc
-        // with exact smoothedBurst / mult spacing so motion stays uniform across burst boundaries.
+        // On RTX 50 DLSS-G HFM bursts, anchor k=0..N-1 to lastBurstStartQpc with exact
+        // smoothedBurst / mult spacing so motion stays uniform across burst boundaries.
         std::int64_t targetSampleQpc = baseSampleQpc - totalBackQpc;
-        if (!settings.jitHfmWarp && inBurstMode && !tag && cadence_.smoothedBurstQpc > 0 &&
+        if (inBurstMode && !tag && cadence_.smoothedBurstQpc > 0 &&
             cadence_.lastBurstStartQpc > 0) {
             const std::int64_t burstAnchor = (std::min)(cadence_.lastBurstStartQpc, nowQpc.QuadPart);
             const std::int64_t staggerBack = isGenerated
@@ -1573,48 +1339,18 @@ void main(uint3 id : SV_DispatchThreadID)
         totalYaw += settings.testYawDegrees * kDegToRad;
         totalPitch += settings.testPitchDegrees * kDegToRad;
 
-        // Just-In-Time HFM GPU fence gating: on RTX 50 HFM bursts (inBurstMode == true, k >= 1),
-        // queue a GPU fence Wait before our Latewarp command list so Present1 returns in < 1 ms
-        // (keeping HFM active) while our high-res timer updates warp matrices with fresh mouse
-        // ~1.5 ms before this frame's actual display scanout.
-        std::int64_t jitReleaseQpc = 0;
-        bool useJitGate = false;
-        if (settings.jitHfmWarp && inBurstMode && !tag && k > 0 &&
-            cadence_.smoothedBurstQpc > 0 && qpcFreq_ > 0) {
-            const std::int64_t scanoutOffsetQpc =
-                (cadence_.smoothedBurstQpc * static_cast<std::int64_t>(k)) / static_cast<std::int64_t>(mult);
-            const std::int64_t leadMarginQpc = (qpcFreq_ * 15) / 10000; // 1.5 ms before HFM scanout
-            const std::int64_t minDelayQpc = (qpcFreq_ * 5) / 10000;    // 0.5 ms minimum worthwhile hold
-            const std::int64_t maxHoldQpc = (qpcFreq_ * 22) / 1000;     // 22 ms safety cap
-            const std::int64_t minGapQpc = (qpcFreq_ * 1) / 1000;       // 1.0 ms monotonic spacing
-            std::int64_t targetRelease = cadence_.lastBurstStartQpc + scanoutOffsetQpc - leadMarginQpc;
-            if (lastJitReleaseQpc_ > 0 && targetRelease < lastJitReleaseQpc_ + minGapQpc) {
-                targetRelease = lastJitReleaseQpc_ + minGapQpc;
-            }
-            targetRelease = (std::min)(targetRelease, nowQpc.QuadPart + maxHoldQpc);
-            const bool mouseRecentlyActive = !snap.params.overlayVisible &&
-                (cal.calibratedX || cal.calibratedY) &&
-                counts.lastPacketQpc > 0 &&
-                ((nowQpc.QuadPart - counts.lastPacketQpc) * 1000 <= qpcFreq_ * 150);
-            if (targetRelease > nowQpc.QuadPart + minDelayQpc &&
-                (mouseRecentlyActive || std::abs(totalYaw) >= 0.0002f || std::abs(totalPitch) >= 0.0002f)) {
-                jitReleaseQpc = targetRelease;
-                useJitGate = true;
-            }
-        }
-
-        // Compact per-Present QPC spacing trace (16 consecutive flips once active, and periodically)
-        // to verify burst alignment, guide freshness, JIT gating, and mouse deltas.
+        // Compact per-Present QPC spacing trace (debug-level) to verify burst alignment,
+        // guide freshness, and mouse deltas.
         if ((flipNum <= 32 || (flipNum % 2400) < 16) && qpcBurstLogged_ < 16) {
             const double pktAgeMs = (counts.lastPacketQpc > 0 && qpcFreq_ > 0)
                 ? (static_cast<double>(nowQpc.QuadPart - counts.lastPacketQpc) * 1000.0 / static_cast<double>(qpcFreq_))
                 : -1.0;
             if (!qpcBurstLine_.empty()) { qpcBurstLine_ += " | "; }
-            qpcBurstLine_ += std::format("dt={:.2f}ms k={}/{} b={} j={} g={:.1f}ms d=({:+.0f},{:+.0f}) deg=({:+.2f},{:+.2f}) age={:.1f}ms",
-                dtMs, k, mult, inBurstMode ? 1 : 0, useJitGate ? 1 : 0, guideAgeMs, lateDx, lateDy, totalYaw * kRadToDeg, totalPitch * kRadToDeg, pktAgeMs);
+            qpcBurstLine_ += std::format("dt={:.2f}ms k={}/{} b={} g={:.1f}ms d=({:+.0f},{:+.0f}) deg=({:+.2f},{:+.2f}) age={:.1f}ms",
+                dtMs, k, mult, inBurstMode ? 1 : 0, guideAgeMs, lateDx, lateDy, totalYaw * kRadToDeg, totalPitch * kRadToDeg, pktAgeMs);
             ++qpcBurstLogged_;
             if (qpcBurstLogged_ == 16) {
-                logger::info("[Reflex2 QPC] {}", qpcBurstLine_);
+                logger::debug("[Reflex2 QPC] {}", qpcBurstLine_);
                 qpcBurstLine_.clear();
             }
         } else if (flipNum > 32 && (flipNum % 2400) == 16) {
@@ -1623,7 +1359,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
         // Zero-angle fast bypass: when no mouse warp is needed (standing still, strafing,
         // controller rotation, or calibration not yet confident), leave FG untouched.
-        if (!useJitGate && std::abs(totalYaw) < 0.0002f && std::abs(totalPitch) < 0.0002f) {
+        if (std::abs(totalYaw) < 0.0002f && std::abs(totalPitch) < 0.0002f) {
             telLastYawDeg_.store(0.0f, std::memory_order_relaxed);
             telLastPitchDeg_.store(0.0f, std::memory_order_relaxed);
             telLastLateX_.store(static_cast<std::int64_t>(std::llround(lateDx)), std::memory_order_relaxed);
@@ -1673,12 +1409,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
         const std::size_t slot = slotCursor_ % kCommandRingSlots;
         if (slotFenceValues_[slot] != 0) {
-            UINT64 completed = fence_->GetCompletedValue();
-            if (completed != UINT64_MAX && completed < slotFenceValues_[slot] &&
-                jitGateFence_ && jitGateValue_ > 0 && jitGateFence_->GetCompletedValue() < jitGateValue_) {
-                FlushPendingJitGates();
-                completed = fence_->GetCompletedValue();
-            }
+            const UINT64 completed = fence_->GetCompletedValue();
             if (completed == UINT64_MAX || completed < slotFenceValues_[slot]) {
                 telSkipped_.fetch_add(1, std::memory_order_relaxed);
                 telSkipSlotBusy_.fetch_add(1, std::memory_order_relaxed);
@@ -1737,9 +1468,7 @@ void main(uint3 id : SV_DispatchThreadID)
         inputs.edgeBlend = settings.edgeBlend;
         inputs.fillEdgesAndHoles = settings.fillEdgesAndHoles;
         inputs.debugView = settings.debugView;
-        // Use GPU MatrixBuffer whenever JIT HFM gating will update the warp matrices right
-        // before scanout; otherwise pointer matrices give zero overhead on immediate warps.
-        inputs.useMatrixBuffer = useJitGate;
+        inputs.useMatrixBuffer = settings.useMatrixBuffer;
         inputs.snapshotSeq = snap.seq;
         inputs.noWarpDistance = snap.params.inFirstPerson ? settings.noWarpDistance : 0.0f;
         inputs.maskMarginPx = settings.maskMarginPx;
@@ -1829,25 +1558,11 @@ void main(uint3 id : SV_DispatchThreadID)
             return;
         }
 
-        bool queuedJit = false;
-        UINT64 gateVal = 0;
-        if (useJitGate && jitGateFence_ && jitThread_.joinable()) {
-            gateVal = ++jitGateValue_;
-            if (SUCCEEDED(queue_->Wait(jitGateFence_.Get(), gateVal))) {
-                queuedJit = true;
-            } else {
-                --jitGateValue_;
-            }
-        }
-
         ID3D12CommandList* lists[] = { list_.Get() };
         queue_->ExecuteCommandLists(1, lists);
         const UINT64 signalVal = ++fenceValue_;
         const HRESULT sigHr = queue_->Signal(fence_.Get(), signalVal);
         if (FAILED(sigHr)) {
-            if (queuedJit && jitGateFence_) {
-                jitGateFence_->Signal(gateVal);
-            }
             // Never reuse this allocator or free referenced textures after a failed signal.
             retirementFault_.store(true, std::memory_order_release);
             warpArmed_.store(false, std::memory_order_release);
@@ -1860,50 +1575,6 @@ void main(uint3 id : SV_DispatchThreadID)
         snap.lastReadFenceValue.store(signalVal, std::memory_order_release);
         if (usedPrevDonor && prevDonorSlot >= 0) {
             snapshots_[static_cast<std::size_t>(prevDonorSlot)].lastReadFenceValue.store(signalVal, std::memory_order_release);
-        }
-        if (queuedJit) {
-            JitJob job{};
-            job.slot = slot;
-            job.gateValue = gateVal;
-            job.releaseQpc = jitReleaseQpc;
-            job.updateMatrixBuffer = (usedBackend == BackendMode::NvidiaLatewarp);
-            job.updateShaderCB = true;
-            job.isGenerated = isGenerated;
-            job.inFirstPerson = snap.params.inFirstPerson;
-            job.overlayVisible = snap.params.overlayVisible;
-            job.phase = phase;
-            job.settings = settings;
-            job.calibration = cal;
-            job.prevPolledX = snap.params.prevPolledX;
-            job.prevPolledY = snap.params.prevPolledY;
-            job.prevPolledValidX = snap.params.prevPolledValidX;
-            job.prevPolledValidY = snap.params.prevPolledValidY;
-            job.polledX = snap.params.polledX;
-            job.polledY = snap.params.polledY;
-            job.floorQpcX = floorQpcX;
-            job.floorQpcY = floorQpcY;
-            job.renderedConst = renderedConst;
-            job.activeArm = activeArm;
-            job.renderedWorldToView = renderedCam.worldToView;
-            job.renderedViewToClip = renderedCam.viewToClip;
-            sl::Constants bgCam{};
-            if (inputs.hasBgSource && pass_.BgCacheCamera(bgCam)) {
-                job.nextDonorCam = bgCam;
-                job.hasNextDonor = true;
-            } else if (inputs.hasNextReal) {
-                job.nextDonorCam = snap.params.curCamera;
-                job.hasNextDonor = true;
-            }
-            if (usedPrevDonor && prevDonorSlot >= 0) {
-                job.prevDonorCam = snapshots_[static_cast<std::size_t>(prevDonorSlot)].params.curCamera;
-                job.hasPrevDonor = true;
-            }
-            lastJitReleaseQpc_ = jitReleaseQpc;
-            {
-                std::scoped_lock jlock(jitMutex_);
-                jitQueue_.push_back(job);
-            }
-            jitCv_.notify_one();
         }
 
         telActiveLast_.store(true, std::memory_order_release);

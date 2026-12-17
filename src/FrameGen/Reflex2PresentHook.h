@@ -12,13 +12,11 @@
 
 #include <array>
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace TheosRenderPipeline::Reflex2
@@ -411,46 +409,9 @@ namespace TheosRenderPipeline::Reflex2
             ID3D12Resource* depth, ID3D12Resource* ui, ID3D12Resource* clean, ID3D12Resource* objects);
         bool WaitForFenceValue(UINT64 target);
         void RetainUnretired(Microsoft::WRL::ComPtr<IUnknown> obj);
-        void StartJitThreadLocked();
-        void FlushPendingJitGates();
-        void StopJitThread();
 
         static constexpr std::size_t kCommandRingSlots = LatewarpPass::kWarpSlots; // 8 slots
         static constexpr std::size_t kSnapshotSlots = 8;
-
-        struct JitJob
-        {
-            std::size_t slot{};
-            UINT64 gateValue{};
-            std::int64_t releaseQpc{};
-            bool updateMatrixBuffer{ false };
-            bool updateShaderCB{ false };
-            bool hasNextDonor{ false };
-            bool hasPrevDonor{ false };
-            bool isGenerated{ false };
-            bool inFirstPerson{ true };
-            bool overlayVisible{ false };
-            float phase{ 1.0f };
-            Settings settings{};
-            SensitivityCalibrator::Snapshot calibration{};
-            std::int64_t prevPolledX{};
-            std::int64_t prevPolledY{};
-            bool prevPolledValidX{};
-            bool prevPolledValidY{};
-            std::int64_t polledX{};
-            std::int64_t polledY{};
-            std::int64_t floorQpcX{};
-            std::int64_t floorQpcY{};
-            sl::Constants renderedConst{};
-            OrbitArm activeArm{};
-            DirectX::XMFLOAT4X4 renderedWorldToView{};
-            DirectX::XMFLOAT4X4 renderedViewToClip{};
-            sl::Constants nextDonorCam{};
-            sl::Constants prevDonorCam{};
-        };
-
-        void ExecuteJitJob(const JitJob& job);
-        void JitThreadMain();
 
         struct SnapshotSlot
         {
@@ -549,23 +510,6 @@ namespace TheosRenderPipeline::Reflex2
         std::uint64_t totalNativePresents_{ 0 };
         std::uint32_t qpcBurstLogged_{ 0 };
         std::string qpcBurstLine_;
-
-        // Just-In-Time HFM GPU fence gate: delays GPU execution of burst frames k>=1 until
-        // ~1.5 ms before their HFM scanout target, updating their warp matrices with live
-        // 1000 Hz mouse input right before signaling jitGateFence_.
-        // Locking invariant: jitThread_ NEVER acquires gpuMutex_ or fifoMutex_.
-        Microsoft::WRL::ComPtr<ID3D12Fence> jitGateFence_;
-        UINT64 jitGateValue_{ 0 };
-        std::int64_t lastJitReleaseQpc_{ 0 };
-        std::mutex jitMutex_;
-        std::condition_variable jitCv_;
-        std::deque<JitJob> jitQueue_;
-        bool jitBusy_{ false };
-        bool jitStop_{ false };
-        std::atomic<bool> jitWakeFlag_{ false };
-        HANDLE jitWakeEvent_{ nullptr };
-        HANDLE jitTimer_{ nullptr };
-        std::thread jitThread_;
 
         // Process-retained objects if a fence wait ever times out (never free GPU-referenced memory).
         std::vector<Microsoft::WRL::ComPtr<IUnknown>> retainedOnFault_;

@@ -39,9 +39,6 @@ namespace TheosRenderPipeline::Reflex2
         bool useMatrixBuffer{ false };
         bool edgeBlend{ false };
         bool fillEdgesAndHoles{ true };
-        // Experimental (off by default): holds burst-submitted RTX 50 HFM frames (k >= 1)
-        // behind a GPU fence until before scanout. Can stall DLSS-G's shared Direct queue.
-        bool jitHfmWarp{ false };
         int inputDelayMs{ 0 };
         // Maximum mouse lead time taken back per frame (ms; 0 = unlimited).
         int maxLeadMs{ 20 };
@@ -96,7 +93,6 @@ namespace TheosRenderPipeline::Reflex2
         s.useMatrixBuffer = ini.GetBoolValue(section, "UseMatrixBuffer", false);
         s.edgeBlend = ini.GetBoolValue(section, "EdgeBlend", false);
         s.fillEdgesAndHoles = ini.GetBoolValue(section, "FillEdgesAndHoles", true);
-        s.jitHfmWarp = ini.GetBoolValue(section, "JitHfmWarp", false);
         s.inputDelayMs = static_cast<int>(ini.GetLongValue(section, "InputDelayMs", 0));
         s.maxLeadMs = static_cast<int>(ini.GetLongValue(section, "MaxLeadMs", 20));
         s.thirdPersonLeadMs = static_cast<int>(ini.GetLongValue(section, "ThirdPersonLeadMs", 10));
@@ -125,7 +121,6 @@ namespace TheosRenderPipeline::Reflex2
         ini.SetBoolValue(section, "UseMatrixBuffer", value.useMatrixBuffer);
         ini.SetBoolValue(section, "EdgeBlend", value.edgeBlend);
         ini.SetBoolValue(section, "FillEdgesAndHoles", value.fillEdgesAndHoles);
-        ini.SetBoolValue(section, "JitHfmWarp", value.jitHfmWarp);
         ini.SetLongValue(section, "InputDelayMs", value.inputDelayMs);
         ini.SetLongValue(section, "MaxLeadMs", value.maxLeadMs);
         ini.SetLongValue(section, "ThirdPersonLeadMs", value.thirdPersonLeadMs);
