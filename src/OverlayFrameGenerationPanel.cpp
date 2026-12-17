@@ -175,23 +175,59 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
             namespace R2 = TheosRenderPipeline::Reflex2;
             auto& r2 = settingsDraft.sourceDLSSG.reflex2;
             const auto& st = view.reflex2;
-            if (ImGui::SliderFloat(TR("Warp strength"), &r2.strength, 0.0f, 2.0f, "%.2f")) { r2LiveChanged = true; }
-            DrawSettingsHelp(TR("Scales the late mouse reprojection angle. 1.00 matches 1:1 mouse movement."));
-            if (ImGui::SliderFloat(TR("Native max angle"), &r2.maxWarpDegrees, 1.0f, 25.0f, TR("%.1f deg"))) { r2LiveChanged = true; }
-            if (ImGui::SliderFloat(TR("FG max angle"), &r2.fgMaxWarpDegrees, 0.5f, 25.0f, TR("%.1f deg"))) { r2LiveChanged = true; }
-            if (ImGui::SliderInt(TR("Mask margin"), &r2.maskMarginPx, 0, 8, TR("%d px"))) { r2LiveChanged = true; }
-            DrawSettingsHelp(TR("Expands the held 1st-person weapon and 3rd-person player mask in render pixels (default 3 px) to catch DLSS edges, hair, and weapon glows."));
-            if (ImGui::SliderInt(TR("Input delay"), &r2.inputDelayMs, 0, 40, TR("%d ms"))) { r2LiveChanged = true; }
-            DrawSettingsHelp(TR("Samples a slightly older mouse report to shrink uncovered screen borders on lower base FPS or wide displays."));
-            if (ImGui::Checkbox(TR("Fill edges & holes from real frames"), &r2.fillEdgesAndHoles)) { r2LiveChanged = true; }
+            const float labLabel = LabelWidth({TR("Warp strength"), TR("Native max angle"), TR("Test yaw / pitch"), TR("Mask / delay")});
+            if (BeginSettingRows("fgReflex2Lab", labLabel))
+            {
+                SettingRow(TR("Warp strength"), nullptr, false, false, [&] {
+                    const bool changed = ImGui::SliderFloat("##r2LabStr", &r2.strength, 0.0f, 2.0f, "%.2f");
+                    DrawSettingsHelp(TR("Scales the late mouse reprojection angle. 1.00 matches 1:1 mouse movement."));
+                    r2LiveChanged |= changed;
+                    return changed;
+                });
+                SettingRow(TR("Native max angle"), nullptr, false, false, [&] {
+                    const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+                    ImGui::SetNextItemWidth(half);
+                    bool changed = ImGui::SliderFloat("##r2LabNativeAng", &r2.maxWarpDegrees, 1.0f, 25.0f, TR("%.1f deg"));
+                    DrawSettingsHelp(TR("Native (FG off) max warp angle per flip."));
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+                    changed |= ImGui::SliderFloat("##r2LabFgAng", &r2.fgMaxWarpDegrees, 0.5f, 25.0f, TR("FG %.1f deg"));
+                    DrawSettingsHelp(TR("Frame-generation max warp angle per flip."));
+                    r2LiveChanged |= changed;
+                    return changed;
+                });
+                SettingRow(TR("Mask / delay"), nullptr, false, false, [&] {
+                    const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+                    ImGui::SetNextItemWidth(half);
+                    bool changed = ImGui::SliderInt("##r2LabMargin", &r2.maskMarginPx, 0, 8, TR("%d px margin"));
+                    DrawSettingsHelp(TR("Expands the held 1st-person weapon and 3rd-person player mask in render pixels (default 3 px) to catch DLSS edges, hair, and weapon glows."));
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+                    changed |= ImGui::SliderInt("##r2LabDelay", &r2.inputDelayMs, 0, 40, TR("%d ms delay"));
+                    DrawSettingsHelp(TR("Samples a slightly older mouse report to shrink uncovered screen borders on lower base FPS or wide displays."));
+                    r2LiveChanged |= changed;
+                    return changed;
+                });
+                SettingRow(TR("Test yaw / pitch"), nullptr, false, false, [&] {
+                    const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+                    ImGui::SetNextItemWidth(half);
+                    bool changed = ImGui::SliderFloat("##r2LabYaw", &reflex2TestYaw_, -10.0f, 10.0f, TR("Y %+.2f deg"));
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+                    changed |= ImGui::SliderFloat("##r2LabPitch", &reflex2TestPitch_, -10.0f, 10.0f, TR("P %+.2f deg"));
+                    r2LiveChanged |= changed;
+                    return changed;
+                });
+                ImGui::EndTable();
+            }
+            Flow labFlags;
+            if (labFlags.Checkbox(TR("Edge & hole fill"), &r2.fillEdgesAndHoles)) { r2LiveChanged = true; }
             DrawSettingsHelp(TR("Reprojects real frames and a rolling unoccluded background cache to fill uncovered screen edges and disocclusion holes behind weapons or the 3rd-person player."));
-            if (ImGui::Checkbox(TR("Smooth uncovered edges"), &r2.edgeBlend)) { r2LiveChanged = true; }
+            if (labFlags.Checkbox(TR("Smooth edges"), &r2.edgeBlend)) { r2LiveChanged = true; }
             DrawSettingsHelp(TR("Applies a directional motion blur along newly uncovered screen borders when neither real donor frame covers them."));
-            if (ImGui::Checkbox(TR("Use GPU MatrixBuffer"), &r2.useMatrixBuffer)) { r2LiveChanged = true; }
+            if (labFlags.Checkbox(TR("MatrixBuffer"), &r2.useMatrixBuffer)) { r2LiveChanged = true; }
             DrawSettingsHelp(TR("Uploads warp matrices via a GPU buffer instead of pointer matrices (NVIDIA backend). Off uses NVIDIA's lower-noise gather kernel for small turns."));
-            if (ImGui::SliderFloat(TR("Test yaw offset (session)"), &reflex2TestYaw_, -10.0f, 10.0f, TR("%.2f deg"))) { r2LiveChanged = true; }
-            if (ImGui::SliderFloat(TR("Test pitch offset (session)"), &reflex2TestPitch_, -10.0f, 10.0f, TR("%.2f deg"))) { r2LiveChanged = true; }
-            if (ImGui::Checkbox(TR("Debug overlay tint (session)"), &reflex2DebugView_)) { r2LiveChanged = true; }
+            if (labFlags.Checkbox(TR("Debug tint"), &reflex2DebugView_)) { r2LiveChanged = true; }
             DrawSettingsHelp(TR("Tints warped frames: green = held mask, blue = next real frame fill, cyan = previous real frame fill, orange = unfilled edge, magenta = HUD."));
             if (ImGui::SmallButton(TR("Reset test")))
             {
@@ -228,6 +264,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                 st.calibratedY ? TR("locked") : TR("learning"),
                 st.degPerCountY, st.r2Y, st.lagY, st.samplesY);
         }
+        ImGui::Separator();
         DrawStageMeasurements(view, SettingsPage::FrameGeneration);
         NextSettingsColumn(tabCardHeight);
 
@@ -237,7 +274,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
         auto& draft = settingsDraft.sourceDLSSG;
         auto& request = draft.generation;
         const auto& style = ImGui::GetStyle();
-        const float label = LabelWidth({TR("Frame generation"), TR("Frame limit"), TR("Scene change"), TR("Flip metering"), TR("3rd-person lead")});
+        const float label = LabelWidth({TR("Frame generation"), TR("Frame limit"), TR("Weapon mask"), TR("Scene change"), TR("Flip metering")});
         // Stepped aside for Smooth Motion: the red notice above already says why and how to undo it.
         if (!sourceDLSSGActive && !view.steppedAside)
         {
@@ -323,7 +360,8 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
             SettingRow(TR("Multiplier"), nullptr, false, false, [&] {
                 const char* dynamicLabel = TR("Dynamic");
                 const float dynamicWidth = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize(dynamicLabel).x;
-                ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - dynamicWidth - style.ItemSpacing.x);
+                const float targetWidth = Px(52.0f);
+                ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - dynamicWidth - targetWidth - style.ItemSpacing.x * 2);
                 int index = static_cast<int>(std::clamp(requestedCount, 1u, listedMaximum)) - 1;
                 auto s2 = option(1), s3 = option(2), s4 = option(3), s5 = option(4), s6 = option(5);
                 s2.label = "x2"; s3.label = "x3"; s4.label = "x4"; s5.label = "x5"; s6.label = "x6";
@@ -339,43 +377,28 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                                  : editANR ? TR("Applies after GPU retirement. Save as default keeps the multiplier.")
                                            : TR("Generated frames per rendered frame, plus one."));
                 ImGui::SameLine();
-                ImGui::BeginDisabled(editIntel || editANR || !supportsDynamic);
+                const bool dynamicDisabled = editPascal || editIntel || editANR || !supportsDynamic;
+                ImGui::BeginDisabled(dynamicDisabled);
                 changed |= ImGui::Checkbox(dynamicLabel, &request.dynamic);
                 ImGui::EndDisabled();
                 DrawSettingsHelp(editPascal ? TR("GTX 10 DLSS-G uses a fixed multiplier.") : editIntel || editANR ? TR("NVIDIA only.") : !nvidiaReported ? TR("Available once DLSS-G is running.")
                                  : !supportsDynamic ? TR("Not supported by this NVIDIA runtime.")
                                                     : TR("NVIDIA chooses the multiplier to reach the target FPS."));
-                return changed;
-            });
-            SettingRow(TR("Target FPS"), nullptr, false, editPascal || editIntel || editANR || !request.dynamic, [&] {
-                int target = static_cast<int>(request.dynamicTargetFPS);
-                ImGui::SetNextItemWidth(Px(64.0f));
-                // Keep intermediate digits while typing 120; Apply validates.
-                const bool changed = ImGui::InputInt("##target", &target, 0, 0, ImGuiInputTextFlags_AutoSelectAll);
-                if (changed) { request.dynamicTargetFPS = static_cast<unsigned>(std::clamp(target, 0, 1000)); }
-                DrawSettingsHelp(TR("Dynamic multiplier target. 0 follows the display refresh rate; "
-                                    "explicit targets must exceed 60 FPS."));
                 ImGui::SameLine();
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("%s", request.dynamicTargetFPS ? "FPS" : TR("display refresh"));
+                ImGui::BeginDisabled(dynamicDisabled || !request.dynamic);
+                int target = static_cast<int>(request.dynamicTargetFPS);
+                ImGui::SetNextItemWidth(targetWidth);
+                // Keep intermediate digits while typing 120; Apply validates.
+                const bool targetChanged = ImGui::InputInt("##target", &target, 0, 0, ImGuiInputTextFlags_AutoSelectAll);
+                if (targetChanged) { request.dynamicTargetFPS = static_cast<unsigned>(std::clamp(target, 0, 1000)); }
+                changed |= targetChanged;
+                ImGui::EndDisabled();
+                DrawSettingsHelp(TR("Dynamic multiplier target FPS. 0 follows the display refresh rate; "
+                                    "explicit targets must exceed 60 FPS."));
                 return changed;
             });
 
-            // HUD handling: XeFG uses A or B; Lite (C) is NVIDIA's.
-            SettingRow(TR("HUD"), nullptr, false, editPascal || editANR, [&] {
-                if (editPascal) { ImGui::TextDisabled("%s", TR("Current UI on real and generated frames")); return false; }
-                auto& preset = draft.preset;
-                int index = preset == SD::DlssgPreset::C ? 2 : preset == SD::DlssgPreset::B ? 1 : 0;
-                const bool changed = Segmented("hud", index, {
-                    {TR("Interpolate"), true, TR("Preset A: the HUD is interpolated with the scene.")},
-                    {TR("Recompose"), true, TR("Preset B: the scene and HUD are generated separately for less HUD "
-                                           "ghosting in motion, at a small GPU and VRAM cost.")},
-                    {TR("Lite"), !editIntel && !editANR, editIntel ? TR("NVIDIA only; on XeFG it runs as Interpolate.")
-                                                   : TR("Preset C: NVIDIA's lighter Lite blending (DLSS-G 310.9.16 "
-                                                        "or newer), without UI recomposition.")}});
-                if (changed) { preset = index == 2 ? SD::DlssgPreset::C : index == 1 ? SD::DlssgPreset::B : SD::DlssgPreset::A; }
-                return changed;
-            });
+            // HUD handling + world-attached floating icons on one row: XeFG uses A or B; Lite (C) is NVIDIA's.
             {
                 const bool recomposeActive = editANR || editPascal || SD::UsesUIRecomposition(draft.preset);
                 const char* worldIconsReason = view.communityShaders
@@ -383,18 +406,43 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                     : !recomposeActive
                     ? TR("Only used with HUD Recompose.")
                     : nullptr;
-                SettingRow(TR("World icons"), nullptr, false, worldIconsReason != nullptr, [&] {
-                    const bool changed = ImGui::Checkbox("##worldAttachedUI", &draft.worldAttachedUI);
+                SettingRow(TR("HUD"), nullptr, false, false, [&] {
+                    bool changed = false;
+                    const char* iconsLabel = TR("World icons");
+                    const float iconsWidth = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize(iconsLabel).x;
+                    const float hudWidth = ImGui::GetContentRegionAvail().x - iconsWidth - style.ItemSpacing.x;
+                    ImGui::BeginDisabled(editPascal || editANR);
+                    if (editPascal)
+                    {
+                        ImGui::SetNextItemWidth(hudWidth);
+                        ImGui::AlignTextToFramePadding();
+                        ImGui::TextDisabled("%s", TR("Current UI on real & generated"));
+                    }
+                    else
+                    {
+                        auto& preset = draft.preset;
+                        int index = preset == SD::DlssgPreset::C ? 2 : preset == SD::DlssgPreset::B ? 1 : 0;
+                        ImGui::SetNextItemWidth(hudWidth);
+                        const bool hudChanged = Segmented("hud", index, {
+                            {TR("Interpolate"), true, TR("Preset A: the HUD is interpolated with the scene.")},
+                            {TR("Recompose"), true, TR("Preset B: the scene and HUD are generated separately for less HUD "
+                                                   "ghosting in motion, at a small GPU and VRAM cost.")},
+                            {TR("Lite"), !editIntel && !editANR, editIntel ? TR("NVIDIA only; on XeFG it runs as Interpolate.")
+                                                           : TR("Preset C: NVIDIA's lighter Lite blending (DLSS-G 310.9.16 "
+                                                                "or newer), without UI recomposition.")}});
+                        if (hudChanged) { preset = index == 2 ? SD::DlssgPreset::C : index == 1 ? SD::DlssgPreset::B : SD::DlssgPreset::A; }
+                        changed |= hudChanged;
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(worldIconsReason != nullptr);
+                    changed |= ImGui::Checkbox(iconsLabel, &draft.worldAttachedUI);
+                    ImGui::EndDisabled();
                     DrawSettingsHelp(worldIconsReason ? worldIconsReason
                         : TR("Routes floating world-space icons (quest and status markers, BTPS, moreHUD 3D info, "
                              "Floating Damage) into the HUD-less scene with per-icon motion vectors so frame generation "
                              "moves them smoothly with the world while keeping static HUD crisp. Apply changes live; "
                              "Save as default keeps it."));
-                    ImGui::SameLine();
-                    ImGui::AlignTextToFramePadding();
-                    ImGui::TextDisabled("%s", worldIconsReason
-                        ? (view.communityShaders ? TR("non-CS only") : TR("needs HUD Recompose"))
-                        : TR("interpolate floating icons"));
                     return changed;
                 });
             }
@@ -509,7 +557,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
         }
 
         // Reflex 2 Frame Warp settings (live-applied; Save as default keeps them).
-        ImGui::Spacing();
+        DrawSettingsHeading(TR("Reflex 2 Frame Warp"));
         {
             namespace R2 = TheosRenderPipeline::Reflex2;
             auto& r2 = draft.reflex2;
@@ -517,7 +565,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
             const char* nvMissingReason = TR("Drop nvngx_latewarp.dll into SKSE\\Plugins\\TheosRenderPipeline\\Reflex2\\ to use NVIDIA's runtime.");
             if (BeginSettingRows("fgReflex2", label))
             {
-                SettingRow(TR("Reflex 2"), nullptr, false, false, [&] {
+                SettingRow(TR("Mode"), nullptr, false, false, [&] {
                     int modeIdx = 0;
                     if (r2.enabled)
                     {
@@ -549,105 +597,88 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                     r2LiveChanged |= changed;
                     return changed;
                 });
-
-                if (r2.enabled)
-                {
-                    SettingRow(TR("Max lead"), nullptr, false, false, [&] {
-                        const bool atDefault = r2.maxLeadMs == 20;
-                        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() - style.ItemSpacing.x);
-                        bool changed = ImGui::SliderInt("##r2MaxLead", &r2.maxLeadMs, 0, 60,
-                            r2.maxLeadMs == 0 ? TR("Unlimited") : TR("%d ms"));
-                        DrawSettingsHelp(TR("Maximum mouse latency taken back per frame in 1st person (default 20 ms). "
-                                            "Lower values shrink uncovered screen edges during fast turns."));
+                SettingRow(TR("Limits"), nullptr, false, !r2.enabled, [&] {
+                    const bool withFg = view.frameGenerationRequested;
+                    float& angle = withFg ? r2.fgMaxWarpDegrees : r2.maxWarpDegrees;
+                    const float defaultAngle = withFg ? 8.0f : 12.0f;
+                    const bool atDefault = (r2.maxLeadMs == 20) && (std::abs(angle - defaultAngle) < 0.01f);
+                    const float undoReserve = (!atDefault && r2.enabled) ? (ImGui::GetFrameHeight() + style.ItemSpacing.x) : 0.0f;
+                    const float avail = ImGui::GetContentRegionAvail().x - undoReserve;
+                    const float half = (avail - style.ItemSpacing.x) * 0.5f;
+                    ImGui::SetNextItemWidth(half);
+                    bool changed = ImGui::SliderInt("##r2MaxLead", &r2.maxLeadMs, 0, 60,
+                        r2.maxLeadMs == 0 ? TR("Lead: unlimited") : TR("Lead %d ms"));
+                    DrawSettingsHelp(TR("Maximum mouse latency taken back per frame in 1st person (default 20 ms). "
+                                        "Lower values shrink uncovered screen edges during fast turns."));
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(avail - half - style.ItemSpacing.x);
+                    changed |= ImGui::SliderFloat("##r2MaxAngle", &angle, withFg ? 0.5f : 1.0f, 25.0f, TR("Max %.1f deg"));
+                    DrawSettingsHelp(withFg
+                        ? TR("Caps the per-flip warp angle while frame generation is active (default 8.0 deg). Lower values trade flick responsiveness for tighter edges.")
+                        : TR("Caps the per-flip warp angle when frame generation is off (default 12.0 deg) to limit edge disocclusion on fast flicks."));
+                    if (!atDefault && r2.enabled)
+                    {
                         ImGui::SameLine();
-                        ImGui::BeginDisabled(atDefault);
-                        if (UndoButton("##r2MaxLeadDefault"))
+                        if (UndoButton("##r2LimitsDefault"))
                         {
                             r2.maxLeadMs = 20;
-                            changed = true;
-                        }
-                        ImGui::EndDisabled();
-                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                            ImGui::SetTooltip(atDefault ? TR("At default (20 ms).") : TR("Was 20 ms. Click to reset."));
-                        r2LiveChanged |= changed;
-                        return changed;
-                    });
-                    SettingRow(TR("Max angle"), nullptr, false, false, [&] {
-                        const bool withFg = view.frameGenerationRequested;
-                        float& angle = withFg ? r2.fgMaxWarpDegrees : r2.maxWarpDegrees;
-                        const float defaultAngle = withFg ? 8.0f : 12.0f;
-                        const bool atDefault = std::abs(angle - defaultAngle) < 0.01f;
-                        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() - style.ItemSpacing.x);
-                        bool changed = ImGui::SliderFloat("##r2MaxAngle", &angle, withFg ? 0.5f : 1.0f, 25.0f, TR("%.1f deg"));
-                        DrawSettingsHelp(withFg
-                            ? TR("Caps the per-flip warp angle while frame generation is active (default 8.0 deg). Lower values trade flick responsiveness for tighter edges.")
-                            : TR("Caps the per-flip warp angle when frame generation is off (default 12.0 deg) to limit edge disocclusion on fast flicks."));
-                        ImGui::SameLine();
-                        ImGui::BeginDisabled(atDefault);
-                        if (UndoButton("##r2MaxAngleDefault"))
-                        {
                             angle = defaultAngle;
                             changed = true;
                         }
-                        ImGui::EndDisabled();
-                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                            ImGui::SetTooltip(atDefault
-                                ? (withFg ? TR("At default (8.0 deg).") : TR("At default (12.0 deg)."))
-                                : (withFg ? TR("Was 8.0 deg. Click to reset.") : TR("Was 12.0 deg. Click to reset.")));
-                        r2LiveChanged |= changed;
-                        return changed;
-                    });
-                    SettingRow(TR("Weapon mask"), nullptr, false, false, [&] {
-                        const bool atDefault = std::abs(r2.noWarpDistance - 85.0f) < 0.5f;
-                        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() - style.ItemSpacing.x);
-                        bool changed = ImGui::SliderFloat("##r2WeaponMask", &r2.noWarpDistance, 0.0f, 200.0f,
-                            r2.noWarpDistance < 0.5f ? TR("Off") : TR("%.0f units"));
-                        DrawSettingsHelp(TR("Depth threshold (Skyrim units; default 85 ~ 1.2 m) keeping 1st-person arms, weapons, and wands unwarped. 0 turns it off."));
+                        if (ImGui::IsItemHovered())
+                            ImGui::SetTooltip(withFg ? TR("Reset to defaults (20 ms, 8.0 deg).") : TR("Reset to defaults (20 ms, 12.0 deg)."));
+                    }
+                    r2LiveChanged |= changed;
+                    return changed;
+                });
+                SettingRow(TR("Weapon mask"), nullptr, false, !r2.enabled, [&] {
+                    const bool atDefault = std::abs(r2.noWarpDistance - 85.0f) < 0.5f;
+                    const float undoReserve = (!atDefault && r2.enabled) ? (ImGui::GetFrameHeight() + style.ItemSpacing.x) : 0.0f;
+                    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - undoReserve);
+                    bool changed = ImGui::SliderFloat("##r2WeaponMask", &r2.noWarpDistance, 0.0f, 200.0f,
+                        r2.noWarpDistance < 0.5f ? TR("Off") : TR("%.0f units"));
+                    DrawSettingsHelp(TR("Depth threshold (Skyrim units; default 85 ~ 1.2 m) keeping 1st-person arms, weapons, and wands unwarped. 0 turns it off."));
+                    if (!atDefault && r2.enabled)
+                    {
                         ImGui::SameLine();
-                        ImGui::BeginDisabled(atDefault);
                         if (UndoButton("##r2WeaponMaskDefault"))
                         {
                             r2.noWarpDistance = 85.0f;
                             changed = true;
                         }
-                        ImGui::EndDisabled();
-                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                            ImGui::SetTooltip(atDefault ? TR("At default (85 units).") : TR("Was 85 units. Click to reset."));
-                        r2LiveChanged |= changed;
-                        return changed;
-                    });
-                    SettingRow(TR("3rd person"), nullptr, false, false, [&] {
-                        const bool changed = ImGui::Checkbox("##r2ThirdPerson", &r2.allowThirdPerson);
-                        DrawSettingsHelp(TR("Allow Frame Warp while in 3rd-person camera (experimental; orbit parallax can shift around the character)."));
-                        ImGui::SameLine();
-                        ImGui::AlignTextToFramePadding();
-                        ImGui::TextDisabled("%s", TR("experimental"));
-                        r2LiveChanged |= changed;
-                        return changed;
-                    });
-                    if (r2.allowThirdPerson)
-                    {
-                        SettingRow(TR("3rd-person lead"), nullptr, false, false, [&] {
-                            const bool atDefault = r2.thirdPersonLeadMs == 10;
-                            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() - style.ItemSpacing.x);
-                            bool changed = ImGui::SliderInt("##r2ThirdPersonLead", &r2.thirdPersonLeadMs, 0, 40,
-                                r2.thirdPersonLeadMs == 0 ? TR("Unlimited") : TR("%d ms"));
-                            DrawSettingsHelp(TR("Lead cap in 3rd person (default 10 ms) to balance snappy responsiveness with small orbit parallax around the player character."));
-                            ImGui::SameLine();
-                            ImGui::BeginDisabled(atDefault);
-                            if (UndoButton("##r2ThirdPersonLeadDefault"))
-                            {
-                                r2.thirdPersonLeadMs = 10;
-                                changed = true;
-                            }
-                            ImGui::EndDisabled();
-                            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                                ImGui::SetTooltip(atDefault ? TR("At default (10 ms).") : TR("Was 10 ms. Click to reset."));
-                            r2LiveChanged |= changed;
-                            return changed;
-                        });
+                        if (ImGui::IsItemHovered())
+                            ImGui::SetTooltip("%s", TR("Was 85 units. Click to reset."));
                     }
-                }
+                    r2LiveChanged |= changed;
+                    return changed;
+                });
+                SettingRow(TR("3rd person"), nullptr, false, !r2.enabled, [&] {
+                    bool changed = ImGui::Checkbox("##r2ThirdPerson", &r2.allowThirdPerson);
+                    DrawSettingsHelp(TR("Experimental: allow Frame Warp in 3rd-person camera (orbit parallax can shift around the character)."));
+                    ImGui::SameLine();
+                    const bool atDefault = r2.thirdPersonLeadMs == 10;
+                    const bool showUndo = r2.enabled && r2.allowThirdPerson && !atDefault;
+                    const float undoReserve = showUndo ? (ImGui::GetFrameHeight() + style.ItemSpacing.x) : 0.0f;
+                    ImGui::BeginDisabled(!r2.allowThirdPerson);
+                    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - undoReserve);
+                    changed |= ImGui::SliderInt("##r2ThirdPersonLead", &r2.thirdPersonLeadMs, 0, 40,
+                        r2.thirdPersonLeadMs == 0 ? TR("Lead: unlimited") : TR("Lead %d ms (experimental)"));
+                    ImGui::EndDisabled();
+                    DrawSettingsHelp(TR("Lead cap in 3rd person (default 10 ms) to balance responsiveness with orbit parallax around the player character."));
+                    if (showUndo)
+                    {
+                        ImGui::SameLine();
+                        if (UndoButton("##r2ThirdPersonLeadDefault"))
+                        {
+                            r2.thirdPersonLeadMs = 10;
+                            changed = true;
+                        }
+                        if (ImGui::IsItemHovered())
+                            ImGui::SetTooltip("%s", TR("Was 10 ms. Click to reset."));
+                    }
+                    r2LiveChanged |= changed;
+                    return changed;
+                });
                 ImGui::EndTable();
             }
 
@@ -669,56 +700,33 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
             }
         }
 
-        // XeFG's own settings, together at the bottom.
-        ImGui::Spacing();
+        // XeFG & driver pacing settings, compact at the bottom (visible and greyed when inactive).
+        DrawSettingsHeading(TR("XeFG & pacing"));
         if (BeginSettingRows("fgXeFG", label))
         {
             const char* xefgOnly = TR("XeFG only. Choose Intel XeFG as the provider to use it.");
             SettingRow(TR("Scene change"), nullptr, false, !editIntel, [&] {
                 auto& sceneChange = draft.xefgSceneChangeThreshold;
                 const bool atDefault = sceneChange == TheosRenderPipeline::XeFGDefaultSceneChangeThreshold;
-                ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() - style.ItemSpacing.x);
+                const float undoReserve = (!atDefault && editIntel) ? (ImGui::GetFrameHeight() + style.ItemSpacing.x) : 0.0f;
+                ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - undoReserve);
                 bool changed = ImGui::SliderFloat("##sceneChange", &sceneChange, 0.0f, 1.0f, "%.2f");
                 sceneChange = TheosRenderPipeline::SanitizeXeFGSceneChange(sceneChange);
                 DrawSettingsHelp(!editIntel ? xefgOnly
                     : TR("How readily XeFG treats a sudden change, such as a camera cut or a fast turn, as a new "
                          "scene and shows the rendered frame instead of generating one. Higher avoids smeared "
                          "transitions but generates less in fast motion. Apply to compare live."));
-                ImGui::SameLine();
-                ImGui::BeginDisabled(atDefault);
-                if (UndoButton("##sceneDefault"))
+                if (!atDefault && editIntel)
                 {
-                    sceneChange = TheosRenderPipeline::XeFGDefaultSceneChangeThreshold;
-                    changed = true;
+                    ImGui::SameLine();
+                    if (UndoButton("##sceneDefault"))
+                    {
+                        sceneChange = TheosRenderPipeline::XeFGDefaultSceneChangeThreshold;
+                        changed = true;
+                    }
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("%s", TR("Was 0.70 (Intel's default). Click to reset."));
                 }
-                ImGui::EndDisabled();
-                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                    ImGui::SetTooltip(atDefault ? TR("At Intel's default (0.70).") : TR("Was 0.70 (Intel's default). Click to reset."));
-                return changed;
-            });
-            SettingRow(TR("Frame time"), nullptr, false, !editIntel, [&] {
-                const bool changed = ImGui::Checkbox("##frameTime", &draft.xefgFrameTime);
-                DrawSettingsHelp(!editIntel ? xefgOnly
-                    : TR("Gives Intel's frame pacing the measured frame time. On AMD and NVIDIA cards Intel uses "
-                         "it to sanity-check pacing. Apply to compare live."));
-                ImGui::SameLine();
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("%s", TR("send to XeFG"));
-                return changed;
-            });
-            SettingRow(TR("Tensor model"), nullptr, false, !editIntel, [&] {
-                ImGui::BeginDisabled(!view.xefgUnlockAvailable);
-                const bool changed = ImGui::Checkbox("##tensor", &draft.xefgTensorCores);
-                ImGui::EndDisabled();
-                DrawSettingsHelp(!editIntel ? xefgOnly
-                    : !view.xefgUnlockAvailable ? TR("Universal only.")
-                    : NoTensorCores(view) ? TR("This GPU has no tensor cores, so the ported model runs as ordinary shaders: "
-                                               "no tensor speed-up. Apply switches it, with a short pause while XeFG restarts.")
-                    : TR("Uses the optional XeFG tensor helper on NVIDIA when its bundle is installed; otherwise "
-                         "XeFG uses its normal path. Apply switches it, with a short pause while XeFG restarts."));
-                ImGui::SameLine();
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("%s", TR("experimental"));
                 return changed;
             });
             const auto multiplier = request.generatedFrames + 1;
@@ -728,23 +736,38 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                 : multiplier != 3 && multiplier != 4 ? TR("For x3 and x4.")
                 : draft.vsync == SD::VSyncMode::Off ? TR("Needs VSync On or Auto. With VSync Off, XeFG already spaces frames evenly.")
                 : nullptr;
-            SettingRow(TR("Even pacing"), nullptr, false, evenReason != nullptr, [&] {
-                const bool changed = ImGui::Checkbox("##evenPacing", &draft.xefgEvenPacing);
-                // Saved and applied: show why an applied choice is not pacing right now.
+            SettingRow(TR("XeFG options"), nullptr, false, !editIntel, [&] {
+                bool changed = false;
+                Flow opts;
+                changed |= opts.Checkbox(TR("Frame time"), &draft.xefgFrameTime);
+                DrawSettingsHelp(!editIntel ? xefgOnly
+                    : TR("Gives Intel's frame pacing the measured frame time. On AMD and NVIDIA cards Intel uses "
+                         "it to sanity-check pacing. Apply to compare live."));
+                ImGui::BeginDisabled(!view.xefgUnlockAvailable);
+                changed |= opts.Checkbox(TR("Tensor model"), &draft.xefgTensorCores);
+                ImGui::EndDisabled();
+                DrawSettingsHelp(!editIntel ? xefgOnly
+                    : !view.xefgUnlockAvailable ? TR("Universal only.")
+                    : NoTensorCores(view) ? TR("This GPU has no tensor cores, so the ported model runs as ordinary shaders: "
+                                               "no tensor speed-up. Apply switches it, with a short pause while XeFG restarts.")
+                    : TR("Experimental: uses the optional XeFG tensor helper on NVIDIA when its bundle is installed; otherwise "
+                         "XeFG uses its normal path. Apply switches it, with a short pause while XeFG restarts."));
+                ImGui::BeginDisabled(evenReason != nullptr);
+                changed |= opts.Checkbox(TR("Even pacing"), &draft.xefgEvenPacing);
+                ImGui::EndDisabled();
                 const auto* inactive = draft.xefgEvenPacing && !evenReason ? view.xefgEvenPacingInactive : nullptr;
                 DrawSettingsHelp(evenReason ? evenReason
                     : TR("Spaces x3/x4 generated frames evenly with VSync when NVIDIA flip metering is unavailable "
                          "(GTX 10, and windowed play on any card). Costs base frame rate: about 20-25% on a GTX 1070 Ti "
                          "at x3/x4 with NR. Apply restarts frame generation briefly."));
-                ImGui::SameLine();
-                ImGui::AlignTextToFramePadding();
-                if (inactive) ImGui::TextDisabled(TR("inactive | %s"), TR(inactive));
-                else ImGui::TextDisabled("%s", TR("with VSync"));
+                if (inactive)
+                {
+                    opts.Text(TRF("inactive | {}", TR(inactive)).c_str());
+                }
                 return changed;
             });
             const auto& pacing = view.xefg.pacing;
             const bool xefgMeteringReady = view.xefgTensorRequested && (pacing.flags & TheosRenderPipeline::XeFGPacing::Installed);
-            const bool anrMeteringReady = editANR && anr && view.anrFlipAdmitted && !view.anrFlipRefused && !view.anrFlipUnsafe;
             const bool meteringProvider = editIntel || editANR;
             const bool vsyncOn = draft.vsync == SD::VSyncMode::On;
             SettingRow(TR("Flip metering"), nullptr, false, !meteringProvider || vsyncOn, [&] {
