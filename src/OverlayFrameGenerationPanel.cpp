@@ -107,15 +107,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                                                                                   : TR("Waiting for HUD-less and UI layers"));
         if (view.reflex2.enabled || settingsDraft.sourceDLSSG.reflex2.enabled)
         {
-            const auto& r2 = view.reflex2;
-            DrawSettingsValue(TR("Reflex 2"), r2.status.c_str());
-            if (r2.warpedFrames > 0 || r2.fgWarpedFrames > 0)
-            {
-                ImGui::TextDisabled(TR("Warped: %llu native | %llu FG | last %+.2f deg, %+.2f deg"),
-                    static_cast<unsigned long long>(r2.warpedFrames),
-                    static_cast<unsigned long long>(r2.fgWarpedFrames),
-                    r2.lastYawDegrees, r2.lastPitchDegrees);
-            }
+            DrawSettingsValue(TR("Reflex 2"), view.reflex2.status.c_str());
         }
         if (anr)
         {
@@ -175,8 +167,67 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
         }
         if (view.warmupPresentsRemaining > 0)
             ImGui::Text(TR("Warmup: %d frames"), view.warmupPresentsRemaining);
+        bool r2LiveChanged = false;
         if (showDeveloperControls && ImGui::CollapsingHeader(TRID("Runtime details").c_str()))
             DrawLabGenerationDetails(view);
+        if (showDeveloperControls && ImGui::CollapsingHeader(TRID("Reflex 2 (Lab)").c_str()))
+        {
+            namespace R2 = TheosRenderPipeline::Reflex2;
+            auto& r2 = settingsDraft.sourceDLSSG.reflex2;
+            const auto& st = view.reflex2;
+            if (ImGui::SliderFloat(TR("Warp strength"), &r2.strength, 0.0f, 2.0f, "%.2f")) { r2LiveChanged = true; }
+            DrawSettingsHelp(TR("Scales the late mouse reprojection angle. 1.00 matches 1:1 mouse movement."));
+            if (ImGui::SliderFloat(TR("Native max angle"), &r2.maxWarpDegrees, 1.0f, 25.0f, TR("%.1f deg"))) { r2LiveChanged = true; }
+            if (ImGui::SliderFloat(TR("FG max angle"), &r2.fgMaxWarpDegrees, 0.5f, 25.0f, TR("%.1f deg"))) { r2LiveChanged = true; }
+            if (ImGui::SliderInt(TR("Mask margin"), &r2.maskMarginPx, 0, 8, TR("%d px"))) { r2LiveChanged = true; }
+            DrawSettingsHelp(TR("Expands the held 1st-person weapon and 3rd-person player mask in render pixels (default 3 px) to catch DLSS edges, hair, and weapon glows."));
+            if (ImGui::SliderInt(TR("Input delay"), &r2.inputDelayMs, 0, 40, TR("%d ms"))) { r2LiveChanged = true; }
+            DrawSettingsHelp(TR("Samples a slightly older mouse report to shrink uncovered screen borders on lower base FPS or wide displays."));
+            if (ImGui::Checkbox(TR("Fill edges & holes from real frames"), &r2.fillEdgesAndHoles)) { r2LiveChanged = true; }
+            DrawSettingsHelp(TR("Reprojects real frames and a rolling unoccluded background cache to fill uncovered screen edges and disocclusion holes behind weapons or the 3rd-person player."));
+            if (ImGui::Checkbox(TR("Smooth uncovered edges"), &r2.edgeBlend)) { r2LiveChanged = true; }
+            DrawSettingsHelp(TR("Applies a directional motion blur along newly uncovered screen borders when neither real donor frame covers them."));
+            if (ImGui::Checkbox(TR("Use GPU MatrixBuffer"), &r2.useMatrixBuffer)) { r2LiveChanged = true; }
+            DrawSettingsHelp(TR("Uploads warp matrices via a GPU buffer instead of pointer matrices (NVIDIA backend). Off uses NVIDIA's lower-noise gather kernel for small turns."));
+            if (ImGui::SliderFloat(TR("Test yaw offset (session)"), &reflex2TestYaw_, -10.0f, 10.0f, TR("%.2f deg"))) { r2LiveChanged = true; }
+            if (ImGui::SliderFloat(TR("Test pitch offset (session)"), &reflex2TestPitch_, -10.0f, 10.0f, TR("%.2f deg"))) { r2LiveChanged = true; }
+            if (ImGui::Checkbox(TR("Debug overlay tint (session)"), &reflex2DebugView_)) { r2LiveChanged = true; }
+            DrawSettingsHelp(TR("Tints warped frames: green = held mask, blue = next real frame fill, cyan = previous real frame fill, orange = unfilled edge, magenta = HUD."));
+            if (ImGui::SmallButton(TR("Reset test")))
+            {
+                reflex2TestYaw_ = 0.0f;
+                reflex2TestPitch_ = 0.0f;
+                reflex2DebugView_ = false;
+                r2LiveChanged = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton(TR("Recalibrate mouse"))) { ResetReflex2Calibration(); }
+            ImGui::SameLine();
+            if (ImGui::SmallButton(TR("Rescan DLL"))) { RefreshReflex2Probe(); }
+
+            ImGui::TextWrapped(TR("Runtime: %s"),
+                st.runtimeSummary.empty()
+                    ? TR("nvngx_latewarp.dll not found (drop into SKSE\\Plugins\\TheosRenderPipeline\\Reflex2\\)")
+                    : st.runtimeSummary.c_str());
+            ImGui::TextWrapped(TR("Backend: %s | raw input: %s (%llu pkts, %llu polls)"),
+                st.activeLastFrame ? R2::BackendModeName(st.activeBackend) : TR("idle"),
+                st.rawInputActive ? TR("active") : TR("stopped"),
+                static_cast<unsigned long long>(st.rawPackets),
+                static_cast<unsigned long long>(st.gamePolls));
+            ImGui::TextWrapped(TR("Warped: %llu native | %llu FG (%llu FG skip) | %llu skipped | last %+.2f, %+.2f deg | raw (%+lld, %+lld)"),
+                static_cast<unsigned long long>(st.warpedFrames),
+                static_cast<unsigned long long>(st.fgWarpedFrames),
+                static_cast<unsigned long long>(st.fgSkippedFrames),
+                static_cast<unsigned long long>(st.skippedFrames),
+                st.lastYawDegrees, st.lastPitchDegrees,
+                static_cast<long long>(st.lastLateRawX),
+                static_cast<long long>(st.lastLateRawY));
+            ImGui::TextWrapped(TR("Calibration: X=%s (%.4f deg/cnt, R2=%.2f, lag=%u, n=%u) | Y=%s (%.4f deg/cnt, R2=%.2f, lag=%u, n=%u)"),
+                st.calibratedX ? TR("locked") : TR("learning"),
+                st.degPerCountX, st.r2X, st.lagX, st.samplesX,
+                st.calibratedY ? TR("locked") : TR("learning"),
+                st.degPerCountY, st.r2Y, st.lagY, st.samplesY);
+        }
         DrawStageMeasurements(view, SettingsPage::FrameGeneration);
         NextSettingsColumn(tabCardHeight);
 
@@ -186,7 +237,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
         auto& draft = settingsDraft.sourceDLSSG;
         auto& request = draft.generation;
         const auto& style = ImGui::GetStyle();
-        const float label = LabelWidth({TR("Frame generation"), TR("Frame limit"), TR("Scene change"), TR("Flip metering"), TR("1P weapon mask")});
+        const float label = LabelWidth({TR("Frame generation"), TR("Frame limit"), TR("Scene change"), TR("Flip metering"), TR("3rd-person lead")});
         // Stepped aside for Smooth Motion: the red notice above already says why and how to undo it.
         if (!sourceDLSSGActive && !view.steppedAside)
         {
@@ -462,162 +513,147 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
         {
             namespace R2 = TheosRenderPipeline::Reflex2;
             auto& r2 = draft.reflex2;
-            bool r2LiveChanged = false;
+            const bool nvAvailable = view.reflex2.nvidiaRuntimeFound;
+            const char* nvMissingReason = TR("Drop nvngx_latewarp.dll into SKSE\\Plugins\\TheosRenderPipeline\\Reflex2\\ to use NVIDIA's runtime.");
             if (BeginSettingRows("fgReflex2", label))
             {
                 SettingRow(TR("Reflex 2"), nullptr, false, false, [&] {
-                    bool changed = ImGui::Checkbox("##r2Enabled", &r2.enabled);
-                    DrawSettingsHelp(TR("Reflex 2 Frame Warp reprojects each frame to the latest raw mouse aim right before display. "
-                                        "Drop nvngx_latewarp.dll into SKSE\\Plugins\\TheosRenderPipeline\\Reflex2\\ for NVIDIA's runtime, "
-                                        "or use the Built-in D3D12 shader. Takes effect immediately; Save as default keeps it."));
-                    ImGui::SameLine();
-                    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-                    const char* backends[] = {
-                        TR("Auto (NVIDIA if present, else Built-in)"),
-                        "NVIDIA nvngx_latewarp.dll",  // not translated: product name
-                        TR("Built-in D3D12 shader"),
-                    };
-                    int backendIdx = std::clamp(static_cast<int>(r2.backend), 0, 2);
-                    if (ImGui::Combo("##r2Backend", &backendIdx, backends, 3))
+                    int modeIdx = 0;
+                    if (r2.enabled)
                     {
-                        r2.backend = static_cast<R2::BackendMode>(backendIdx);
-                        changed = true;
+                        if (r2.backend == R2::BackendMode::BuiltinShader) { modeIdx = 2; }
+                        else if (r2.backend == R2::BackendMode::NvidiaLatewarp) { modeIdx = 1; }
+                        else { modeIdx = nvAvailable ? 1 : 2; }
                     }
-                    r2LiveChanged |= changed;
-                    return changed;
-                });
-                SettingRow(TR("With frame gen"), nullptr, false, !r2.enabled, [&] {
-                    const bool changed = ImGui::Checkbox("##r2WithFG", &r2.allowWithFrameGen);
-                    DrawSettingsHelp(TR("Applies mouse-only Frame Warp to every generated and real frame right before display flip "
-                                        "(DLSS-G, XeFG, and ANR), keeping the HUD stationary without disturbing optical flow or controller motion."));
-                    ImGui::SameLine();
-                    ImGui::AlignTextToFramePadding();
-                    ImGui::TextDisabled("%s", TR("warp generated & real frames"));
-                    r2LiveChanged |= changed;
-                    return changed;
-                });
-                SettingRow(TR("Warp strength"), nullptr, false, !r2.enabled, [&] {
-                    const bool atDefault = std::abs(r2.strength - 1.0f) < 0.001f;
-                    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() - style.ItemSpacing.x);
-                    bool changed = ImGui::SliderFloat("##r2Strength", &r2.strength, 0.0f, 2.0f, "%.2f");
-                    DrawSettingsHelp(TR("Scales the late mouse reprojection angle. 1.00 matches 1:1 mouse movement."));
-                    ImGui::SameLine();
-                    ImGui::BeginDisabled(atDefault);
-                    if (UndoButton("##r2StrengthDefault"))
+                    const bool changed = Segmented("r2Mode", modeIdx, {
+                        Segment{TR("Off"), true, nullptr},
+                        Segment{"NVIDIA", nvAvailable, nvAvailable ? nullptr : nvMissingReason},  // not translated: product name
+                        Segment{TR("Shader"), true, nullptr},
+                    });
+                    if (changed)
                     {
-                        r2.strength = 1.0f;
-                        changed = true;
+                        if (modeIdx == 0)
+                        {
+                            r2.enabled = false;
+                        }
+                        else
+                        {
+                            r2.enabled = true;
+                            r2.allowWithFrameGen = true;
+                            r2.backend = (modeIdx == 1) ? R2::BackendMode::NvidiaLatewarp : R2::BackendMode::BuiltinShader;
+                        }
                     }
-                    ImGui::EndDisabled();
+                    DrawSettingsHelp(TR("Reflex 2 Frame Warp reprojects each frame to the latest raw mouse aim right before display "
+                                        "(works both natively and with frame generation). NVIDIA uses nvngx_latewarp.dll; Shader uses the built-in D3D12 compute pass. "
+                                        "Takes effect immediately; Save as default keeps it."));
                     r2LiveChanged |= changed;
                     return changed;
                 });
-                SettingRow(TR("Max warp angle"), nullptr, false, !r2.enabled, [&] {
-                    const bool changed = ImGui::SliderFloat("##r2MaxAngle", &r2.maxWarpDegrees, 1.0f, 25.0f, TR("%.1f deg"));
-                    DrawSettingsHelp(TR("Caps the maximum reprojection angle per flip when frame generation is off to limit edge disocclusion on fast flicks."));
-                    r2LiveChanged |= changed;
-                    return changed;
-                });
-                SettingRow(TR("FG max angle"), nullptr, false, !r2.enabled || !r2.allowWithFrameGen, [&] {
-                    const bool atDefault = std::abs(r2.fgMaxWarpDegrees - 8.0f) < 0.001f;
-                    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() - style.ItemSpacing.x);
-                    bool changed = ImGui::SliderFloat("##r2FgMaxAngle", &r2.fgMaxWarpDegrees, 0.5f, 25.0f, TR("%.1f deg"));
-                    DrawSettingsHelp(TR("Caps the per-flip warp angle under frame generation. 8.0 deg handles normal turns without plateauing; lower values trade responsiveness for tighter edges."));
-                    ImGui::SameLine();
-                    ImGui::BeginDisabled(atDefault);
-                    if (UndoButton("##r2FgMaxAngleDefault"))
+
+                if (r2.enabled)
+                {
+                    SettingRow(TR("Max lead"), nullptr, false, false, [&] {
+                        const bool atDefault = r2.maxLeadMs == 20;
+                        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() - style.ItemSpacing.x);
+                        bool changed = ImGui::SliderInt("##r2MaxLead", &r2.maxLeadMs, 0, 60,
+                            r2.maxLeadMs == 0 ? TR("Unlimited") : TR("%d ms"));
+                        DrawSettingsHelp(TR("Maximum mouse latency taken back per frame in 1st person (default 20 ms). "
+                                            "Lower values shrink uncovered screen edges during fast turns."));
+                        ImGui::SameLine();
+                        ImGui::BeginDisabled(atDefault);
+                        if (UndoButton("##r2MaxLeadDefault"))
+                        {
+                            r2.maxLeadMs = 20;
+                            changed = true;
+                        }
+                        ImGui::EndDisabled();
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                            ImGui::SetTooltip(atDefault ? TR("At default (20 ms).") : TR("Was 20 ms. Click to reset."));
+                        r2LiveChanged |= changed;
+                        return changed;
+                    });
+                    SettingRow(TR("Max angle"), nullptr, false, false, [&] {
+                        const bool withFg = view.frameGenerationRequested;
+                        float& angle = withFg ? r2.fgMaxWarpDegrees : r2.maxWarpDegrees;
+                        const float defaultAngle = withFg ? 8.0f : 12.0f;
+                        const bool atDefault = std::abs(angle - defaultAngle) < 0.01f;
+                        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() - style.ItemSpacing.x);
+                        bool changed = ImGui::SliderFloat("##r2MaxAngle", &angle, withFg ? 0.5f : 1.0f, 25.0f, TR("%.1f deg"));
+                        DrawSettingsHelp(withFg
+                            ? TR("Caps the per-flip warp angle while frame generation is active (default 8.0 deg). Lower values trade flick responsiveness for tighter edges.")
+                            : TR("Caps the per-flip warp angle when frame generation is off (default 12.0 deg) to limit edge disocclusion on fast flicks."));
+                        ImGui::SameLine();
+                        ImGui::BeginDisabled(atDefault);
+                        if (UndoButton("##r2MaxAngleDefault"))
+                        {
+                            angle = defaultAngle;
+                            changed = true;
+                        }
+                        ImGui::EndDisabled();
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                            ImGui::SetTooltip(atDefault
+                                ? (withFg ? TR("At default (8.0 deg).") : TR("At default (12.0 deg)."))
+                                : (withFg ? TR("Was 8.0 deg. Click to reset.") : TR("Was 12.0 deg. Click to reset.")));
+                        r2LiveChanged |= changed;
+                        return changed;
+                    });
+                    SettingRow(TR("Weapon mask"), nullptr, false, false, [&] {
+                        const bool atDefault = std::abs(r2.noWarpDistance - 85.0f) < 0.5f;
+                        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() - style.ItemSpacing.x);
+                        bool changed = ImGui::SliderFloat("##r2WeaponMask", &r2.noWarpDistance, 0.0f, 200.0f,
+                            r2.noWarpDistance < 0.5f ? TR("Off") : TR("%.0f units"));
+                        DrawSettingsHelp(TR("Depth threshold (Skyrim units; default 85 ~ 1.2 m) keeping 1st-person arms, weapons, and wands unwarped. 0 turns it off."));
+                        ImGui::SameLine();
+                        ImGui::BeginDisabled(atDefault);
+                        if (UndoButton("##r2WeaponMaskDefault"))
+                        {
+                            r2.noWarpDistance = 85.0f;
+                            changed = true;
+                        }
+                        ImGui::EndDisabled();
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                            ImGui::SetTooltip(atDefault ? TR("At default (85 units).") : TR("Was 85 units. Click to reset."));
+                        r2LiveChanged |= changed;
+                        return changed;
+                    });
+                    SettingRow(TR("3rd person"), nullptr, false, false, [&] {
+                        const bool changed = ImGui::Checkbox("##r2ThirdPerson", &r2.allowThirdPerson);
+                        DrawSettingsHelp(TR("Allow Frame Warp while in 3rd-person camera (experimental; orbit parallax can shift around the character)."));
+                        ImGui::SameLine();
+                        ImGui::AlignTextToFramePadding();
+                        ImGui::TextDisabled("%s", TR("experimental"));
+                        r2LiveChanged |= changed;
+                        return changed;
+                    });
+                    if (r2.allowThirdPerson)
                     {
-                        r2.fgMaxWarpDegrees = 8.0f;
-                        changed = true;
+                        SettingRow(TR("3rd-person lead"), nullptr, false, false, [&] {
+                            const bool atDefault = r2.thirdPersonLeadMs == 10;
+                            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() - style.ItemSpacing.x);
+                            bool changed = ImGui::SliderInt("##r2ThirdPersonLead", &r2.thirdPersonLeadMs, 0, 40,
+                                r2.thirdPersonLeadMs == 0 ? TR("Unlimited") : TR("%d ms"));
+                            DrawSettingsHelp(TR("Lead cap in 3rd person (default 10 ms) to balance snappy responsiveness with small orbit parallax around the player character."));
+                            ImGui::SameLine();
+                            ImGui::BeginDisabled(atDefault);
+                            if (UndoButton("##r2ThirdPersonLeadDefault"))
+                            {
+                                r2.thirdPersonLeadMs = 10;
+                                changed = true;
+                            }
+                            ImGui::EndDisabled();
+                            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                                ImGui::SetTooltip(atDefault ? TR("At default (10 ms).") : TR("Was 10 ms. Click to reset."));
+                            r2LiveChanged |= changed;
+                            return changed;
+                        });
                     }
-                    ImGui::EndDisabled();
-                    r2LiveChanged |= changed;
-                    return changed;
-                });
-                SettingRow(TR("1P weapon mask"), nullptr, false, !r2.enabled, [&] {
-                    const bool changed = ImGui::SliderFloat("##r2WeaponMask", &r2.noWarpDistance, 0.0f, 200.0f,
-                        r2.noWarpDistance < 0.5f ? TR("Off") : TR("%.0f units"));
-                    DrawSettingsHelp(TR("Depth threshold (Skyrim units; ~85 = 1.2 m) keeping 1st-person arms, weapons, and wands unwarped. 0 turns it off."));
-                    r2LiveChanged |= changed;
-                    return changed;
-                });
-                SettingRow(TR("Max lead (1P)"), nullptr, false, !r2.enabled, [&] {
-                    const bool changed = ImGui::SliderInt("##r2MaxLead", &r2.maxLeadMs, 0, 60,
-                        r2.maxLeadMs == 0 ? TR("Unlimited") : TR("%d ms"));
-                    DrawSettingsHelp(TR("Maximum mouse latency taken back per frame in 1st person (default 20 ms). Lower values shrink uncovered screen edges during fast turns."));
-                    r2LiveChanged |= changed;
-                    return changed;
-                });
-                SettingRow(TR("3rd person"), nullptr, false, !r2.enabled, [&] {
-                    const bool changed = ImGui::Checkbox("##r2ThirdPerson", &r2.allowThirdPerson);
-                    DrawSettingsHelp(TR("Allow Frame Warp while in 3rd-person camera (experimental; orbit parallax can shift around the character)."));
-                    ImGui::SameLine();
-                    ImGui::AlignTextToFramePadding();
-                    ImGui::TextDisabled("%s", TR("experimental"));
-                    r2LiveChanged |= changed;
-                    return changed;
-                });
-                SettingRow(TR("Max lead (3P)"), nullptr, false, !r2.enabled || !r2.allowThirdPerson, [&] {
-                    const bool changed = ImGui::SliderInt("##r2ThirdPersonLead", &r2.thirdPersonLeadMs, 0, 40,
-                        r2.thirdPersonLeadMs == 0 ? TR("Unlimited") : TR("%d ms"));
-                    DrawSettingsHelp(TR("Lead cap in 3rd person (default 10 ms) to balance snappy responsiveness with small orbit parallax around the player character."));
-                    r2LiveChanged |= changed;
-                    return changed;
-                });
+                }
                 ImGui::EndTable();
             }
 
-            if (ImGui::TreeNode(TR("Reflex 2 test & diagnostics")))
+            if (r2.enabled && r2.backend == R2::BackendMode::NvidiaLatewarp && !nvAvailable)
             {
-                const auto& st = view.reflex2;
-                if (ImGui::SliderFloat(TR("Test yaw offset (session)"), &reflex2TestYaw_, -10.0f, 10.0f, TR("%.2f deg"))) { r2LiveChanged = true; }
-                if (ImGui::SliderFloat(TR("Test pitch offset (session)"), &reflex2TestPitch_, -10.0f, 10.0f, TR("%.2f deg"))) { r2LiveChanged = true; }
-                if (ImGui::SliderInt(TR("Input delay"), &r2.inputDelayMs, 0, 40, TR("%d ms"))) { r2LiveChanged = true; }
-                DrawSettingsHelp(TR("Samples a slightly older mouse report to shrink uncovered screen borders on lower base FPS or wide displays."));
-                if (ImGui::Checkbox(TR("Fill edges & holes from real frames"), &r2.fillEdgesAndHoles)) { r2LiveChanged = true; }
-                DrawSettingsHelp(TR("Reprojects real frames and a rolling unoccluded background cache to fill uncovered screen edges and disocclusion holes behind weapons or the 3rd-person player."));
-                if (ImGui::SliderInt(TR("Mask margin"), &r2.maskMarginPx, 0, 8, TR("%d px"))) { r2LiveChanged = true; }
-                DrawSettingsHelp(TR("Expands the held 1st-person weapon and 3rd-person player mask in render pixels (default 3 px) to catch DLSS edges, hair, and weapon glows."));
-                if (ImGui::Checkbox(TR("Smooth uncovered edges"), &r2.edgeBlend)) { r2LiveChanged = true; }
-                DrawSettingsHelp(TR("Applies a directional motion blur along newly uncovered screen borders when neither real donor frame covers them."));
-                if (ImGui::Checkbox(TR("Debug overlay tint (session)"), &reflex2DebugView_)) { r2LiveChanged = true; }
-                DrawSettingsHelp(TR("Tints warped frames: green = held mask, blue = next real frame fill, cyan = previous real frame fill, orange = unfilled edge, magenta = HUD."));
-                if (ImGui::Checkbox(TR("Use GPU MatrixBuffer"), &r2.useMatrixBuffer)) { r2LiveChanged = true; }
-                DrawSettingsHelp(TR("Uploads warp matrices via a GPU buffer instead of pointer matrices (NVIDIA backend). Off uses NVIDIA's lower-noise gather kernel for small turns."));
-                if (ImGui::SmallButton(TR("Reset test offset")))
-                {
-                    reflex2TestYaw_ = 0.0f;
-                    reflex2TestPitch_ = 0.0f;
-                    reflex2DebugView_ = false;
-                    r2LiveChanged = true;
-                }
-                ImGui::SameLine();
-                if (ImGui::SmallButton(TR("Recalibrate mouse"))) { ResetReflex2Calibration(); }
-                ImGui::SameLine();
-                if (ImGui::SmallButton(TR("Rescan DLL"))) { RefreshReflex2Probe(); }
-
-                ImGui::TextWrapped(TR("Runtime: %s"),
-                    st.runtimeSummary.empty()
-                        ? TR("nvngx_latewarp.dll not found (drop into SKSE\\Plugins\\TheosRenderPipeline\\Reflex2\\)")
-                        : st.runtimeSummary.c_str());
-                ImGui::TextWrapped(TR("Backend: %s | raw input: %s (%llu pkts, %llu polls)"),
-                    st.activeLastFrame ? R2::BackendModeName(st.activeBackend) : TR("idle"),
-                    st.rawInputActive ? TR("active") : TR("stopped"),
-                    static_cast<unsigned long long>(st.rawPackets),
-                    static_cast<unsigned long long>(st.gamePolls));
-                ImGui::Text(TR("Warped: %llu native | %llu FG (%llu FG skip) | %llu skipped | raw (%+lld, %+lld)"),
-                    static_cast<unsigned long long>(st.warpedFrames),
-                    static_cast<unsigned long long>(st.fgWarpedFrames),
-                    static_cast<unsigned long long>(st.fgSkippedFrames),
-                    static_cast<unsigned long long>(st.skippedFrames),
-                    static_cast<long long>(st.lastLateRawX),
-                    static_cast<long long>(st.lastLateRawY));
-                ImGui::Text(TR("Calibration: X=%s (%.4f deg/cnt, R2=%.2f, lag=%u, n=%u) | Y=%s (%.4f deg/cnt, R2=%.2f, lag=%u, n=%u)"),
-                    st.calibratedX ? TR("locked") : TR("learning"),
-                    st.degPerCountX, st.r2X, st.lagX, st.samplesX,
-                    st.calibratedY ? TR("locked") : TR("learning"),
-                    st.degPerCountY, st.r2Y, st.lagY, st.samplesY);
-                ImGui::TreePop();
+                ImGui::TextColored(kOchre, "%s", TR("nvngx_latewarp.dll not found in Reflex2\\; using built-in Shader fallback."));
             }
 
             if (r2LiveChanged)

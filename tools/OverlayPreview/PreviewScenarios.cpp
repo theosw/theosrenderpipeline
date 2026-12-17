@@ -927,6 +927,48 @@ PreviewScenario DegradedSettings()
         {Degradation::Reason::LoadingArtworkUnavailable, "Loading artwork hook does not match the engine transition sender"}};
     return scenario;
 }
+
+PreviewScenario Reflex2Active(bool lab)
+{
+    auto scenario = Healthy();
+    scenario.name = lab ? "reflex2-lab" : "reflex2";
+    scenario.summary = lab
+        ? "Reflex 2 Frame Warp active with DLSS-G x4, 3rd person enabled, and Lab mode open"
+        : "Reflex 2 Frame Warp active with NVIDIA nvngx_latewarp.dll and DLSS-G x4";
+    scenario.labMode = lab;
+    auto& r2Cfg = scenario.applied.sourceDLSSG.reflex2;
+    r2Cfg.enabled = true;
+    r2Cfg.backend = Reflex2::BackendMode::NvidiaLatewarp;
+    r2Cfg.allowThirdPerson = lab;
+    scenario.draft = scenario.applied;
+
+    auto& r2 = scenario.view.reflex2;
+    r2.enabled = true;
+    r2.activeLastFrame = true;
+    r2.nvidiaRuntimeFound = true;
+    r2.nvidiaRuntimeReady = true;
+    r2.rawInputActive = true;
+    r2.calibratedX = true;
+    r2.calibratedY = true;
+    r2.requestedBackend = Reflex2::BackendMode::NvidiaLatewarp;
+    r2.activeBackend = Reflex2::BackendMode::NvidiaLatewarp;
+    r2.runtimeSummary = "nvngx_latewarp.dll (SKSE\\Plugins\\TheosRenderPipeline\\Reflex2\\)";
+    r2.status = "Active (NVIDIA Latewarp)";
+    r2.fgWarpedFrames = 6809;
+    r2.rawPackets = 12480;
+    r2.gamePolls = 1842;
+    r2.lastYawDegrees = -1.42f;
+    r2.lastPitchDegrees = 0.18f;
+    r2.degPerCountX = 0.0336f;
+    r2.degPerCountY = -0.0392f;
+    r2.r2X = 0.90f;
+    r2.r2Y = 0.89f;
+    r2.lagX = 1;
+    r2.lagY = 1;
+    r2.samplesX = 48;
+    r2.samplesY = 44;
+    return scenario;
+}
 } // namespace
 
 std::vector<PreviewScenario> PreviewScenarios()
@@ -950,5 +992,6 @@ std::vector<PreviewScenario> PreviewScenarios()
             "winning MO2 INI (including Overwrite) and restart failed HRESULT=0x887A0004"),
         DegradedAdapter(),
         DegradedXeFG(),
-        DegradedMFG(), DegradedGuides(), DegradedNeural(), DegradedSettings()};
+        DegradedMFG(), DegradedGuides(), DegradedNeural(), DegradedSettings(),
+        Reflex2Active(false), Reflex2Active(true)};
 }
