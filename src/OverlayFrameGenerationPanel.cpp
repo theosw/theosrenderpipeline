@@ -91,7 +91,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
             isPascal ? TR("latency/Reflex unmeasured") : anr ? TR("ANR async pacing")
             : intel ? "XeLL (Intel)"  // not translated: product names
             : std::format("Reflex | {}", TheosRenderPipeline::SourceDLSSG::ReflexModeName(sourceState.reflexSubmitted)).c_str());  // not translated: product names
-        DrawSettingsValue(TR("Output cap"), anr ? (sourceState.frameLimitRequestedUs
+        DrawSettingsValue(TR("Output cap"), anr || isPascal ? (sourceState.frameLimitRequestedUs
             ? TRF("{:.1f} FPS", 1000000.0 / sourceState.frameLimitRequestedUs).c_str() : TR("Off"))
             : intel ? (view.xefg.frameLimitUs ?
             TRF("{:.1f} FPS", 1000000.0 / view.xefg.frameLimitUs).c_str() : TR("Off")) :
@@ -314,7 +314,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                 return changed;
             });
             {
-                const bool recomposeActive = editANR || SD::UsesUIRecomposition(draft.preset);
+                const bool recomposeActive = editANR || editPascal || SD::UsesUIRecomposition(draft.preset);
                 const char* worldIconsReason = view.communityShaders
                     ? TR("Not used with Community Shaders.")
                     : !recomposeActive

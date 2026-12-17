@@ -47,6 +47,13 @@ namespace TheosRenderPipeline::SourceDLSSG
 			L"nvngx_dlssg.dll", L"sl.common.dll", L"sl.dlss_g.dll",
 			L"sl.interposer.dll", L"sl.pcl.dll", L"sl.reflex.dll"
 		};
+#if defined(TRP_DLSSG_PASCAL)
+        const char* PascalLayersUnavailable()
+        {
+            return DlssgPascal::LayersUnavailable(CommunityShaders::Active(), RenderPipeline::GetSingleton()->mNativeUI,
+                SourceFrameGeneration::GetSingleton()->settings.nativeUICompositionMode);
+        }
+#endif
 
 		bool IsWindowFocused(HWND a_window)
 		{
@@ -448,8 +455,9 @@ namespace TheosRenderPipeline::SourceDLSSG
 			!Check(interop_.Initialize(device11_.Get(), device12_.Get(), queue_.Get()), "shared interop")) { return fault_; }
 #if defined(TRP_DLSSG_PASCAL)
         if (NativePascalPresenter()) {
-            const auto reason = DlssgPascal::NativeUnavailable(a_desc.BufferDesc.Width, a_desc.BufferDesc.Height,
-                HDROutputConfiguration().enabled && !communityShaders ? 0u : unsigned(a_desc.BufferDesc.Format));
+            const auto* layers = PascalLayersUnavailable();
+            const auto* reason = layers ? layers : DlssgPascal::NativeUnavailable(a_desc.BufferDesc.Width, a_desc.BufferDesc.Height,
+                HDROutputConfiguration().enabled ? 0u : unsigned(a_desc.BufferDesc.Format));
             if (reason || !StartPascalPresenter()) {
                 logger::warn("[DLSSG Pascal] using XeFG: {}", reason ? reason : pascalAdmissionReason_);
                 nativePascalPresenter_ = false;
@@ -1836,6 +1844,8 @@ namespace TheosRenderPipeline::SourceDLSSG
 			CommunityShaders::Active() ? "Community Shaders owns HDR on this route" :
 			!HDROutputEligibleFormat(a_gameFormat) ? "producer does not finish in 8-bit SDR" :
 			UsesANR() && !anr_.SupportsHDR10() ? "ANR B19 supports SDR only (upgrade to B20 or newer for HDR10)" :
+			// The RGB10A2 swapchain stays until restart and would end generation with it.
+			NativePascalPresenter() ? "GTX 10 DLSS-G requires 8-bit SDR output." :
 			nullptr;
 		if (requested && !hdrNative_ && !refused) { return true; } // FinishHDRStart publishes the result.
 		hdrRequested_ = requested;
@@ -2441,6 +2451,7 @@ namespace TheosRenderPipeline::SourceDLSSG
         if (PascalSwitchSupport()) {
             if (pascalAdmissionReason_) return pascalAdmissionReason_;
             if (const auto* locked = PascalSwitchLocked()) return locked;
+            if (const auto* layers = PascalLayersUnavailable()) return layers;
             return DlssgPascal::NativeUnavailable(presenterDesc_.BufferDesc.Width,presenterDesc_.BufferDesc.Height,
                 hdrNative_ || !pascalSDRColorSpace_ ? 0u : static_cast<unsigned>(presenterDesc_.BufferDesc.Format),motion_.desc.Width,motion_.desc.Height);
         }

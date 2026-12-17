@@ -79,6 +79,9 @@ int wmain(int argc,wchar_t** argv)
         }
         Require(SupportedOutput(1920,1080,28) && SupportedOutput(2560,1440,87),"qualified pack extents admitted");
         Require(!SupportedOutput(1280,720,28) && !SupportedOutput(1920,1080,24),"unsupported geometry/HDR greyed before replacement");
+        Require(!LayersUnavailable(false,true,0),"dedicated UI layer admits generation");
+        Require(LayersUnavailable(true,true,0) && LayersUnavailable(false,true,1) && LayersUnavailable(false,false,0),
+            "routes without a separate UI layer are refused with a reason instead of idling at x1");
     }
     {
         NativeSchedule s;

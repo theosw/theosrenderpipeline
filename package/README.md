@@ -222,8 +222,9 @@ skip the runtime downloads below.
 GTX 10 defaults to XeFG. In **Frame generation > Provider**, select **DLSS-G
 (GTX 10, experimental)**, choose x2, x3 or x4, then **Apply**. Use **Save as
 default** to keep the selection. The provider and multiplier can change while
-playing. GTX 10 DLSS-G is unavailable with HDR output. Use 8-bit SDR at
-1920×1080 or 2560×1440.
+playing. GTX 10 DLSS-G is unavailable with Community Shaders or HDR output; use
+XeFG there. Use 8-bit SDR at 1920×1080 or 2560×1440, and keep `NativeUI=true`
+and `NativeUICompositionMode=0` (the defaults).
 x3 and x4 require RGBA8. Enable hardware-accelerated GPU scheduling (HAGS) in
 Windows and restart after enabling it. Requires a physical sm_61 GPU, NVIDIA
 R580 driver 582.78 or newer, CUDA driver API 12.9 or newer and the matching

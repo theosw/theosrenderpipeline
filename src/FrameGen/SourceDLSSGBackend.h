@@ -376,7 +376,8 @@ namespace TheosRenderPipeline::SourceDLSSG
         const char* pascalAdmissionReason_{};
         std::atomic_bool pascalSDRColorSpace_{true};
         std::string pascalXeFGRefusal_;
-        bool nativePascalPresenter_{}, nativePascalPrepared_{}, nativePascalGenerated_{}, nativePascalLayers_{};
+        std::atomic_bool nativePascalPresenter_{}; // Menu events read it while the render thread switches provider.
+        bool nativePascalPrepared_{}, nativePascalGenerated_{}, nativePascalLayers_{};
         unsigned nativePascalCount_{1};
         std::uint64_t nativePascalEpoch_{};
         std::uint32_t nativePascalFrame_{};

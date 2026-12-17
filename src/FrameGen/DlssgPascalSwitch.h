@@ -10,6 +10,17 @@ namespace TheosRenderPipeline::DlssgPascal
             (format == 28 || format == 87); // RGBA8/BGRA8 SDR; pinned production pack geometries.
     }
 
+    // Composition needs the scene and the interface as separate layers. Community
+    // Shaders keeps the HUD in the scene, and neither HUD-less detection nor a UI
+    // drawn at render resolution supplies a dedicated layer, so no frame would
+    // ever be eligible there.
+    constexpr const char* LayersUnavailable(bool communityShaders, bool nativeUI, int uiCompositionMode)
+    {
+        if (communityShaders) return "GTX 10 DLSS-G is unavailable with Community Shaders. Use XeFG.";
+        return nativeUI && uiCompositionMode == 0 ? nullptr :
+            "GTX 10 DLSS-G requires a separate UI layer. Set NativeUI=true and NativeUICompositionMode=0 in the INI and restart Skyrim.";
+    }
+
     // ANR owns a three-buffer chain on its own queue. Only the Pascal/Intel
     // path rebinds after retirement, with compatible immutable DXGI flags.
     constexpr bool ReuseWithXeFG(FrameGenerationProvider from, FrameGenerationProvider to, bool allowsTearing)
