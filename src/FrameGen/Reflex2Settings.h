@@ -22,9 +22,9 @@ namespace TheosRenderPipeline::Reflex2
     constexpr const char* BackendModeName(BackendMode mode) noexcept
     {
         switch (mode) {
-        case BackendMode::Auto: return "Auto (NVIDIA if present, else Built-in)";
-        case BackendMode::NvidiaLatewarp: return "NVIDIA nvngx_latewarp.dll";
-        case BackendMode::BuiltinShader: return "Built-in D3D12 shader";
+        case BackendMode::Auto: return "Auto (NVIDIA Reflex 2 or TRP)";
+        case BackendMode::NvidiaLatewarp: return "NVIDIA Reflex 2";
+        case BackendMode::BuiltinShader: return "TRP";
         default: return "Auto";
         }
     }
@@ -32,7 +32,7 @@ namespace TheosRenderPipeline::Reflex2
     struct Settings
     {
         bool enabled{ false };
-        BackendMode backend{ BackendMode::Auto };
+        BackendMode backend{ BackendMode::BuiltinShader };
         std::string runtimePath;
         bool allowWithFrameGen{ true };
         bool allowThirdPerson{ false };
@@ -64,7 +64,7 @@ namespace TheosRenderPipeline::Reflex2
 
     inline Settings SanitizeSettings(Settings s) noexcept
     {
-        if (!ValidBackendMode(static_cast<int>(s.backend))) { s.backend = BackendMode::Auto; }
+        if (!ValidBackendMode(static_cast<int>(s.backend))) { s.backend = BackendMode::BuiltinShader; }
         s.inputDelayMs = std::clamp(s.inputDelayMs, 0, 40);
         s.maxLeadMs = std::clamp(s.maxLeadMs, 0, 200);
         s.thirdPersonLeadMs = std::clamp(s.thirdPersonLeadMs, 0, 200);
@@ -84,7 +84,7 @@ namespace TheosRenderPipeline::Reflex2
         constexpr auto section = "Reflex2";
         Settings s;
         s.enabled = ini.GetBoolValue(section, "Enabled", false);
-        s.backend = static_cast<BackendMode>(ini.GetLongValue(section, "Backend", 0));
+        s.backend = static_cast<BackendMode>(ini.GetLongValue(section, "Backend", static_cast<long>(s.backend)));
         if (const char* path = ini.GetValue(section, "RuntimePath", nullptr); path && *path) {
             s.runtimePath = path;
         }
@@ -141,7 +141,7 @@ namespace TheosRenderPipeline::Reflex2
         bool rawInputActive{};
         bool calibratedX{};
         bool calibratedY{};
-        BackendMode requestedBackend{ BackendMode::Auto };
+        BackendMode requestedBackend{ BackendMode::BuiltinShader };
         BackendMode activeBackend{ BackendMode::BuiltinShader };
         std::string runtimeSummary;
         std::string status{ "Off" };

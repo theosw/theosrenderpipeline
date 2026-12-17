@@ -1856,7 +1856,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 toNext.Add(output_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
                 toNext.Flush();
                 if (RecordFinishNgx(device, list, slot, inputs, activeMask, output_.Get()) == S_OK) {
-                    ngxStatus_ = "active (" + runtimeProbe_.summary + ")";
+                    ngxStatus_ = "Active (NVIDIA Reflex 2)";
                     if (outStatus) { *outStatus = ngxStatus_; }
                     return S_OK;
                 }
@@ -1878,7 +1878,7 @@ void main(uint3 id : SV_DispatchThreadID)
             exit.Add(inputs.destination, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
             exit.Flush();
 
-            ngxStatus_ = "active (" + runtimeProbe_.summary + ")";
+            ngxStatus_ = "Active (NVIDIA Reflex 2)";
             if (outStatus) { *outStatus = ngxStatus_; }
             return S_OK;
         }
@@ -2118,7 +2118,7 @@ void main(uint3 id : SV_DispatchThreadID)
         exit.Flush();
 
         if (!finishNgx) {
-            shaderStatus_ = "active (Built-in D3D12 shader)";
+            shaderStatus_ = "Active (TRP)";
             if (outStatus) { *outStatus = shaderStatus_; }
         }
         return S_OK;

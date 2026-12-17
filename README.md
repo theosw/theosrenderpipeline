@@ -27,6 +27,7 @@ x4 in 8-bit SDR. Select it under **Frame generation > Provider**, then **Apply**
 - DLSS Super Resolution, DLAA, model presets and sharpening.
 - Experimental AMD FSR 3.1 temporal upscaling through TRP's native UI path. See [FSR](#fsr-31-experimental).
 - Frame generation and multi-frame generation (MFG).
+- [Experimental Frame Warp](#frame-warp-experimental) with built-in TRP and optional NVIDIA Reflex 2 modes.
 - Experimental Intel XeSS upscaling and XeFG frame generation, including on AMD
   GPUs. See [XeSS and XeFG](#xess-and-xefg-experimental).
 - NR before or after DLSS/DLAA, one to five independently configured passes,
@@ -233,6 +234,29 @@ Evidence is one volunteer RX 7900 XT run at 2560x1440 with XeSS and XeFG x2
 (88 rendered, 176 output FPS) on an earlier development build. x3-x6 have run
 in game only on one RTX 4080 SUPER. Intel Arc GPUs and physical frame cadence
 are untested.
+
+## Frame Warp (experimental)
+
+Open **End > Frame generation > Frame Warp (Experimental)**. Frame Warp adjusts
+the displayed view using the latest mouse input. It works with frame generation
+on or off and has its own setting separate from Reflex low latency.
+
+- **Off** is the default in Standard and Universal.
+- **TRP** uses the built-in D3D12 shader. No extra runtime is needed.
+- **NVIDIA Reflex 2** uses a compatible NVIDIA runtime you supply. Neither
+  edition includes `nvngx_latewarp.dll`. Place your authorized copy in
+  `Data/SKSE/Plugins/TheosRenderPipeline/Reflex2/` before starting Skyrim.
+  TRP checks its own folders or an explicit `[Reflex2] RuntimePath` in the
+  INI. It does not search other games. If the runtime is missing, select TRP.
+
+Move the mouse briefly in gameplay to calibrate. Start with the defaults.
+If fast turns reveal screen edges, reduce **Lead** or **Max** under **Limits**.
+The angle cap is saved separately for frame generation on and off.
+**Weapon mask** keeps nearby arms and weapons steady. **3rd person** is opt-in
+and has its own lead limit. Check for artifacts around the character and at
+screen edges. Use **Apply** for this session or **Save as default** to keep
+your settings. Hardware coverage and in-game performance of the TRP mode
+still need testing.
 
 ## ANR frame generation (experimental, bring your own runtime)
 

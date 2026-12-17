@@ -2776,7 +2776,12 @@ namespace TheosRenderPipeline::SourceDLSSG
 			std::scoped_lock lock(reflex2Mutex_);
 			configured = PluginPaths::FromUtf8(reflex2Settings_.runtimePath);
 		}
-		const auto probe = Reflex2::ProbeRuntime(configured, PluginPaths::Directory(), directory_);
+		Reflex2::RuntimeProbeResult probe;
+		if (NvidiaAdapter()) {
+			probe = Reflex2::ProbeRuntime(configured, PluginPaths::Directory(), directory_);
+		} else {
+			probe.rejectionReason = "NVIDIA Reflex 2 requires an NVIDIA GPU.";
+		}
 		const auto logDir = PluginPaths::Directory() / L"TheosRenderPipeline" / L"Logs";
 		{
 			std::scoped_lock lock(reflex2Mutex_);
@@ -2893,6 +2898,10 @@ namespace TheosRenderPipeline::SourceDLSSG
 			logStatusIfChanged(reasonStr);
 		};
 
+		if (settings.backend == Reflex2::BackendMode::NvidiaLatewarp && !probeCopy.Available()) {
+			recordSkip("NVIDIA Reflex 2 unavailable");
+			return;
+		}
 		if (!prepared || !reflex2FramePrepared_ || transitionBlocked || !windowFocused || gamePaused) {
 			recordSkip("Waiting for active gameplay frame");
 			return;
@@ -2918,7 +2927,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		// native swapchain Present hook so every generated and real frame warps right before flip.
 		if (generationAllowed) {
 			if (!settings.allowWithFrameGen) {
-				recordSkip("Paused while frame generation is active (enable With frame gen)");
+				recordSkip("Paused while frame generation is active (AllowWithFrameGen=false)");
 				return;
 			}
 			if (!postFg.Attached()) {
@@ -3053,9 +3062,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		if (std::abs(yawRad) < 0.0002f && std::abs(pitchRad) < 0.0002f) {
 			const std::string statusStr = (!calibrated && !hasTestOffset)
 				? "Calibrating mouse — look around briefly"
-				: (reflex2Pass_ && reflex2Pass_->NvidiaReady()
-					? "Armed (" + probeCopy.summary + ")"
-					: "Armed (idle)");
+				: "Armed (idle)";
 			{
 				std::scoped_lock lock(reflex2Mutex_);
 				reflex2Telemetry_.enabled = true;

@@ -107,7 +107,9 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                                                                                   : TR("Waiting for HUD-less and UI layers"));
         if (view.reflex2.enabled || settingsDraft.sourceDLSSG.reflex2.enabled)
         {
-            DrawSettingsValue(TR("Reflex 2"), view.reflex2.status.c_str());
+            DrawSettingsValue(TR("Frame Warp"), view.reflex2.activeLastFrame
+                ? TheosRenderPipeline::Reflex2::BackendModeName(view.reflex2.activeBackend)
+                : TR(view.reflex2.status.c_str()));
         }
         if (anr)
         {
@@ -170,7 +172,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
         bool r2LiveChanged = false;
         if (showDeveloperControls && ImGui::CollapsingHeader(TRID("Runtime details").c_str()))
             DrawLabGenerationDetails(view);
-        if (showDeveloperControls && ImGui::CollapsingHeader(TRID("Reflex 2 (Lab)").c_str()))
+        if (showDeveloperControls && ImGui::CollapsingHeader(TRID("Frame Warp (Lab)").c_str()))
         {
             namespace R2 = TheosRenderPipeline::Reflex2;
             auto& r2 = settingsDraft.sourceDLSSG.reflex2;
@@ -223,12 +225,14 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
             Flow labFlags;
             if (labFlags.Checkbox(TR("Edge & hole fill"), &r2.fillEdgesAndHoles)) { r2LiveChanged = true; }
             DrawSettingsHelp(TR("Reprojects real frames and a rolling unoccluded background cache to fill uncovered screen edges and disocclusion holes behind weapons or the 3rd-person player."));
+            ImGui::BeginDisabled(!st.nvidiaRuntimeFound || r2.backend == R2::BackendMode::BuiltinShader);
             if (labFlags.Checkbox(TR("Smooth edges"), &r2.edgeBlend)) { r2LiveChanged = true; }
-            DrawSettingsHelp(TR("Applies a directional motion blur along newly uncovered screen borders when neither real donor frame covers them."));
+            DrawSettingsHelp(TR("NVIDIA Reflex 2 only. Blurs uncovered screen edges when neither real frame covers them."));
             if (labFlags.Checkbox(TR("MatrixBuffer"), &r2.useMatrixBuffer)) { r2LiveChanged = true; }
-            DrawSettingsHelp(TR("Uploads warp matrices via a GPU buffer instead of pointer matrices (NVIDIA backend). Off uses NVIDIA's lower-noise gather kernel for small turns."));
+            DrawSettingsHelp(TR("NVIDIA Reflex 2 only. Uploads warp matrices through a GPU buffer."));
             if (labFlags.Checkbox(TR("Debug tint"), &reflex2DebugView_)) { r2LiveChanged = true; }
-            DrawSettingsHelp(TR("Tints warped frames: green = held mask, blue = next real frame fill, cyan = previous real frame fill, orange = unfilled edge, magenta = HUD."));
+            DrawSettingsHelp(TR("NVIDIA Reflex 2 only. Green marks the mask, blue and cyan mark frame fills, orange marks unfilled edges and magenta marks the HUD."));
+            ImGui::EndDisabled();
             if (ImGui::SmallButton(TR("Reset test")))
             {
                 reflex2TestYaw_ = 0.0f;
@@ -241,10 +245,10 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
             ImGui::SameLine();
             if (ImGui::SmallButton(TR("Rescan DLL"))) { RefreshReflex2Probe(); }
 
-            ImGui::TextWrapped(TR("Runtime: %s"),
+            ImGui::TextWrapped(TR("NVIDIA runtime: %s"),
                 st.runtimeSummary.empty()
-                    ? TR("nvngx_latewarp.dll not found (drop into SKSE\\Plugins\\TheosRenderPipeline\\Reflex2\\)")
-                    : st.runtimeSummary.c_str());
+                    ? TR("No runtime detected")
+                    : TR(st.runtimeSummary.c_str()));
             ImGui::TextWrapped(TR("Backend: %s | raw input: %s (%llu pkts, %llu polls)"),
                 st.activeLastFrame ? R2::BackendModeName(st.activeBackend) : TR("idle"),
                 st.rawInputActive ? TR("active") : TR("stopped"),
@@ -607,13 +611,15 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
             ImGui::TextDisabled("%s", TR("Lite is NVIDIA only; XeFG runs it as Interpolate."));
         }
 
-        // Reflex 2 Frame Warp settings (live-applied; Save as default keeps them).
-        DrawSettingsHeading(TR("Reflex 2 Frame Warp"));
+        // Keep the original Reflex2 settings keys for existing profiles.
+        DrawSettingsHeading(TR("Frame Warp (Experimental)"));
         {
             namespace R2 = TheosRenderPipeline::Reflex2;
             auto& r2 = draft.reflex2;
-            const bool nvAvailable = view.reflex2.nvidiaRuntimeFound;
-            const char* nvMissingReason = TR("Drop nvngx_latewarp.dll into SKSE\\Plugins\\TheosRenderPipeline\\Reflex2\\ to use NVIDIA's runtime.");
+            const bool nvAvailable = view.nvidiaAdapter && view.reflex2.nvidiaRuntimeFound;
+            const char* nvHelp = !view.nvidiaAdapter ? TR("NVIDIA Reflex 2 requires an NVIDIA GPU.")
+                : !nvAvailable ? TR("NVIDIA Reflex 2 needs a compatible nvngx_latewarp.dll in SKSE\\Plugins\\TheosRenderPipeline\\Reflex2\\. TRP works without this file.")
+                : TR("Use NVIDIA Reflex 2 with your installed nvngx_latewarp.dll. Works with frame generation on or off.");
             if (BeginSettingRows("fgReflex2", label))
             {
                 SettingRow(TR("Mode"), nullptr, false, false, [&] {
@@ -622,12 +628,14 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                     {
                         if (r2.backend == R2::BackendMode::BuiltinShader) { modeIdx = 2; }
                         else if (r2.backend == R2::BackendMode::NvidiaLatewarp) { modeIdx = 1; }
-                        else { modeIdx = nvAvailable ? 1 : 2; }
+                        else if (view.reflex2.activeLastFrame) {
+                            modeIdx = view.reflex2.activeBackend == R2::BackendMode::NvidiaLatewarp ? 1 : 2;
+                        } else { modeIdx = nvAvailable ? 1 : 2; }
                     }
                     const bool changed = Segmented("r2Mode", modeIdx, {
-                        Segment{TR("Off"), true, nullptr},
-                        Segment{"NVIDIA", nvAvailable, nvAvailable ? nullptr : nvMissingReason},  // not translated: product name
-                        Segment{TR("Shader"), true, nullptr},
+                        Segment{TR("Off"), true, TR("Disable Frame Warp. Your frame generation and latency settings stay unchanged.")},
+                        Segment{TR("NVIDIA Reflex 2"), nvAvailable, nvHelp},
+                        Segment{"TRP", true, TR("TRP uses the latest mouse input to adjust the view just before display. Works with frame generation on or off. No extra DLL required.")},
                     });
                     if (changed)
                     {
@@ -642,9 +650,6 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                             r2.backend = (modeIdx == 1) ? R2::BackendMode::NvidiaLatewarp : R2::BackendMode::BuiltinShader;
                         }
                     }
-                    DrawSettingsHelp(TR("Reflex 2 Frame Warp reprojects each frame to the latest raw mouse aim right before display "
-                                        "(works both natively and with frame generation). NVIDIA uses nvngx_latewarp.dll; Shader uses the built-in D3D12 compute pass. "
-                                        "Takes effect immediately; Save as default keeps it."));
                     r2LiveChanged |= changed;
                     return changed;
                 });
@@ -735,7 +740,9 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
 
             if (r2.enabled && r2.backend == R2::BackendMode::NvidiaLatewarp && !nvAvailable)
             {
-                ImGui::TextColored(kOchre, "%s", TR("nvngx_latewarp.dll not found in Reflex2\\; using built-in Shader fallback."));
+                ImGui::PushStyleColor(ImGuiCol_Text, kOchre);
+                ImGui::TextWrapped("%s", TR("NVIDIA Reflex 2 is unavailable. Select TRP to use Frame Warp without the NVIDIA runtime."));
+                ImGui::PopStyleColor();
             }
 
             if (r2LiveChanged)

@@ -219,7 +219,15 @@ void OverlayUI::DrawSettingsActions(const FrameView& view)
         ImGui::BeginDisabled(stagedChanges == 0 && !capturingHotkey);
         if (ImGui::Button(TR("Discard"), ImVec2(Px(110.0f), 0.0f)))
         {
+            const auto preview = settingsDraft.sourceDLSSG.reflex2;
             CaptureSettingsDraft();
+            // Frame Warp previews edits immediately, so restore the renderer as well as the controls.
+            if (preview != settingsDraft.sourceDLSSG.reflex2)
+            {
+                reflex2TestYaw_ = reflex2TestPitch_ = 0.0f;
+                reflex2DebugView_ = false;
+                ConfigureReflex2Live(settingsDraft.sourceDLSSG.reflex2);
+            }
             actionMessage = TR("Unapplied edits discarded.");
             actionMessageIsError = false;
         }

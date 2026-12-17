@@ -928,32 +928,33 @@ PreviewScenario DegradedSettings()
     return scenario;
 }
 
-PreviewScenario Reflex2Active(bool lab)
+PreviewScenario Reflex2Active(bool lab, Reflex2::BackendMode backend = Reflex2::BackendMode::NvidiaLatewarp)
 {
     auto scenario = Healthy();
-    scenario.name = lab ? "reflex2-lab" : "reflex2";
-    scenario.summary = lab
-        ? "Reflex 2 Frame Warp active with DLSS-G x4, 3rd person enabled, and Lab mode open"
-        : "Reflex 2 Frame Warp active with NVIDIA nvngx_latewarp.dll and DLSS-G x4";
+    const bool trp = backend == Reflex2::BackendMode::BuiltinShader;
+    scenario.name = trp ? "frame-warp-trp" : lab ? "reflex2-lab" : "reflex2";
+    scenario.summary = trp ? "TRP Frame Warp with DLSS-G x4 and no NVIDIA Latewarp DLL"
+        : lab ? "NVIDIA Reflex 2 with DLSS-G x4, 3rd person enabled and Lab mode open"
+              : "NVIDIA Reflex 2 with a user-supplied runtime and DLSS-G x4";
     scenario.labMode = lab;
     auto& r2Cfg = scenario.applied.sourceDLSSG.reflex2;
     r2Cfg.enabled = true;
-    r2Cfg.backend = Reflex2::BackendMode::NvidiaLatewarp;
+    r2Cfg.backend = backend;
     r2Cfg.allowThirdPerson = lab;
     scenario.draft = scenario.applied;
 
     auto& r2 = scenario.view.reflex2;
     r2.enabled = true;
     r2.activeLastFrame = true;
-    r2.nvidiaRuntimeFound = true;
-    r2.nvidiaRuntimeReady = true;
+    r2.nvidiaRuntimeFound = !trp;
+    r2.nvidiaRuntimeReady = !trp;
     r2.rawInputActive = true;
     r2.calibratedX = true;
     r2.calibratedY = true;
-    r2.requestedBackend = Reflex2::BackendMode::NvidiaLatewarp;
-    r2.activeBackend = Reflex2::BackendMode::NvidiaLatewarp;
-    r2.runtimeSummary = "nvngx_latewarp.dll (SKSE\\Plugins\\TheosRenderPipeline\\Reflex2\\)";
-    r2.status = "Active (NVIDIA Latewarp)";
+    r2.requestedBackend = backend;
+    r2.activeBackend = backend;
+    r2.runtimeSummary = trp ? "nvngx_latewarp.dll not found" : "nvngx_latewarp.dll (SKSE\\Plugins\\TheosRenderPipeline\\Reflex2\\)";
+    r2.status = trp ? "Active (TRP) (post-FG)" : "Active (NVIDIA Reflex 2) (post-FG)";
     r2.fgWarpedFrames = 6809;
     r2.rawPackets = 12480;
     r2.gamePolls = 1842;
@@ -993,5 +994,5 @@ std::vector<PreviewScenario> PreviewScenarios()
         DegradedAdapter(),
         DegradedXeFG(),
         DegradedMFG(), DegradedGuides(), DegradedNeural(), DegradedSettings(),
-        Reflex2Active(false), Reflex2Active(true)};
+        Reflex2Active(false), Reflex2Active(true), Reflex2Active(false, Reflex2::BackendMode::BuiltinShader)};
 }

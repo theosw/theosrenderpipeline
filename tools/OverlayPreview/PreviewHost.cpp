@@ -129,8 +129,16 @@ void OverlayUI::ApplySettingsDraft(bool saveAsDefault)
 void OverlayUI::RequestFrameGeneration(bool) {}
 void OverlayUI::ConfigureReflex2Live(const TheosRenderPipeline::Reflex2::Settings& settings)
 {
-    OverlayPreview::Scenario().view.reflex2.enabled = settings.enabled;
-    OverlayPreview::Scenario().view.reflex2.requestedBackend = settings.backend;
+    namespace R2 = TheosRenderPipeline::Reflex2;
+    auto& warp = OverlayPreview::Scenario().view.reflex2;
+    warp.enabled = settings.enabled;
+    warp.requestedBackend = settings.backend;
+    const bool nvidia = settings.backend == R2::BackendMode::NvidiaLatewarp ||
+        (settings.backend == R2::BackendMode::Auto && warp.nvidiaRuntimeFound);
+    warp.activeLastFrame = settings.enabled && (!nvidia || warp.nvidiaRuntimeFound);
+    warp.activeBackend = nvidia ? R2::BackendMode::NvidiaLatewarp : R2::BackendMode::BuiltinShader;
+    warp.status = !settings.enabled ? "Off" : !warp.activeLastFrame ? "NVIDIA Reflex 2 unavailable" :
+        nvidia ? "Active (NVIDIA Reflex 2)" : "Active (TRP)";
 }
 void OverlayUI::ResetReflex2Calibration() {}
 void OverlayUI::RefreshReflex2Probe() {}

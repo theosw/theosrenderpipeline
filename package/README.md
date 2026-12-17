@@ -654,6 +654,20 @@ pin"). If HIP/ZLUDA still crashes, disable the integrated GPU in Device Manager
 `TheosRenderPipeline.log` from `Documents\My Games\Skyrim Special Edition\SKSE`
 before starting Skyrim again, and include your GPU and driver version.
 
+## Frame Warp (experimental)
+
+Open **End > Frame generation > Frame Warp (Experimental)**. This adjusts
+the view using recent mouse input and works with frame generation on or off.
+It defaults to **Off**. Choose **TRP** for the built-in shader, then move
+the mouse briefly in gameplay to calibrate. If quick turns reveal the edges
+of the image, lower the lead time or angle under **Limits**. Third-person
+support is opt-in. Use **Save as default** to keep your settings.
+
+**NVIDIA Reflex 2** requires a compatible NVIDIA runtime you supply. Place
+your authorized copy of `nvngx_latewarp.dll` in
+`Data/SKSE/Plugins/TheosRenderPipeline/Reflex2/` before starting Skyrim.
+Neither edition includes this DLL or searches other games for it.
+
 ## ANR frame generation (experimental)
 
 Both Standard and Universal support user-supplied ANR frame-generation runtimes

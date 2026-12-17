@@ -114,6 +114,18 @@ namespace
         CSimpleIniA ini;
         ini.SetUnicode();
         const Settings defaults = LoadSettings(ini);
+        CHECK(!defaults.enabled);
+        CHECK(defaults.backend == BackendMode::BuiltinShader);
+        CHECK(defaults.runtimePath.empty());
+        CHECK(defaults.allowWithFrameGen);
+        ini.SetBoolValue("Reflex2", "Enabled", true);
+        CHECK(LoadSettings(ini).backend == BackendMode::BuiltinShader);
+        ini.SetLongValue("Reflex2", "Backend", 0); // Preserve explicit legacy Auto.
+        CHECK(LoadSettings(ini).backend == BackendMode::Auto);
+        Settings builtin{};
+        builtin.enabled = true;
+        StoreSettings(ini, builtin);
+        CHECK(LoadSettings(ini) == builtin);
         CHECK(defaults.maxLeadMs == 20);
         CHECK(defaults.thirdPersonLeadMs == 10);
         CHECK(std::abs(defaults.noWarpDistance - 85.0f) < 1e-4f);
@@ -172,7 +184,7 @@ namespace
         bad.noWarpDistance = -10.0f;
         bad.maskMarginPx = 99;
         const Settings clean = SanitizeSettings(bad);
-        CHECK(clean.backend == BackendMode::Auto);
+        CHECK(clean.backend == BackendMode::BuiltinShader);
         CHECK(clean.inputDelayMs == 40);
         CHECK(clean.maxLeadMs == 200);
         CHECK(clean.thirdPersonLeadMs == 0);
@@ -185,13 +197,21 @@ namespace
 
     void TestRuntimeProbe()
     {
-        const auto tmp = std::filesystem::temp_directory_path() / "trp_reflex2_probe_test";
+        const auto tmp = std::filesystem::temp_directory_path() / ("trp_reflex2_probe_test_" + std::to_string(::GetCurrentProcessId()));
         std::error_code ec;
         std::filesystem::remove_all(tmp, ec);
         std::filesystem::create_directories(tmp / "TheosRenderPipeline" / "Reflex2", ec);
 
-        // Missing file (disable Steam host scan so the test is deterministic).
-        const auto missing = ProbeRuntime({}, tmp, {}, false);
+        // A DLL outside the plugin directories must only be considered by explicit opt-in.
+        const auto external = tmp / "other-game";
+        std::filesystem::create_directories(external, ec);
+        const auto externalDll = external / "nvngx_latewarp.dll";
+        std::ofstream(externalDll) << "not a PE image";
+        CHECK(FindCandidateRuntime(external, tmp) == externalDll);
+        CHECK(FindCandidateRuntime(externalDll, tmp) == externalDll);
+        CHECK(FindCandidateRuntime("other-game", tmp) == externalDll);
+        CHECK(FindCandidateRuntime({}, tmp).empty());
+        const auto missing = ProbeRuntime({}, tmp);
         CHECK(!missing.Available());
 
         // Non-PE junk file.
@@ -223,6 +243,21 @@ namespace
         CHECK(valid.Available());
         CHECK(valid.build == RuntimeBuild::Custom);
         CHECK(valid.sha256.size() == 64);
+        CHECK(valid.path == dllPath);
+        CHECK(!ProbeRuntime(external, tmp).Available()); // An explicit path overrides local defaults.
+        const auto trpRoot = tmp / "TheosRenderPipeline";
+        const auto streamline = trpRoot / "NVIDIA" / "Streamline";
+        std::filesystem::create_directories(streamline, ec);
+        const auto rootDll = trpRoot / "nvngx_latewarp.dll";
+        const auto streamlineDll = streamline / "nvngx_latewarp.dll";
+        std::filesystem::copy_file(dllPath, rootDll, ec);
+        std::filesystem::copy_file(dllPath, streamlineDll, ec);
+        CHECK(ProbeRuntime({}, tmp, streamline).path == dllPath);
+        std::filesystem::remove(dllPath, ec);
+        CHECK(ProbeRuntime({}, tmp, streamline).path == rootDll);
+        std::filesystem::remove(rootDll, ec);
+        CHECK(ProbeRuntime({}, tmp, streamline).path == streamlineDll);
+        CHECK(ProbeRuntime({}, tmp).path.empty());
 
         std::filesystem::remove_all(tmp, ec);
     }
@@ -1084,7 +1119,7 @@ namespace
         pass.ResetAfterRetirement();
     }
 
-    void TestDonorMatrixLeadCapAndSteamVdf()
+    void TestDonorMatrixAndLeadCap()
     {
         using namespace DirectX;
         // 1. BuildClipToDonorMatrix with BOTH yaw rotation and world translation.
@@ -1123,17 +1158,6 @@ namespace
         CHECK(ClampLeadQpc(1'400'000, 1'000'000, 8, kFreq) == 1'080'000);  // clamped to 8 ms (3P)
         CHECK(ClampLeadQpc(1'050'000, 1'000'000, 20, kFreq) == 1'050'000); // under cap -> unchanged
         CHECK(ClampLeadQpc(1'400'000, 1'000'000, 0, kFreq) == 1'400'000);  // 0 = unlimited
-
-        // 3. ParseSteamLibraryFoldersVdf parses escaped library paths cleanly.
-        const std::string vdf =
-            "\"libraryfolders\"\n{\n"
-            "\t\"0\"\n\t{\n\t\t\"path\"\t\t\"C:\\\\Program Files (x86)\\\\Steam\"\n\t}\n"
-            "\t\"1\"\n\t{\n\t\t\"path\"\t\t\"D:\\\\SteamLibrary\"\n\t}\n"
-            "}\n";
-        const auto libs = detail::ParseSteamLibraryFoldersVdf(vdf);
-        CHECK(libs.size() == 2);
-        CHECK(libs[0] == std::filesystem::path(L"C:\\Program Files (x86)\\Steam"));
-        CHECK(libs[1] == std::filesystem::path(L"D:\\SteamLibrary"));
     }
 
     // Reproduces the live provider-switch stack overflow (0xC00000FD) when a third-party
@@ -1781,7 +1805,7 @@ int main()
     TestNgxParameterContract();
     TestBuiltinD3D12WarpExecution();
     TestRollingBgCacheHoleFill();
-    TestDonorMatrixLeadCapAndSteamVdf();
+    TestDonorMatrixAndLeadCap();
     TestVtableRehookNoCycle();
     TestBurstCadenceTracker();
     TestPacedMouseClock();
