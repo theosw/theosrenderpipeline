@@ -566,28 +566,36 @@ void main(uint3 id : SV_DispatchThreadID)
         ::QueryPerformanceCounter(&nowQpc);
 
         const auto counts = RawMouseInput::Get().Snapshot();
-        std::int64_t sampleX = counts.totalX;
-        std::int64_t sampleY = counts.totalY;
-        std::int64_t targetSampleQpc = nowQpc.QuadPart;
+        double sampleX = static_cast<double>(counts.totalX);
+        double sampleY = static_cast<double>(counts.totalY);
+        std::int64_t baseTargetQpc = nowQpc.QuadPart;
         if (job.settings.inputDelayMs > 0 && qpcFreq_ > 0) {
-            targetSampleQpc -= (qpcFreq_ * static_cast<std::int64_t>(job.settings.inputDelayMs)) / 1000;
+            baseTargetQpc -= (qpcFreq_ * static_cast<std::int64_t>(job.settings.inputDelayMs)) / 1000;
         }
         const int activeLeadMs = job.inFirstPerson ? job.settings.maxLeadMs : job.settings.thirdPersonLeadMs;
-        if (activeLeadMs > 0 && qpcFreq_ > 0 && job.floorQpc > 0) {
-            targetSampleQpc = ClampLeadQpc(targetSampleQpc, job.floorQpc, activeLeadMs, qpcFreq_);
+        std::int64_t targetSampleQpcX = (activeLeadMs > 0 && qpcFreq_ > 0 && job.floorQpcX > 0)
+            ? ClampLeadQpc(baseTargetQpc, job.floorQpcX, activeLeadMs, qpcFreq_)
+            : baseTargetQpc;
+        std::int64_t targetSampleQpcY = (activeLeadMs > 0 && qpcFreq_ > 0 && job.floorQpcY > 0)
+            ? ClampLeadQpc(baseTargetQpc, job.floorQpcY, activeLeadMs, qpcFreq_)
+            : baseTargetQpc;
+        if (targetSampleQpcX < nowQpc.QuadPart) {
+            double ignoredY = 0.0;
+            RawMouseInput::Get().SampleAtQpcInterp(targetSampleQpcX, job.floorQpcX, sampleX, ignoredY);
         }
-        if (targetSampleQpc < nowQpc.QuadPart) {
-            RawMouseInput::Get().SampleAtQpc(targetSampleQpc, job.floorQpc, sampleX, sampleY);
+        if (targetSampleQpcY < nowQpc.QuadPart) {
+            double ignoredX = 0.0;
+            RawMouseInput::Get().SampleAtQpcInterp(targetSampleQpcY, job.floorQpcY, ignoredX, sampleY);
         }
 
         double lateDx = 0.0;
         double lateDy = 0.0;
         if (!job.overlayVisible) {
-            ComputeMouseOnlyFgDelta(
-                sampleX, sampleY,
-                job.prevPolledX, job.prevPolledY, job.prevPolledValid,
-                job.polledX, job.polledY,
-                job.phase, lateDx, lateDy);
+            double dummy = 0.0;
+            ComputeMouseOnlyFgDelta(sampleX, 0.0, job.prevPolledX, 0, job.prevPolledValidX,
+                job.polledX, 0, job.phase, lateDx, dummy);
+            ComputeMouseOnlyFgDelta(0.0, sampleY, 0, job.prevPolledY, job.prevPolledValidY,
+                0, job.polledY, job.phase, dummy, lateDy);
         }
 
         float totalYaw = 0.0f;
@@ -1482,14 +1490,19 @@ void main(uint3 id : SV_DispatchThreadID)
         const auto& cal = snap.params.calibration;
 
         const auto counts = RawMouseInput::Get().Snapshot();
-        std::int64_t sampleX = counts.totalX;
-        std::int64_t sampleY = counts.totalY;
-        // Combine optional user InputDelayMs, RTX 50 HFM burst staggering, and per-camera
-        // MaxLeadMs (1P) / ThirdPersonLeadMs (3P) caps on the 1000 Hz mouse ring buffer.
-        const std::int64_t floorQpc = (isGenerated && snap.params.prevPolledValid && snap.params.prevPolledQpc > 0 &&
-            snap.params.polledQpc >= snap.params.prevPolledQpc)
-            ? (snap.params.prevPolledQpc + ((snap.params.polledQpc - snap.params.prevPolledQpc) * static_cast<std::int64_t>(k + 1u)) / static_cast<std::int64_t>(mult))
-            : snap.params.polledQpc;
+        double sampleX = static_cast<double>(counts.totalX);
+        double sampleY = static_cast<double>(counts.totalY);
+        // Combine optional user InputDelayMs, Flip Metering PLL / HFM burst staggering, and
+        // per-axis lag-aligned MaxLeadMs (1P) / ThirdPersonLeadMs (3P) caps using linearly
+        // interpolated 1000 Hz mouse samples (eliminates integer stair-stepping on 5120x1440).
+        const std::int64_t floorQpcX = (isGenerated && snap.params.prevPolledValidX && snap.params.prevPolledQpcX > 0 &&
+            snap.params.polledQpcX >= snap.params.prevPolledQpcX)
+            ? (snap.params.prevPolledQpcX + ((snap.params.polledQpcX - snap.params.prevPolledQpcX) * static_cast<std::int64_t>(k + 1u)) / static_cast<std::int64_t>(mult))
+            : snap.params.polledQpcX;
+        const std::int64_t floorQpcY = (isGenerated && snap.params.prevPolledValidY && snap.params.prevPolledQpcY > 0 &&
+            snap.params.polledQpcY >= snap.params.prevPolledQpcY)
+            ? (snap.params.prevPolledQpcY + ((snap.params.polledQpcY - snap.params.prevPolledQpcY) * static_cast<std::int64_t>(k + 1u)) / static_cast<std::int64_t>(mult))
+            : snap.params.polledQpcY;
         std::int64_t baseSampleQpc = nowQpc.QuadPart;
         if (!inBurstMode && !tag && snap.params.flipMeteringActive && qpcFreq_ > 0) {
             // XeFG with NVIDIA Flip Metering ON: smooth out uneven CPU submit timing
@@ -1514,21 +1527,29 @@ void main(uint3 id : SV_DispatchThreadID)
             targetSampleQpc = burstAnchor - staggerBack - totalBackQpc;
         }
         const int activeLeadMs = snap.params.inFirstPerson ? settings.maxLeadMs : settings.thirdPersonLeadMs;
-        if (activeLeadMs > 0 && qpcFreq_ > 0 && floorQpc > 0) {
-            targetSampleQpc = ClampLeadQpc(targetSampleQpc, floorQpc, activeLeadMs, qpcFreq_);
+        const std::int64_t targetSampleQpcX = (activeLeadMs > 0 && qpcFreq_ > 0 && floorQpcX > 0)
+            ? ClampLeadQpc(targetSampleQpc, floorQpcX, activeLeadMs, qpcFreq_)
+            : targetSampleQpc;
+        const std::int64_t targetSampleQpcY = (activeLeadMs > 0 && qpcFreq_ > 0 && floorQpcY > 0)
+            ? ClampLeadQpc(targetSampleQpc, floorQpcY, activeLeadMs, qpcFreq_)
+            : targetSampleQpc;
+        if (targetSampleQpcX < nowQpc.QuadPart) {
+            double ignoredY = 0.0;
+            RawMouseInput::Get().SampleAtQpcInterp(targetSampleQpcX, floorQpcX, sampleX, ignoredY);
         }
-        if (targetSampleQpc < nowQpc.QuadPart) {
-            RawMouseInput::Get().SampleAtQpc(targetSampleQpc, floorQpc, sampleX, sampleY);
+        if (targetSampleQpcY < nowQpc.QuadPart) {
+            double ignoredX = 0.0;
+            RawMouseInput::Get().SampleAtQpcInterp(targetSampleQpcY, floorQpcY, ignoredX, sampleY);
         }
 
         double lateDx = 0.0;
         double lateDy = 0.0;
         if (!snap.params.overlayVisible) {
-            ComputeMouseOnlyFgDelta(
-                sampleX, sampleY,
-                snap.params.prevPolledX, snap.params.prevPolledY, snap.params.prevPolledValid,
-                snap.params.polledX, snap.params.polledY,
-                phase, lateDx, lateDy);
+            double dummy = 0.0;
+            ComputeMouseOnlyFgDelta(sampleX, 0.0, snap.params.prevPolledX, 0, snap.params.prevPolledValidX,
+                snap.params.polledX, 0, phase, lateDx, dummy);
+            ComputeMouseOnlyFgDelta(0.0, sampleY, 0, snap.params.prevPolledY, snap.params.prevPolledValidY,
+                0, snap.params.polledY, phase, dummy, lateDy);
         }
 
         float totalYaw = 0.0f;
@@ -1855,12 +1876,12 @@ void main(uint3 id : SV_DispatchThreadID)
             job.calibration = cal;
             job.prevPolledX = snap.params.prevPolledX;
             job.prevPolledY = snap.params.prevPolledY;
-            job.prevPolledQpc = snap.params.prevPolledQpc;
-            job.prevPolledValid = snap.params.prevPolledValid;
+            job.prevPolledValidX = snap.params.prevPolledValidX;
+            job.prevPolledValidY = snap.params.prevPolledValidY;
             job.polledX = snap.params.polledX;
             job.polledY = snap.params.polledY;
-            job.polledQpc = snap.params.polledQpc;
-            job.floorQpc = floorQpc;
+            job.floorQpcX = floorQpcX;
+            job.floorQpcY = floorQpcY;
             job.renderedConst = renderedConst;
             job.activeArm = activeArm;
             job.renderedWorldToView = renderedCam.worldToView;

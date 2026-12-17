@@ -410,6 +410,20 @@ namespace
         CHECK(sNew.lagX == 0 && sNew.lagY == 0);
         CHECK(std::abs(sNew.radPerCountX - newRadX) < 1e-4f);
         CHECK(std::abs(sNew.radPerCountY - newRadY) < 1e-4f);
+
+        // Noisy 3rd-person SmoothCam frames (low R^2) must NOT overwrite a locked high-confidence fit.
+        cal.BreakContinuity();
+        for (std::size_t i = 0; i < 120; ++i) {
+            const std::int64_t dx = (i % 2 == 0 ? 1 : -1) * 20;
+            const std::int64_t dy = (i % 3 == 0 ? 1 : -1) * 18;
+            const float noisyYaw = static_cast<float>(dx) * (newRadX * 0.5f) + ((i % 5) - 2) * 0.04f;
+            const float noisyPitch = static_cast<float>(dy) * (newRadY * 0.5f) + ((i % 7) - 3) * 0.04f;
+            cal.Observe(dx, dy, noisyYaw, noisyPitch);
+        }
+        const auto sLocked = cal.State();
+        CHECK(sLocked.calibratedX && sLocked.calibratedY);
+        CHECK(std::abs(sLocked.radPerCountX - newRadX) < 1e-4f);
+        CHECK(std::abs(sLocked.radPerCountY - newRadY) < 1e-4f);
     }
 
     void TestMouseOnlyFgFormula()
@@ -498,6 +512,12 @@ namespace
         // Floor clamping: if aim < minQpc (25ms), must return sample at minQpc (25ms -> 250, -100).
         CHECK(RawMouseInput::QueryRingAtQpc(ring, write, 15000, 25000, sx, sy));
         CHECK(sx == 250 && sy == -100);
+        // Sub-packet linear interpolation between discrete 1000 Hz samples eliminates stair-stepping.
+        double ix = 0.0, iy = 0.0;
+        CHECK(RawMouseInput::QueryRingAtQpcInterp(ring, write, 1500, 1000, ix, iy));
+        CHECK(std::abs(ix - 15.0) < 1e-6 && std::abs(iy - (-6.0)) < 1e-6);
+        CHECK(RawMouseInput::QueryRingAtQpcInterp(ring, write, 2250, 1000, ix, iy));
+        CHECK(std::abs(ix - 22.5) < 1e-6 && std::abs(iy - (-9.0)) < 1e-6);
     }
 
     void TestNgxParameterContract()

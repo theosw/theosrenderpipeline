@@ -790,17 +790,46 @@ namespace TheosRenderPipeline::SourceDLSSG
 					std::scoped_lock lock(reflex2Mutex_);
 					reflex2Calibrator_.BreakContinuity();
 				}
+				if (!continuous) {
+					reflex2PollHist_.fill({});
+				} else {
+					reflex2PollHist_[3] = reflex2PollHist_[2];
+					reflex2PollHist_[2] = reflex2PollHist_[1];
+					reflex2PollHist_[1] = reflex2PollHist_[0];
+				}
+				reflex2PollHist_[0] = { baselineX, baselineY, baselineQpc, true };
+
+				// Align each axis's mouse baseline to the exact poll frame that produced
+				// `a_constants` using the calibrator's measured poll-to-camera frame lag
+				// (e.g. lagX=2, lagY=1 in Skyrim SE). Without lag alignment, mouse stops and
+				// speed changes subtract future polls that haven't rotated the camera yet,
+				// causing visible backward snaps ("grid-snapping").
+				Reflex2::SensitivityCalibrator::Snapshot calNow{};
+				{
+					std::scoped_lock lock(reflex2Mutex_);
+					calNow = reflex2Calibrator_.State();
+				}
+				const std::size_t lagX = calNow.calibratedX ? (std::min<std::size_t>)(calNow.lagX, 2u) : 0u;
+				const std::size_t lagY = calNow.calibratedY ? (std::min<std::size_t>)(calNow.lagY, 2u) : 0u;
+				const auto& curEntryX = reflex2PollHist_[lagX].valid ? reflex2PollHist_[lagX] : reflex2PollHist_[0];
+				const auto& prevEntryX = reflex2PollHist_[lagX].valid ? reflex2PollHist_[lagX + 1u] : reflex2PollHist_[1];
+				const auto& curEntryY = reflex2PollHist_[lagY].valid ? reflex2PollHist_[lagY] : reflex2PollHist_[0];
+				const auto& prevEntryY = reflex2PollHist_[lagY].valid ? reflex2PollHist_[lagY + 1u] : reflex2PollHist_[1];
+
 				reflex2FramePrevCamera_ = reflex2PrevCamera_;
 				reflex2FramePrevCameraValid_ = reflex2PrevCameraValid_ && a_constants.reset != sl::eTrue;
 				reflex2FramePrevOrbitArm_ = reflex2PrevOrbitArm_;
 				reflex2FrameCurOrbitArm_ = curArm;
-				reflex2FramePrevPolledX_ = reflex2PrevPolledX_;
-				reflex2FramePrevPolledY_ = reflex2PrevPolledY_;
-				reflex2FramePrevPolledQpc_ = reflex2PrevPolledQpc_;
-				reflex2FramePrevPolledValid_ = continuous;
-				reflex2FramePolledX_ = baselineX;
-				reflex2FramePolledY_ = baselineY;
-				reflex2FramePolledQpc_ = baselineQpc;
+				reflex2FramePrevPolledX_ = prevEntryX.valid ? prevEntryX.x : curEntryX.x;
+				reflex2FramePrevPolledQpcX_ = prevEntryX.valid ? prevEntryX.qpc : curEntryX.qpc;
+				reflex2FramePrevPolledValidX_ = continuous && prevEntryX.valid;
+				reflex2FramePolledX_ = curEntryX.x;
+				reflex2FramePolledQpcX_ = curEntryX.qpc;
+				reflex2FramePrevPolledY_ = prevEntryY.valid ? prevEntryY.y : curEntryY.y;
+				reflex2FramePrevPolledQpcY_ = prevEntryY.valid ? prevEntryY.qpc : curEntryY.qpc;
+				reflex2FramePrevPolledValidY_ = continuous && prevEntryY.valid;
+				reflex2FramePolledY_ = curEntryY.y;
+				reflex2FramePolledQpcY_ = curEntryY.qpc;
 				reflex2FrameCaptureQpc_ = captureQpc.QuadPart;
 				reflex2FramePrepared_ = true;
 				reflex2PrevCamera_ = a_constants;
@@ -813,7 +842,9 @@ namespace TheosRenderPipeline::SourceDLSSG
 				reflex2FramePrepared_ = false;
 				reflex2PrevCameraValid_ = false;
 				reflex2FramePrevCameraValid_ = false;
-				reflex2FramePrevPolledValid_ = false;
+				reflex2FramePrevPolledValidX_ = false;
+				reflex2FramePrevPolledValidY_ = false;
+				reflex2PollHist_.fill({});
 				reflex2PrevOrbitArm_ = {};
 				reflex2FramePrevOrbitArm_ = {};
 				reflex2FrameCurOrbitArm_ = {};
@@ -1744,7 +1775,9 @@ namespace TheosRenderPipeline::SourceDLSSG
 		reflex2Pass_.reset();
 		reflex2PrevCameraValid_ = false;
 		reflex2FramePrevCameraValid_ = false;
-		reflex2FramePrevPolledValid_ = false;
+		reflex2FramePrevPolledValidX_ = false;
+		reflex2FramePrevPolledValidY_ = false;
+		reflex2PollHist_.fill({});
 		reflex2FramePrepared_ = false;
 		reflex2HudlessCurrent_ = false;
 		reflex2ObjectsCurrent_ = false;
@@ -2603,11 +2636,14 @@ namespace TheosRenderPipeline::SourceDLSSG
 			fgParams.curOrbitArm = reflex2FrameCurOrbitArm_;
 			fgParams.prevPolledX = reflex2FramePrevPolledX_;
 			fgParams.prevPolledY = reflex2FramePrevPolledY_;
-			fgParams.prevPolledQpc = reflex2FramePrevPolledQpc_;
-			fgParams.prevPolledValid = reflex2FramePrevPolledValid_;
+			fgParams.prevPolledQpcX = reflex2FramePrevPolledQpcX_;
+			fgParams.prevPolledQpcY = reflex2FramePrevPolledQpcY_;
+			fgParams.prevPolledValidX = reflex2FramePrevPolledValidX_;
+			fgParams.prevPolledValidY = reflex2FramePrevPolledValidY_;
 			fgParams.polledX = reflex2FramePolledX_;
 			fgParams.polledY = reflex2FramePolledY_;
-			fgParams.polledQpc = reflex2FramePolledQpc_;
+			fgParams.polledQpcX = reflex2FramePolledQpcX_;
+			fgParams.polledQpcY = reflex2FramePolledQpcY_;
 			fgParams.captureQpc = reflex2FrameCaptureQpc_;
 			fgParams.expectedMultiplier = (std::max)(1u, EffectiveMultiplier());
 			fgParams.source = FrameIndex() + 1;
@@ -2667,8 +2703,8 @@ namespace TheosRenderPipeline::SourceDLSSG
 		}
 
 		const auto counts = rawInput.Snapshot();
-		std::int64_t sampleX = counts.totalX;
-		std::int64_t sampleY = counts.totalY;
+		double sampleX = static_cast<double>(counts.totalX);
+		double sampleY = static_cast<double>(counts.totalY);
 		const int activeLeadMs = inFirstPerson ? settings.maxLeadMs : settings.thirdPersonLeadMs;
 		if (settings.inputDelayMs > 0 || activeLeadMs > 0) {
 			LARGE_INTEGER nowQpc{}, freq{};
@@ -2676,24 +2712,34 @@ namespace TheosRenderPipeline::SourceDLSSG
 			::QueryPerformanceFrequency(&freq);
 			if (freq.QuadPart > 0) {
 				const std::int64_t backQpc = (freq.QuadPart * static_cast<std::int64_t>(settings.inputDelayMs)) / 1000;
-				std::int64_t targetQpc = nowQpc.QuadPart - backQpc;
-				if (activeLeadMs > 0 && reflex2FramePolledQpc_ > 0) {
-					targetQpc = Reflex2::ClampLeadQpc(targetQpc, reflex2FramePolledQpc_, activeLeadMs, freq.QuadPart);
+				const std::int64_t baseTarget = nowQpc.QuadPart - backQpc;
+				std::int64_t targetQpcX = (activeLeadMs > 0 && reflex2FramePolledQpcX_ > 0)
+					? Reflex2::ClampLeadQpc(baseTarget, reflex2FramePolledQpcX_, activeLeadMs, freq.QuadPart)
+					: baseTarget;
+				std::int64_t targetQpcY = (activeLeadMs > 0 && reflex2FramePolledQpcY_ > 0)
+					? Reflex2::ClampLeadQpc(baseTarget, reflex2FramePolledQpcY_, activeLeadMs, freq.QuadPart)
+					: baseTarget;
+				if (targetQpcX < nowQpc.QuadPart) {
+					double ignoredY = 0.0;
+					rawInput.SampleAtQpcInterp(targetQpcX, reflex2FramePolledQpcX_, sampleX, ignoredY);
 				}
-				if (targetQpc < nowQpc.QuadPart) {
-					rawInput.SampleAtQpc(targetQpc, reflex2FramePolledQpc_, sampleX, sampleY);
+				if (targetQpcY < nowQpc.QuadPart) {
+					double ignoredX = 0.0;
+					rawInput.SampleAtQpcInterp(targetQpcY, reflex2FramePolledQpcY_, ignoredX, sampleY);
 				}
 			}
 		}
 		const bool suppressMouse = overlayVisible || !lookingEnabled;
-		const std::int64_t lateDx = suppressMouse ? 0 : (sampleX - reflex2FramePolledX_);
-		const std::int64_t lateDy = suppressMouse ? 0 : (sampleY - reflex2FramePolledY_);
+		const double lateDxD = suppressMouse ? 0.0 : (sampleX - static_cast<double>(reflex2FramePolledX_));
+		const double lateDyD = suppressMouse ? 0.0 : (sampleY - static_cast<double>(reflex2FramePolledY_));
+		const std::int64_t lateDx = static_cast<std::int64_t>(std::llround(lateDxD));
+		const std::int64_t lateDy = static_cast<std::int64_t>(std::llround(lateDyD));
 		float yawRad = 0.0f;
 		float pitchRad = 0.0f;
 		bool calibrated = false;
 		{
 			std::scoped_lock lock(reflex2Mutex_);
-			calibrated = reflex2Calibrator_.Predict(static_cast<double>(lateDx), static_cast<double>(lateDy),
+			calibrated = reflex2Calibrator_.Predict(lateDxD, lateDyD,
 				settings.strength, settings.maxWarpDegrees, yawRad, pitchRad);
 		}
 		yawRad += settings.testYawDegrees * Reflex2::kDegToRad;
@@ -2814,8 +2860,8 @@ namespace TheosRenderPipeline::SourceDLSSG
 		const bool lookingEnabled = !controlMap || controlMap->IsLookingControlsEnabled();
 		auto& rawInput = Reflex2::RawMouseInput::Get();
 		const auto counts = rawInput.Snapshot();
-		std::int64_t sampleX = counts.totalX;
-		std::int64_t sampleY = counts.totalY;
+		double sampleX = static_cast<double>(counts.totalX);
+		double sampleY = static_cast<double>(counts.totalY);
 		auto* playerCam = RE::PlayerCamera::GetSingleton();
 		const bool inFirstPerson = playerCam && playerCam->IsInFirstPerson();
 		const int activeLeadMs = inFirstPerson ? update.settings.maxLeadMs : update.settings.thirdPersonLeadMs;
@@ -2825,23 +2871,33 @@ namespace TheosRenderPipeline::SourceDLSSG
 			::QueryPerformanceFrequency(&freq);
 			if (freq.QuadPart > 0) {
 				const std::int64_t backQpc = (freq.QuadPart * static_cast<std::int64_t>(update.settings.inputDelayMs)) / 1000;
-				std::int64_t targetQpc = nowQpc.QuadPart - backQpc;
-				if (activeLeadMs > 0 && reflex2FramePolledQpc_ > 0) {
-					targetQpc = Reflex2::ClampLeadQpc(targetQpc, reflex2FramePolledQpc_, activeLeadMs, freq.QuadPart);
+				const std::int64_t baseTarget = nowQpc.QuadPart - backQpc;
+				std::int64_t targetQpcX = (activeLeadMs > 0 && reflex2FramePolledQpcX_ > 0)
+					? Reflex2::ClampLeadQpc(baseTarget, reflex2FramePolledQpcX_, activeLeadMs, freq.QuadPart)
+					: baseTarget;
+				std::int64_t targetQpcY = (activeLeadMs > 0 && reflex2FramePolledQpcY_ > 0)
+					? Reflex2::ClampLeadQpc(baseTarget, reflex2FramePolledQpcY_, activeLeadMs, freq.QuadPart)
+					: baseTarget;
+				if (targetQpcX < nowQpc.QuadPart) {
+					double ignoredY = 0.0;
+					rawInput.SampleAtQpcInterp(targetQpcX, reflex2FramePolledQpcX_, sampleX, ignoredY);
 				}
-				if (targetQpc < nowQpc.QuadPart) {
-					rawInput.SampleAtQpc(targetQpc, reflex2FramePolledQpc_, sampleX, sampleY);
+				if (targetQpcY < nowQpc.QuadPart) {
+					double ignoredX = 0.0;
+					rawInput.SampleAtQpcInterp(targetQpcY, reflex2FramePolledQpcY_, ignoredX, sampleY);
 				}
 			}
 		}
 		const bool suppressMouse = overlayVisible || !lookingEnabled;
-		const std::int64_t lateDx = suppressMouse ? 0 : (sampleX - reflex2FramePolledX_);
-		const std::int64_t lateDy = suppressMouse ? 0 : (sampleY - reflex2FramePolledY_);
+		const double lateDxD = suppressMouse ? 0.0 : (sampleX - static_cast<double>(reflex2FramePolledX_));
+		const double lateDyD = suppressMouse ? 0.0 : (sampleY - static_cast<double>(reflex2FramePolledY_));
+		const std::int64_t lateDx = static_cast<std::int64_t>(std::llround(lateDxD));
+		const std::int64_t lateDy = static_cast<std::int64_t>(std::llround(lateDyD));
 		float yawRad = 0.0f;
 		float pitchRad = 0.0f;
 		{
 			std::scoped_lock lock(reflex2Mutex_);
-			reflex2Calibrator_.Predict(static_cast<double>(lateDx), static_cast<double>(lateDy),
+			reflex2Calibrator_.Predict(lateDxD, lateDyD,
 				update.settings.strength, update.settings.maxWarpDegrees, yawRad, pitchRad);
 		}
 		yawRad += update.settings.testYawDegrees * Reflex2::kDegToRad;

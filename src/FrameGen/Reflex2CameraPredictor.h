@@ -456,7 +456,7 @@ namespace TheosRenderPipeline::Reflex2
     // scripted turns, head-bob) and turns calibration error into mild latency error
     // rather than sawtooth judder at batch boundaries.
     inline void ComputeMouseOnlyFgDelta(
-        std::int64_t totalX, std::int64_t totalY,
+        double totalX, double totalY,
         std::int64_t prevPolledX, std::int64_t prevPolledY, bool prevPolledValid,
         std::int64_t curPolledX, std::int64_t curPolledY,
         float phase, double& outLateX, double& outLateY) noexcept
@@ -468,8 +468,8 @@ namespace TheosRenderPipeline::Reflex2
         const double baseY = prevPolledValid
             ? (static_cast<double>(prevPolledY) + static_cast<double>(curPolledY - prevPolledY) * t)
             : static_cast<double>(curPolledY);
-        outLateX = static_cast<double>(totalX) - baseX;
-        outLateY = static_cast<double>(totalY) - baseY;
+        outLateX = totalX - baseX;
+        outLateY = totalY - baseY;
     }
 
     // Rolling lag-aware least-squares mouse sensitivity calibrator with R^2 confidence gate.
@@ -483,6 +483,8 @@ namespace TheosRenderPipeline::Reflex2
         static constexpr std::size_t kMaxLag = 2;
         static constexpr std::uint32_t kMinPairs = 12;
         static constexpr float kMinR2 = 0.70f;
+        static constexpr float kLockR2 = 0.93f;
+        static constexpr std::uint32_t kLockMinPairs = 24;
         static constexpr double kMinMouseEnergy = 150.0;
 
         struct Snapshot
@@ -507,6 +509,8 @@ namespace TheosRenderPipeline::Reflex2
             write_ = 0;
             epoch_ = 0;
             cached_ = {};
+            lockedX_ = {};
+            lockedY_ = {};
         }
 
         // Call on menus, loading screens, camera cuts, or pauses so lag regression never
@@ -633,11 +637,42 @@ namespace TheosRenderPipeline::Reflex2
             }
         }
 
+        struct LockedAxis
+        {
+            bool valid{};
+            float slope{};
+            std::uint32_t lag{};
+            float r2{};
+        };
+
         void Recompute() noexcept
         {
             Snapshot s{};
             FitAxis(true, s.radPerCountX, s.r2X, s.lagX, s.samplesX, s.calibratedX);
             FitAxis(false, s.radPerCountY, s.r2Y, s.lagY, s.samplesY, s.calibratedY);
+
+            // Preserve a high-confidence sensitivity/lag lock across noisy 3rd-person
+            // movement or SmoothCam damping windows: once locked (R^2 >= 0.93, n >= 24),
+            // only overwrite on an equally clean or very high-confidence fit (R^2 >= 0.96,
+            // n >= 40, e.g. a real DPI change) so gradual noise ingress cannot drag the slope.
+            auto applyLock = [](LockedAxis& locked, float& slope, float& r2,
+                                std::uint32_t& lag, std::uint32_t samples, bool& calibrated) {
+                const bool initialLock = !locked.valid && calibrated && r2 >= kLockR2 && samples >= kLockMinPairs;
+                const bool upgradeLock = locked.valid && calibrated && samples >= 40u && r2 >= 0.96f &&
+                    (r2 >= locked.r2 - 0.005f || std::abs(slope - locked.slope) > std::abs(locked.slope) * 0.15f);
+                if (initialLock || upgradeLock) {
+                    locked.valid = true;
+                    locked.slope = slope;
+                    locked.lag = lag;
+                    locked.r2 = r2;
+                } else if (locked.valid) {
+                    slope = locked.slope;
+                    lag = locked.lag;
+                    calibrated = true;
+                }
+            };
+            applyLock(lockedX_, s.radPerCountX, s.r2X, s.lagX, s.samplesX, s.calibratedX);
+            applyLock(lockedY_, s.radPerCountY, s.r2Y, s.lagY, s.samplesY, s.calibratedY);
             cached_ = s;
         }
 
@@ -646,6 +681,8 @@ namespace TheosRenderPipeline::Reflex2
         std::size_t write_{ 0 };
         std::uint64_t epoch_{ 0 };
         Snapshot cached_{};
+        LockedAxis lockedX_{};
+        LockedAxis lockedY_{};
     };
 
     // High-frequency Raw Input accumulator fed by a passive GetRawInputData/Buffer observer
@@ -826,6 +863,41 @@ namespace TheosRenderPipeline::Reflex2
             return false;
         }
 
+        // Linearly interpolated cumulative (totalX, totalY) at `max(targetQpc, minQpc)` from
+        // the lock-free 1000 Hz mouse history, preventing integer stair-stepping on high-res
+        // displays when sampling between discrete USB mouse reports.
+        bool SampleAtQpcInterp(std::int64_t targetQpc, std::int64_t minQpc,
+            double& outX, double& outY) const noexcept
+        {
+            for (int tries = 0; tries < 8; ++tries) {
+                const auto s1 = seq_.load(std::memory_order_acquire);
+                if (s1 & 1u) { continue; }
+                const std::uint64_t count = historyWrite_;
+                const double latestX = static_cast<double>(counts_.totalX);
+                const double latestY = static_cast<double>(counts_.totalY);
+                if (count == 0) {
+                    outX = latestX;
+                    outY = latestY;
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    if (seq_.load(std::memory_order_relaxed) == s1) { return false; }
+                    continue;
+                }
+                double foundX = latestX;
+                double foundY = latestY;
+                const bool matched = QueryRingAtQpcInterp(history_, count, targetQpc, minQpc, foundX, foundY);
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (seq_.load(std::memory_order_relaxed) == s1) {
+                    outX = foundX;
+                    outY = foundY;
+                    return matched;
+                }
+            }
+            const auto snap = Snapshot();
+            outX = static_cast<double>(snap.totalX);
+            outY = static_cast<double>(snap.totalY);
+            return false;
+        }
+
         // Pure helper for unit testing timestamped history lookup without hardware QPC.
         static void RecordTestSample(std::array<TimedSample, kMouseHistory>& ring, std::uint64_t& write,
             std::int64_t qpc, std::int64_t totalX, std::int64_t totalY) noexcept
@@ -834,20 +906,44 @@ namespace TheosRenderPipeline::Reflex2
             ++write;
         }
 
+        static bool QueryRingAtQpcInterp(const std::array<TimedSample, kMouseHistory>& ring, std::uint64_t write,
+            std::int64_t targetQpc, std::int64_t minQpc,
+            double& outX, double& outY) noexcept
+        {
+            if (write == 0) { outX = 0.0; outY = 0.0; return false; }
+            const std::int64_t aimQpc = (targetQpc > minQpc) ? targetQpc : minQpc;
+            const std::size_t available = static_cast<std::size_t>((std::min<std::uint64_t>)(write, kMouseHistory));
+            for (std::size_t back = 0; back < available; ++back) {
+                const auto& s0 = ring[(write - 1 - back) % kMouseHistory];
+                outX = static_cast<double>(s0.totalX);
+                outY = static_cast<double>(s0.totalY);
+                if (s0.qpc <= aimQpc) {
+                    if (back > 0) {
+                        const auto& s1 = ring[(write - back) % kMouseHistory];
+                        if (s1.qpc > s0.qpc && aimQpc < s1.qpc) {
+                            const double frac = static_cast<double>(aimQpc - s0.qpc) /
+                                static_cast<double>(s1.qpc - s0.qpc);
+                            outX = static_cast<double>(s0.totalX) +
+                                static_cast<double>(s1.totalX - s0.totalX) * frac;
+                            outY = static_cast<double>(s0.totalY) +
+                                static_cast<double>(s1.totalY - s0.totalY) * frac;
+                        }
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+
         static bool QueryRingAtQpc(const std::array<TimedSample, kMouseHistory>& ring, std::uint64_t write,
             std::int64_t targetQpc, std::int64_t minQpc,
             std::int64_t& outX, std::int64_t& outY) noexcept
         {
-            if (write == 0) { outX = 0; outY = 0; return false; }
-            const std::int64_t aimQpc = (targetQpc > minQpc) ? targetQpc : minQpc;
-            const std::size_t available = static_cast<std::size_t>((std::min<std::uint64_t>)(write, kMouseHistory));
-            for (std::size_t back = 0; back < available; ++back) {
-                const auto& s = ring[(write - 1 - back) % kMouseHistory];
-                outX = s.totalX;
-                outY = s.totalY;
-                if (s.qpc <= aimQpc) { return true; }
-            }
-            return false;
+            double x = 0.0, y = 0.0;
+            const bool ok = QueryRingAtQpcInterp(ring, write, targetQpc, minQpc, x, y);
+            outX = static_cast<std::int64_t>(std::llround(x));
+            outY = static_cast<std::int64_t>(std::llround(y));
+            return ok;
         }
 
         bool Active() const noexcept { return active_.load(std::memory_order_acquire); }

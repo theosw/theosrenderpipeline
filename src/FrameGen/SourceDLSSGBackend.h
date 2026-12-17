@@ -561,13 +561,21 @@ namespace TheosRenderPipeline::SourceDLSSG
 		Reflex2::OrbitArm reflex2PrevOrbitArm_{};
 		Reflex2::OrbitArm reflex2FramePrevOrbitArm_{};
 		Reflex2::OrbitArm reflex2FrameCurOrbitArm_{};
+		struct Reflex2PollEntry
+		{
+			std::int64_t x{};
+			std::int64_t y{};
+			std::int64_t qpc{};
+			bool valid{};
+		};
+		std::array<Reflex2PollEntry, 4> reflex2PollHist_{};
 		std::int64_t reflex2PrevPolledX_{}, reflex2PrevPolledY_{};
 		std::int64_t reflex2PrevPolledQpc_{};
 		std::int64_t reflex2FramePrevPolledX_{}, reflex2FramePrevPolledY_{};
-		std::int64_t reflex2FramePrevPolledQpc_{};
-		bool reflex2FramePrevPolledValid_{};
+		std::int64_t reflex2FramePrevPolledQpcX_{}, reflex2FramePrevPolledQpcY_{};
+		bool reflex2FramePrevPolledValidX_{}, reflex2FramePrevPolledValidY_{};
 		std::int64_t reflex2FramePolledX_{}, reflex2FramePolledY_{};
-		std::int64_t reflex2FramePolledQpc_{};
+		std::int64_t reflex2FramePolledQpcX_{}, reflex2FramePolledQpcY_{};
 		std::int64_t reflex2FrameCaptureQpc_{};
 		std::uint64_t reflex2PrevGamePolls_{};
 		bool reflex2FramePrepared_{};
