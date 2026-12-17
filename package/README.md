@@ -57,8 +57,9 @@ other GTX 10 cards are untested, please report your results. Use driver 582.78 o
 a newer compatible Pascal (R580) driver. NR stays off by default: select Runtime
 Automatic, enable NR and Apply. Start with one pass before upscaling. There is no
 fixed VRAM minimum, but a live memory check may refuse NR on smaller cards and
-explain why. Standard shows the reason to install Universal. DLSS, DLAA and
-DLSS-G still require RTX hardware; use XeSS and optionally XeFG on Pascal.
+explain why. Standard shows the reason to install Universal. DLSS and DLAA require RTX hardware.
+GTX 10 defaults to XeFG. See [GTX 10 DLSS-G](#gtx-10-dlss-g-experimental) for
+the optional experimental presenter.
 
 Version 0.5.7 adds an experimental option, `ReShadeGameDevice`, that runs
 ReShade on the game's own device, so add-ons work the way they do without TRP
@@ -206,13 +207,29 @@ Ultra Quality fix is retained. Universal includes the RTX 40 MFG unlock.
 
 DLSS/DLAA, frame generation, Neural Rendering and native-resolution UI for Skyrim.
 This package includes the full renderer, configuration and sharpening shader.
-It requires no other Theo's Render Pipeline package. NVIDIA DLLs are supplied
-separately: download the SR/FG files below, and the NR runtime if you want NR.
+It requires no other Theo's Render Pipeline package. Universal includes the
+GTX 10 DLSS-G provider, its compatibility pack and NVIDIA-LICENSES.txt.
+For the other NVIDIA runtimes, download the SR/FG files below and the NR
+runtime if you want NR.
 Alternatively, install Standard first and Universal after it in MO2; Standard
 0.7.9 supplies the complete NVIDIA and Intel runtime bundles, including the
 original NR 310.9.16 and the retained older NR runtime. Universal adds the
 compatibility pack and legacy INT8 alternative. In that setup,
 skip the runtime downloads below.
+
+## GTX 10 DLSS-G (experimental)
+
+GTX 10 defaults to XeFG. In **Frame generation > Provider**, select **DLSS-G
+(GTX 10, experimental)**, choose x2, x3 or x4, then **Apply**. Use **Save as
+default** to keep the selection. The provider and multiplier can change while
+playing. GTX 10 DLSS-G is unavailable with Community Shaders or HDR output; use
+XeFG there. Use 8-bit SDR at 1920×1080 or 2560×1440, and keep `NativeUI=true`
+and `NativeUICompositionMode=0` (the defaults).
+x3 and x4 require RGBA8. Enable hardware-accelerated GPU scheduling (HAGS) in
+Windows and restart after enabling it. Requires a physical sm_61 GPU, NVIDIA
+R580 driver 582.78 or newer, CUDA driver API 12.9 or newer and the matching
+Universal runtime files. Tested on a GTX 1070 Ti. Latency and
+physical display cadence are unmeasured. VSync Off may tear.
 
 ## Install
 

@@ -122,6 +122,9 @@ struct OverlayUI::FrameView
     bool anrFlipUnsafe{};
     std::uint32_t anrFlipFeedback{};
     std::uint64_t anrFlipMeteredCalls{};
+    bool pascalSwitchSupport{}, nativePascalPresenter{};
+    unsigned pascalMaximumGeneratedFrames{1};
+    std::string pascalSwitchUnavailable, pascalMultiplierLimitReason, pascalXeFGUnavailable, pascalSwitchLocked;
     bool uiRecomposition{};
     TheosRenderPipeline::XeFGSnapshot xefg{};
     std::string xefgUnlockStatus;

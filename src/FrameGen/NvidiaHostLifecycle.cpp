@@ -206,7 +206,7 @@ void NvidiaHost::OnPresentCompleted(HRESULT a_result)
     // here would consume its output-count delta a second time.
     const auto& backend = TheosRenderPipeline::SourceDLSSG::Backend::Get();
     const auto& state = backend.Snapshot().state;
-    if (backend.Provider() == TheosRenderPipeline::FrameGenerationProvider::NVIDIA) {
+    if (!backend.NativePascalPresenter() && backend.Provider() == TheosRenderPipeline::FrameGenerationProvider::NVIDIA) {
     UpdateRuntimeDLSSGState(static_cast<std::uint32_t>(state.status), state.numFramesActuallyPresented, state.minWidthOrHeight,
                             state.numFramesToGenerateMax);
     }

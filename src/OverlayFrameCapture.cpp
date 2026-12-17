@@ -365,6 +365,18 @@ OverlayUI::FrameView OverlayUI::CaptureFrameView()
         view.anrFlipFeedback = fm.feedback;
         view.anrFlipMeteredCalls = fm.meteredCalls;
     }
+    view.pascalSwitchSupport = backend.PascalSwitchSupport();
+    view.nativePascalPresenter = backend.NativePascalPresenter();
+    if (const auto* reason = backend.PascalSwitchLocked()) view.pascalSwitchLocked = reason;
+    if (const auto* reason = backend.PascalXeFGUnavailable()) view.pascalXeFGUnavailable = reason;
+    if (const auto* reason = backend.PascalSwitchUnavailable()) {
+        view.pascalSwitchUnavailable = reason;
+        view.pascalMultiplierLimitReason = reason;
+    } else if (view.pascalSwitchSupport) {
+        const char* limitReason{};
+        view.pascalMaximumGeneratedFrames = backend.PascalMaximumGeneratedFrames(limitReason);
+        if (limitReason) view.pascalMultiplierLimitReason = limitReason;
+    }
     view.uiRecomposition = backend.UIRecompositionConfiguration();
     view.xefg = backend.XeFGState();
     view.xefgUnlockStatus = backend.XeFGUnlockStatus();

@@ -1,3 +1,8 @@
+#if defined(TRP_DLSSG_PASCAL)
+#include "DlssgPascal.h"
+#include "DlssgPascalSwitch.h"
+#include "SourceFrameGeneration.h"
+#endif
 #include "SourceDLSSGSwapChain.h"
 
 #include "SourceDLSSGBackend.h"
@@ -30,6 +35,9 @@ SwapChain::~SwapChain()
 		// A timed-out reader may still own these resources. Retain until exit.
 		for (auto& pair : buffers_) { pair.texture11.Detach(); pair.texture12.Detach(); }
 		for (auto& resource : nativeBuffers_) { resource.Detach(); }
+#if defined(TRP_DLSSG_PASCAL)
+        nativePascalStaging_.Detach();
+#endif
 		inner4_.Detach(); inner3_.Detach(); inner2_.Detach(); inner1_.Detach(); inner_.Detach();
 	}
 }
@@ -96,7 +104,7 @@ HRESULT STDMETHODCALLTYPE SwapChain::GetDevice(REFIID a_iid, void** a_device)
 }
 
 // Times each host Present in three phases so a hitch names its stage.
-template<class InnerPresent> HRESULT SwapChain::PresentThrough(InnerPresent&& a_present)
+template<class InnerPresent> HRESULT SwapChain::PresentThrough(InnerPresent&& a_present, UINT sync, UINT flags, bool present1)
 {
 	using Clock = std::chrono::steady_clock;
 	const auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -107,6 +115,136 @@ template<class InnerPresent> HRESULT SwapChain::PresentThrough(InnerPresent&& a_
 		// chain as INVALID_CALL. Each call advances at most one creation attempt.
 		if (backend_.PresenterRecoveryPending()) { return S_OK; }
 	}
+#if defined(TRP_DLSSG_PASCAL)
+    if (backend_.NativePascalPresenter()) {
+        const auto count = DlssgPascal::NativeGeneratedCount(backend_.GenerationConfiguration().generatedFrames,gameFormat_);
+        if (count != backend_.nativePascalCount_) {
+            const auto retired = RetireNativeOutputs();
+            if (FAILED(retired)) return retired;
+            backend_.nativePascalCount_ = count;
+        }
+        const auto epoch=DlssgPascal::NativeSceneEpoch();
+        backend_.nativePascalEpoch_ = epoch;
+        const auto stale=[&] {return epoch!=DlssgPascal::NativeSceneEpoch() || backend_.TransitionBlocked();};
+        // The worker touches only retained scene/UI snapshots. Submit the next
+        // evaluation before collecting it, so pacing cannot idle the producer.
+        const auto prepared=BeginPresent();
+        const auto submitted=Clock::now();
+        auto token=DlssgPascal::NativePairPending()?DlssgPascal::DetachNativeOutput():0;
+        const auto prior=FAILED(prepared)||stale() ? backend_.nativePascalPresent_.Collect(true) : backend_.nativePascalPresent_.MakeRoom();
+        if(!backend_.Check(prior,"Pascal asynchronous pair")) return prior;
+        if(FAILED(prepared)) return prepared;
+        if(prior!=S_OK || stale()) { if(token) DlssgPascal::CancelNativePair(token);token=0; }
+        HRESULT result=S_OK;
+        const auto application=backend_.FrameIndex();
+        if(token) {
+            const auto options=SelectVSync(sync,flags);
+            const auto serialBase=backend_.nativePascalPresentSerial_+1;
+            const unsigned outputs = count + 1;
+            backend_.nativePascalPresentSerial_ += outputs;
+            auto native=inner_;auto native1=inner1_;auto native3=inner3_;
+            auto destinations=nativeBuffers_;
+            auto queue=backend_.nativePascalPresentQueue_;auto fence=backend_.nativePascalPresentFence_;
+            struct Feedback {UINT count{};LONGLONG observed{},sync{};HRESULT result{S_FALSE};bool used{};};
+            struct Receipt {double gpuTimeUs{},releaseUs{};std::array<double,4> released{};std::uint64_t lastPresented{};std::array<Feedback,4> feedback{};};
+            auto receipt=std::make_shared<Receipt>();
+            DlssgPascal::PacedPresent::Job job;
+            job.ready=[token,receipt] {return DlssgPascal::NativeReady(token,&receipt->gpuTimeUs);};
+            job.valid=[epoch] {return epoch==DlssgPascal::NativeSceneEpoch();};
+            job.sourceTime=[receipt] {return receipt->gpuTimeUs;};
+            job.outputs = outputs;
+            if (outputs > 2) job.releaseTime = [receipt] { return receipt->releaseUs; };
+            const auto hz = SourceFrameGeneration::GetSingleton()->refreshRate;
+            if (outputs > 2 && options.sync && hz > 0) job.refreshSlotUs = options.sync * 1000000.0 / hz;
+            job.minimumOutputUs=backend_.frameOutputIntervalUs_;
+            job.pairOutput=[native,native1,native3,destinations,queue,fence,serialBase,options,present1,token,epoch,application,receipt,outputs](unsigned output) {
+                const auto index=native3->GetCurrentBackBufferIndex();
+                if(index>=destinations.size()) return E_FAIL;
+                const auto copied=DlssgPascal::CopyNativeOutput(destinations[index].Get(),index,static_cast<unsigned>(destinations.size()),token);
+                if(FAILED(copied)) return copied;
+                if(epoch!=DlssgPascal::NativeSceneEpoch()) return DlssgPascal::NativePresented(S_FALSE,token);
+                receipt->released[output] = receipt->releaseUs = DlssgPascal::PacedPresent::NowUs();
+                LARGE_INTEGER begin{},end{};QueryPerformanceCounter(&begin);
+                const DXGI_PRESENT_PARAMETERS fullFrame{};
+                auto presented=present1 ? (native1?native1->Present1(options.sync,options.flags,&fullFrame):E_NOINTERFACE) :
+                    native->Present(options.sync,options.flags);
+                QueryPerformanceCounter(&end);
+                if(SUCCEEDED(presented)) {
+                    const auto serial=serialBase+output;
+                    const auto signalled=queue->Signal(fence.Get(),serial);
+                    if(FAILED(signalled)) presented=signalled;else receipt->lastPresented=serial;
+                }
+                if (DlssgPascal::TraceEnabled()) logger::info("[DLSSG Pascal release] application={} pair=true nativeIndex={} beginQpc={} endQpc={} result={:08X} fraction={}/{}",
+                    application,index,begin.QuadPart,end.QuadPart,static_cast<unsigned>(presented),output+1,outputs);
+                auto& feedback=receipt->feedback[output];feedback.used=true;feedback.result=presented;feedback.observed=end.QuadPart;
+                if(SUCCEEDED(presented)) {
+                    native->GetLastPresentCount(&feedback.count);
+                    DXGI_FRAME_STATISTICS stats{};
+                    if(SUCCEEDED(native->GetFrameStatistics(&stats)) && stats.PresentCount==feedback.count) feedback.sync=stats.SyncQPCTime.QuadPart;
+                }
+                return DlssgPascal::NativePresented(presented,token);
+            };
+            job.complete=[this,application,token,options,receipt,outputs](const DlssgPascal::PacedPresent::Result& finished) {
+                if (finished.hr == DXGI_STATUS_OCCLUDED) backend_.ObserveFocusPresent(finished.hr);
+                if(receipt->lastPresented) backend_.nativePascalLastPresent_=receipt->lastPresented;
+                for(const auto& feedback:receipt->feedback) if(feedback.used) {
+                    backend_.ObserveVSync(options,feedback.result);
+                    if(SUCCEEDED(feedback.result)) backend_.RecordPresentationFeedback(feedback.count,feedback.observed,feedback.sync);
+                }
+                if (DlssgPascal::TraceEnabled() && outputs > 2) {
+                    for (unsigned i=0; i<outputs && receipt->released[i]; ++i) {
+                        logger::info("[DLSSG Pascal fraction] application={} fraction={}/{} queueDepth={} targetUs={:.1f} releaseUs={:.1f}",
+                            application,i+1,outputs,finished.queueDepth,finished.deadlines[i],receipt->released[i]);
+                    }
+                }
+                if(finished.hr!=S_OK) DlssgPascal::CancelNativePair(token);
+                backend_.Check(finished.hr,"Pascal paced pair completion");
+                if (DlssgPascal::TraceEnabled()) logger::info("[DLSSG Pascal pacing] application={} predictedMs={:.3f} holdMs={:.3f} generatedHoldMs={:.3f} result={:08X} latency=unmeasured",
+                    application,finished.targetUs/1000,finished.holdUs/1000,finished.generatedHoldUs/1000,static_cast<unsigned>(finished.hr));
+            };
+            result=backend_.nativePascalPresent_.Submit(std::move(job));
+            if(FAILED(result)) {DlssgPascal::CancelNativePair(token);backend_.Check(result,"Pascal pair worker submission");}
+        } else {
+            backend_.nativePascalGenerated_=false;
+            const auto retired=backend_.nativePascalPresent_.Collect(true);
+            if(!backend_.Check(retired,"Pascal passthrough output retirement")) return retired;
+            const auto index=inner3_->GetCurrentBackBufferIndex();
+            if(index>=nativeBuffers_.size()) return E_FAIL;
+            const auto serial=++backend_.nativePascalCopySerial_;
+            if(!backend_.Check(backend_.queue_->Signal(backend_.nativePascalCopyFence_.Get(),serial),"Pascal staging publication") ||
+                !backend_.Check(backend_.nativePascalPresentQueue_->Wait(backend_.nativePascalCopyFence_.Get(),serial),"Pascal staging wait")) return E_FAIL;
+            auto& interop=backend_.nativePascalOutputInterop_;
+            ID3D12GraphicsCommandList* list{};
+            auto copied=interop.Begin(Work::SwapChain,&list);
+            if(SUCCEEDED(copied)) copied=Interop::RecordCopy(list,nativePascalStaging_.Get(),nativeBuffers_[index].Get());
+            if(SUCCEEDED(copied)) copied=interop.Submit(Work::SwapChain);
+            if(!backend_.Check(copied,"Pascal staged passthrough")) return copied;
+            backend_.PaceNativePascalOutput();
+            LARGE_INTEGER begin{},end{};QueryPerformanceCounter(&begin);
+            result=a_present();QueryPerformanceCounter(&end);
+            if(SUCCEEDED(result)) {
+                const auto presentSerial=++backend_.nativePascalPresentSerial_;
+                const auto signalled=backend_.nativePascalPresentQueue_->Signal(backend_.nativePascalPresentFence_.Get(),presentSerial);
+                if(FAILED(signalled)) result=signalled;
+                else {
+                    backend_.nativePascalLastPresent_=presentSerial;
+                    const auto reused=backend_.queue_->Wait(backend_.nativePascalPresentFence_.Get(),presentSerial);
+                    if(FAILED(reused)) result=reused;
+                }
+            }
+            if (DlssgPascal::TraceEnabled()) logger::info("[DLSSG Pascal release] application={} pair=false nativeIndex={} beginQpc={} endQpc={} result={:08X}",
+                application,index,begin.QuadPart,end.QuadPart,static_cast<unsigned>(result));
+            ObservePresentationFeedback(result);
+        }
+        const auto returned=Clock::now();
+        if(result==S_OK) gameIndex_=(gameIndex_+1)%static_cast<UINT>(buffers_.size());
+        result=FinishPresent(result);
+        backend_.ObservePresentTiming(ms(start,submitted),ms(submitted,returned),ms(returned,Clock::now()),
+            std::chrono::duration<double,std::micro>(start.time_since_epoch()).count(),
+            std::chrono::duration<double,std::micro>(submitted.time_since_epoch()).count());
+        return result;
+    }
+#endif
 	const auto prepared = BeginPresent();
 	if (FAILED(prepared)) { return prepared; }
 	const auto submitted = Clock::now();
@@ -139,7 +277,7 @@ HRESULT STDMETHODCALLTYPE SwapChain::Present(UINT a_syncInterval, UINT a_flags)
 		const auto result = inner_->Present(options.sync, options.flags);
 		backend_.ObserveVSync(options, result);
 		return result;
-	});
+	}, a_syncInterval, a_flags);
 }
 
 VSyncSubmission SwapChain::SelectVSync(UINT sync, UINT flags)
@@ -166,7 +304,27 @@ HRESULT STDMETHODCALLTYPE SwapChain::GetBuffer(UINT a_buffer, REFIID a_iid, void
 
 HRESULT STDMETHODCALLTYPE SwapChain::SetFullscreenState(BOOL a_fullscreen, IDXGIOutput* a_target)
 {
+    if (const auto retired = RetireNativeOutputs(); FAILED(retired)) return retired;
 	return inner_ ? inner_->SetFullscreenState(a_fullscreen, a_target) : E_UNEXPECTED;
+}
+
+HRESULT SwapChain::RetireNativeOutputs()
+{
+#if defined(TRP_DLSSG_PASCAL)
+    if (backend_.NativePascalPresenter()) {
+        // DXGI state must not change underneath a worker's captured Present
+        // policy or its retained SDR images. Cancel, collect, then retire GPU
+        // readers before changing the output. Failure retains the owner.
+        DlssgPascal::NativeSceneChanged();
+        const auto result = DlssgPascal::RetireForSwitch(
+            [&] { return backend_.nativePascalPresent_.Collect(true); },
+            [&] { return backend_.nativePascalLastPresent_ ?
+                backend_.queue_->Wait(backend_.nativePascalPresentFence_.Get(), backend_.nativePascalLastPresent_) : S_OK; },
+            [] { return DlssgPascal::RetireNative() ? S_OK : E_FAIL; });
+        if (!backend_.Check(result, "Pascal output transition")) return result;
+    }
+#endif
+    return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE SwapChain::GetFullscreenState(BOOL* a_fullscreen, IDXGIOutput** a_target)
@@ -187,6 +345,13 @@ HRESULT STDMETHODCALLTYPE SwapChain::GetDesc(DXGI_SWAP_CHAIN_DESC* a_desc)
 	return result;
 }
 
+UINT SwapChain::ResizeFlags(UINT requested) const
+{
+    if (!backend_.NativePascalPresenter()) return (requested & ~0x6000u) | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    constexpr UINT preserved = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    return (requested & ~(0x6000u | preserved)) | (backend_.presenterDesc_.Flags & preserved);
+}
+
 HRESULT STDMETHODCALLTYPE SwapChain::ResizeBuffers(
 	UINT /*a_bufferCount*/,
 	UINT a_width,
@@ -200,7 +365,7 @@ HRESULT STDMETHODCALLTYPE SwapChain::ResizeBuffers(
 	const auto gameFormat = a_format == DXGI_FORMAT_UNKNOWN ? gameFormat_ : a_format;
 	const auto result = inner_->ResizeBuffers(backend_.NativeBufferCount(), a_width, a_height,
 		backend_.NativeFormat(gameFormat),
-		(a_flags & ~0x6000u) | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+		ResizeFlags(a_flags));
 	// Old wrapper buffers are already gone. A failed native resize or partial
 	// rebuild cannot leave the backend advertised as ready for rendering.
 	if (!backend_.Check(result, "native ResizeBuffers")) { return result; }
@@ -215,6 +380,7 @@ HRESULT STDMETHODCALLTYPE SwapChain::ResizeBuffers(
 HRESULT STDMETHODCALLTYPE SwapChain::ResizeTarget(const DXGI_MODE_DESC* a_desc)
 {
 	if (!a_desc) { return E_INVALIDARG; }
+    if (const auto retired = RetireNativeOutputs(); FAILED(retired)) return retired;
 	auto desc = *a_desc; desc.Format = backend_.NativeFormat(desc.Format);
 	return inner_ ? inner_->ResizeTarget(&desc) : E_UNEXPECTED;
 }
@@ -277,10 +443,11 @@ HRESULT STDMETHODCALLTYPE SwapChain::Present1(
 			if (SUCCEEDED(handed)) { ++asyncIndex_; }
 			return handed;
 		}
-		const auto result = inner1_->Present1(options.sync, options.flags, a_parameters);
+		const DXGI_PRESENT_PARAMETERS fullFrame{};
+		const auto result = inner1_->Present1(options.sync, options.flags, backend_.NativePascalPresenter() ? &fullFrame : a_parameters);
 		backend_.ObserveVSync(options, result);
 		return result;
-	});
+	}, a_syncInterval, a_flags, true);
 }
 
 BOOL STDMETHODCALLTYPE SwapChain::IsTemporaryMonoSupported()
@@ -351,7 +518,7 @@ HRESULT STDMETHODCALLTYPE SwapChain::GetMatrixTransform(DXGI_MATRIX_3X2_F* a_mat
 UINT STDMETHODCALLTYPE SwapChain::GetCurrentBackBufferIndex()
 {
 	if (backend_.ANRAsync()) { return asyncIndex_ % static_cast<UINT>(buffers_.size()); }
-	return inner3_ ? inner3_->GetCurrentBackBufferIndex() : 0;
+	return backend_.NativePascalPresenter() ? gameIndex_ : inner3_ ? inner3_->GetCurrentBackBufferIndex() : 0;
 }
 
 HRESULT STDMETHODCALLTYPE SwapChain::CheckColorSpaceSupport(
@@ -367,10 +534,17 @@ HRESULT STDMETHODCALLTYPE SwapChain::SetColorSpace1(DXGI_COLOR_SPACE_TYPE a_colo
 	// state. The producer's buffer remains SDR whatever it requests.
 	if (backend_.HDRNative()) { return S_OK; }
 	const auto colorSpace = PresentationColorSpace(gameFormat_, a_colorSpace);
+    if (colorSpace != colorSpace_.load(std::memory_order_relaxed)) {
+        if (const auto retired = RetireNativeOutputs(); FAILED(retired)) return retired;
+    }
 	const HRESULT result = backend_.ANRAsync() ?
 		backend_.SetANRColorSpace1(inner3_.Get(), colorSpace) :
 		(inner3_ ? inner3_->SetColorSpace1(colorSpace) : E_NOINTERFACE);
-	if (SUCCEEDED(result)) { colorSpace_.store(colorSpace, std::memory_order_relaxed); }
+	if (SUCCEEDED(result)) {
+        colorSpace_.store(colorSpace, std::memory_order_relaxed);
+        if (backend_.PascalSwitchSupport())
+            backend_.pascalSDRColorSpace_ = colorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    }
 	return result;
 }
 
@@ -394,7 +568,7 @@ HRESULT STDMETHODCALLTYPE SwapChain::ResizeBuffers1(
 	// Supplying a larger caller array cannot repair its internal two-entry copy.
 	const auto result = inner_->ResizeBuffers(backend_.NativeBufferCount(), a_width, a_height,
 		backend_.NativeFormat(gameFormat),
-		(a_flags & ~0x6000u) | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+		ResizeFlags(a_flags));
 	if (!backend_.Check(result, "native ResizeBuffers1")) { return result; }
 	backend_.ApplyNativeColorSpace();
 	gameFormat_ = gameFormat;
@@ -416,6 +590,7 @@ HRESULT STDMETHODCALLTYPE SwapChain::SetHDRMetaData(
 HRESULT SwapChain::RebuildBuffers(bool a_gameFacing)
 {
 	if (!inner3_) { return E_NOINTERFACE; }
+    gameIndex_=0;
 	DXGI_SWAP_CHAIN_DESC desc{};
 	auto result = inner_->GetDesc(&desc);
 	if (FAILED(result)) { return result; }
@@ -463,7 +638,7 @@ HRESULT SwapChain::StartHDROutput(HRESULT a_presented)
 	const auto resize = [&] {
 		return inner_->ResizeBuffers(backend_.NativeBufferCount(), desc.BufferDesc.Width, desc.BufferDesc.Height,
 			backend_.NativeFormat(gameFormat_),
-			(desc.Flags & ~0x6000u) | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+			ResizeFlags(desc.Flags));
 	};
 	backend_.SetHDRNative(true);
 	const auto reallocated = resize();
@@ -481,8 +656,25 @@ HRESULT SwapChain::StartHDROutput(HRESULT a_presented)
 
 HRESULT SwapChain::BeginPresent()
 {
-	const auto index = GetCurrentBackBufferIndex();
-	if (index >= buffers_.size() || !buffers_[index].texture12 || !nativeBuffers_[index]) {
+    const auto index = GetCurrentBackBufferIndex(); // Snapshot the game source once.
+#if defined(TRP_DLSSG_PASCAL)
+    if (backend_.NativePascalPresenter()) {
+        if(index>=buffers_.size() || !buffers_[index].texture12 || !nativeBuffers_[0]) return DXGI_ERROR_INVALID_CALL;
+        const auto desc=nativeBuffers_[0]->GetDesc();
+        if(nativePascalStaging_) {
+            const auto old=nativePascalStaging_->GetDesc();
+            if(old.Width!=desc.Width || old.Height!=desc.Height || old.Format!=desc.Format) nativePascalStaging_.Reset();
+        }
+        if(!nativePascalStaging_) {
+            D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_DEFAULT;
+            const auto created=backend_.device12_->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,
+                D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(nativePascalStaging_.GetAddressOf()));
+            if(!backend_.Check(created,"Pascal offscreen staging")) return created;
+        }
+        return backend_.BeforePresent(buffers_[index].texture12.Get(),nativePascalStaging_.Get(),colorSpace_.load(std::memory_order_relaxed));
+    }
+#endif
+	if (index >= buffers_.size() || index >= nativeBuffers_.size() || !buffers_[index].texture12 || !nativeBuffers_[index]) {
 		return DXGI_ERROR_INVALID_CALL;
 	}
 	auto* destination = nativeBuffers_[index].Get();

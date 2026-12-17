@@ -66,15 +66,13 @@ class NvidiaHost
     bool NativeUIDrawnThisFrame() const { return nativeUIPass_.Frame().UIDrawn(); }
     const TheosRenderPipeline::NativeUIFrame& NativeFrame() const { return nativeUIPass_.Frame(); }
     const TheosRenderPipeline::NativeUIAttachments& UIAttachments() const { return nativeUIAttachments_; }
+    // The context beneath any third-party wrapper, as swapchain->GetDevice() gives overlays.
+    ID3D11DeviceContext* DeviceContext() const { return context_.Get(); }
     bool SourceContext(ID3D11DeviceContext* context) const { return StartupConfigured() && nativeUIContexts_.Contains(context_.Get(), context); }
     void RegisterSourceGameContext(ID3D11DeviceContext* context);
-    void RegisterSourceGameDevice(ID3D11Device* device);
-    IDXGISwapChain* OuterSwapChain() const { return outerSwapChain_; }
-    Microsoft::WRL::ComPtr<ID3D11Device> SourceGameDevice() const { return nativeUIContexts_.GameDevice(); }
     void LogSourceContextHook(unsigned hook, ID3D11DeviceContext* context) const;
     void LogNativeUIState(const char* stage, bool mainOrLoading);
     bool TakeNativeUITraceSlot();
-    HRESULT GetGameFacingDevice(IDXGISwapChain* a_swapChain, REFIID a_iid, void** a_device) const;
     HRESULT GetGameFacingBuffer(IDXGISwapChain* a_swapChain, UINT a_buffer, REFIID a_iid, void** a_surface);
     void AdjustLegacyDescForCaller(DXGI_SWAP_CHAIN_DESC* a_desc, const void* a_returnAddress) const;
     HRESULT BeforeResizeBuffers(IDXGISwapChain* a_swapChain);
