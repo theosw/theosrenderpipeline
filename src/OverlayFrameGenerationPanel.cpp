@@ -275,6 +275,14 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
         auto& request = draft.generation;
         const auto& style = ImGui::GetStyle();
         const float label = LabelWidth({TR("Frame generation"), TR("Frame limit"), TR("Weapon mask"), TR("Scene change"), TR("Flip metering")});
+        const float gridOrigin = ImGui::GetCursorScreenPos().x;
+        const float gridAvail = ImGui::GetContentRegionAvail().x;
+        const float gridControlX = Rows::ColumnStart(gridOrigin, label);
+        const Rows::Grid fgGrid{
+            gridControlX,
+            (std::max)(Px(Rows::MinControl), gridOrigin + gridAvail - gridControlX - style.CellPadding.x)
+        };
+        const GridScope fgGridScope(fgGrid);
         // Stepped aside for Smooth Motion: the red notice above already says why and how to undo it.
         if (!sourceDLSSGActive && !view.steppedAside)
         {
