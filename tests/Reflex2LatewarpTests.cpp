@@ -411,19 +411,23 @@ namespace
         CHECK(std::abs(sNew.radPerCountX - newRadX) < 1e-4f);
         CHECK(std::abs(sNew.radPerCountY - newRadY) < 1e-4f);
 
-        // Noisy 3rd-person SmoothCam frames (low R^2) must NOT overwrite a locked high-confidence fit.
+        // Heavy noise (R^2 < 0.80) must fall back to the locked high-confidence slope,
+        // while ClearLock() (e.g. on 1P <-> 3P camera switch) clears the lock cleanly.
         cal.BreakContinuity();
-        for (std::size_t i = 0; i < 120; ++i) {
+        for (std::size_t i = 0; i < SensitivityCalibrator::kHistory; ++i) {
             const std::int64_t dx = (i % 2 == 0 ? 1 : -1) * 20;
             const std::int64_t dy = (i % 3 == 0 ? 1 : -1) * 18;
-            const float noisyYaw = static_cast<float>(dx) * (newRadX * 0.5f) + ((i % 5) - 2) * 0.04f;
-            const float noisyPitch = static_cast<float>(dy) * (newRadY * 0.5f) + ((i % 7) - 3) * 0.04f;
+            const float noisyYaw = static_cast<float>(dx) * (newRadX * 0.5f) + ((i % 5) - 2) * 0.14f;
+            const float noisyPitch = static_cast<float>(dy) * (newRadY * 0.5f) + ((i % 7) - 3) * 0.14f;
             cal.Observe(dx, dy, noisyYaw, noisyPitch);
         }
         const auto sLocked = cal.State();
         CHECK(sLocked.calibratedX && sLocked.calibratedY);
         CHECK(std::abs(sLocked.radPerCountX - newRadX) < 1e-4f);
         CHECK(std::abs(sLocked.radPerCountY - newRadY) < 1e-4f);
+        cal.ClearLock();
+        cal.Observe(20, 18, 0.0f, 0.0f);
+        CHECK(!cal.State().calibratedX);
     }
 
     void TestMouseOnlyFgFormula()

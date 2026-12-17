@@ -569,6 +569,8 @@ namespace TheosRenderPipeline::SourceDLSSG
 			bool valid{};
 		};
 		std::array<Reflex2PollEntry, 4> reflex2PollHist_{};
+		bool reflex2PrevFirstPerson_{ true };
+		bool reflex2PrevFirstPersonValid_{ false };
 		std::int64_t reflex2PrevPolledX_{}, reflex2PrevPolledY_{};
 		std::int64_t reflex2PrevPolledQpc_{};
 		std::int64_t reflex2FramePrevPolledX_{}, reflex2FramePrevPolledY_{};

@@ -520,6 +520,15 @@ namespace TheosRenderPipeline::Reflex2
             ++epoch_;
         }
 
+        // Clears the high-confidence sensitivity lock (e.g. on 1st-person <-> 3rd-person
+        // camera transitions where SmoothCam / 3P yaw gain can differ from 1st person).
+        void ClearLock() noexcept
+        {
+            lockedX_ = {};
+            lockedY_ = {};
+            ++epoch_;
+        }
+
         void Observe(std::int64_t rawDeltaX, std::int64_t rawDeltaY, float measuredYawRad, float measuredPitchRad) noexcept
         {
             if (!std::isfinite(measuredYawRad) || !std::isfinite(measuredPitchRad) ||
@@ -651,10 +660,9 @@ namespace TheosRenderPipeline::Reflex2
             FitAxis(true, s.radPerCountX, s.r2X, s.lagX, s.samplesX, s.calibratedX);
             FitAxis(false, s.radPerCountY, s.r2Y, s.lagY, s.samplesY, s.calibratedY);
 
-            // Preserve a high-confidence sensitivity/lag lock across noisy 3rd-person
-            // movement or SmoothCam damping windows: once locked (R^2 >= 0.93, n >= 24),
-            // only overwrite on an equally clean or very high-confidence fit (R^2 >= 0.96,
-            // n >= 40, e.g. a real DPI change) so gradual noise ingress cannot drag the slope.
+            // Keep a high-confidence sensitivity lock only as a fallback when a noisy window
+            // drops below R^2 = 0.80 (so normal 3P SmoothCam tracking at R^2 >= 0.80 stays
+            // exact without over-warping, while brief noisy spikes never lose calibration).
             auto applyLock = [](LockedAxis& locked, float& slope, float& r2,
                                 std::uint32_t& lag, std::uint32_t samples, bool& calibrated) {
                 const bool initialLock = !locked.valid && calibrated && r2 >= kLockR2 && samples >= kLockMinPairs;
@@ -665,7 +673,7 @@ namespace TheosRenderPipeline::Reflex2
                     locked.slope = slope;
                     locked.lag = lag;
                     locked.r2 = r2;
-                } else if (locked.valid) {
+                } else if (locked.valid && (!calibrated || r2 < 0.80f)) {
                     slope = locked.slope;
                     lag = locked.lag;
                     calibrated = true;

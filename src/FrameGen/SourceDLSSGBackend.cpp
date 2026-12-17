@@ -750,6 +750,14 @@ namespace TheosRenderPipeline::SourceDLSSG
 				const bool inFirstPerson = playerCam && playerCam->IsInFirstPerson();
 				const bool cameraOk = playerCam && !paused && lookingEnabled &&
 					(r2Settings.allowThirdPerson || inFirstPerson);
+				if (cameraOk && reflex2PrevFirstPersonValid_ && reflex2PrevFirstPerson_ != inFirstPerson) {
+					std::scoped_lock lock(reflex2Mutex_);
+					reflex2Calibrator_.ClearLock();
+				}
+				if (cameraOk) {
+					reflex2PrevFirstPerson_ = inFirstPerson;
+					reflex2PrevFirstPersonValid_ = true;
+				}
 
 				// Compute 3rd-person boom arm (player shoulder/chest pivot -> camera eye)
 				// so 3rd-person warps orbit around the character instead of pivoting in place.
@@ -799,22 +807,15 @@ namespace TheosRenderPipeline::SourceDLSSG
 				}
 				reflex2PollHist_[0] = { baselineX, baselineY, baselineQpc, true };
 
-				// Align each axis's mouse baseline to the exact poll frame that produced
-				// `a_constants` using the calibrator's measured poll-to-camera frame lag
-				// (e.g. lagX=2, lagY=1 in Skyrim SE). Without lag alignment, mouse stops and
-				// speed changes subtract future polls that haven't rotated the camera yet,
-				// causing visible backward snaps ("grid-snapping").
-				Reflex2::SensitivityCalibrator::Snapshot calNow{};
-				{
-					std::scoped_lock lock(reflex2Mutex_);
-					calNow = reflex2Calibrator_.State();
-				}
-				const std::size_t lagX = calNow.calibratedX ? (std::min<std::size_t>)(calNow.lagX, 2u) : 0u;
-				const std::size_t lagY = calNow.calibratedY ? (std::min<std::size_t>)(calNow.lagY, 2u) : 0u;
-				const auto& curEntryX = reflex2PollHist_[lagX].valid ? reflex2PollHist_[lagX] : reflex2PollHist_[0];
-				const auto& prevEntryX = reflex2PollHist_[lagX].valid ? reflex2PollHist_[lagX + 1u] : reflex2PollHist_[1];
-				const auto& curEntryY = reflex2PollHist_[lagY].valid ? reflex2PollHist_[lagY] : reflex2PollHist_[0];
-				const auto& prevEntryY = reflex2PollHist_[lagY].valid ? reflex2PollHist_[lagY + 1u] : reflex2PollHist_[1];
+				// Use the current frame's direct poll baseline (lag 0) rather than shifting
+				// backwards by `cal.lagX`: in Skyrim with SmoothCam / 3P camera smoothing,
+				// lag > 0 comes from exponential camera smoothing (not a pure dead delay),
+				// so shifting back to pollHistory[2] double-counts already-applied rotation
+				// and causes overshoot-then-pullback.
+				const auto& curEntryX = reflex2PollHist_[0];
+				const auto& prevEntryX = reflex2PollHist_[1];
+				const auto& curEntryY = reflex2PollHist_[0];
+				const auto& prevEntryY = reflex2PollHist_[1];
 
 				reflex2FramePrevCamera_ = reflex2PrevCamera_;
 				reflex2FramePrevCameraValid_ = reflex2PrevCameraValid_ && a_constants.reset != sl::eTrue;
