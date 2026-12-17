@@ -91,6 +91,7 @@ public:
 	HRESULT RebuildBuffers(bool a_gameFacing = true);
 
 private:
+    HRESULT RetireNativeOutputs();
 	friend class Backend;
 	void ReleaseInnerAfterRetirement();
 	HRESULT AttachInner(IDXGISwapChain* inner);
@@ -105,13 +106,18 @@ private:
 	bool supportsSwapChain4_{};
 	Backend& backend_;
 	DXGI_FORMAT gameFormat_;
+    UINT gameIndex_{}; // Research native output rotation is independent of the game.
 	std::atomic<DXGI_COLOR_SPACE_TYPE> colorSpace_{ DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 };
 	std::array<SharedTexture, 2> buffers_;
 	std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> nativeBuffers_;
+#if defined(TRP_DLSSG_PASCAL)
+    Microsoft::WRL::ComPtr<ID3D12Resource> nativePascalStaging_;
+#endif
 	HRESULT BeginPresent();
 	UINT asyncIndex_{}; // game-facing buffer index while the presenting thread owns the chain
+	UINT ResizeFlags(UINT requested) const;
 	VSyncSubmission SelectVSync(UINT sync, UINT flags);
-	template<class InnerPresent> HRESULT PresentThrough(InnerPresent&& a_present);
+	template<class InnerPresent> HRESULT PresentThrough(InnerPresent&& a_present, UINT sync, UINT flags, bool present1 = false);
 	HRESULT FinishPresent(HRESULT a_presented);
 	HRESULT StartHDROutput(HRESULT a_presented);
 	void ObservePresentationFeedback(HRESULT a_presentResult);

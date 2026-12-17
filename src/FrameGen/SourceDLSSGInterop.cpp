@@ -521,9 +521,9 @@ namespace TheosRenderPipeline::SourceDLSSG
         return FAILED(hr) ? Check(hr) : S_OK;
     }
 
-	HRESULT Interop::Drain()
+	HRESULT Interop::Drain(bool a_flushD3D11)
 	{
-		if (context11_) { context11_->Flush(); }
+		if (a_flushD3D11 && context11_) { context11_->Flush(); }
 		for (auto& work : work_) {
 			if (work.fence12 && work.value) {
 				Observe("Drain", static_cast<Work>(&work - work_.data()));
