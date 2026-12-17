@@ -235,7 +235,10 @@ void main(uint3 id : SV_DispatchThreadID)
             if (pz < 0.0 || !isfinite(pz)) { valid = false; break; }
             z = pz;
         }
-        if (valid && IsStrictlyFurther(z, fgZ)) {
+        // PrevBg ONLY stores unmasked (!masked) background pixels (or -1.0 empty), so any
+        // valid reprojected PrevBg pixel is guaranteed unoccluded background even behind
+        // alpha-blended hair where SrcDepth already holds background depth instead of hair depth.
+        if (valid) {
             DstBgColor[id.xy] = PrevBgColor.SampleLevel(LinearClamp, puv, 0);
             DstBgDepth[id.xy] = z;
             return;
@@ -326,7 +329,7 @@ void main(uint3 id : SV_DispatchThreadID)
             std::uint32_t hasPrevReal{};
             std::uint32_t fillEdgesAndHoles{};
             std::uint32_t debugView{};
-            std::uint32_t padding{};
+            std::uint32_t nextIsBgCache{};
         };
         static_assert(offsetof(BuiltinWarpCB, targetToRendered) == 0);
         static_assert(offsetof(BuiltinWarpCB, targetToNext) == sizeof(float) * 16);
@@ -359,7 +362,7 @@ cbuffer WarpConstants : register(b0)
     uint HasPrevReal;
     uint FillEdgesAndHoles;
     uint DebugView;
-    uint Padding;
+    uint NextIsBgCache;
 };
 
 Texture2D<float4> HudlessTex : register(t0);
@@ -525,8 +528,8 @@ void main(uint3 id : SV_DispatchThreadID)
                     const float2 srcUV = float2(camePix.x * 0.5 + 0.5, 0.5 - camePix.y * 0.5);
                     if (srcUV.x >= 0.0 && srcUV.x <= 1.0 && srcUV.y >= 0.0 && srcUV.y <= 1.0) {
                         const float m = NoWarpMaskTex.SampleLevel(LinearClamp, srcUV, 0);
-                        if (m > 0.25) {
-                            holeWeight = smoothstep(0.25, 0.75, m);
+                        if (m > 0.05) {
+                            holeWeight = smoothstep(0.05, 0.45, m);
                             holeForegroundZ = FindNearestForegroundZ(srcUV);
                         }
                     }
@@ -536,12 +539,16 @@ void main(uint3 id : SV_DispatchThreadID)
             const float fillW = max(edgeWeight, holeWeight);
             if (fillW > 0.01) {
                 const bool isHole = (holeWeight > edgeWeight);
-                const float guessZ = isHole ? farZ : farZ;
+                const float guessZ = farZ;
                 bool filled = false;
                 if (FillEdgesAndHoles != 0) {
                     float3 donorRgb = float3(0.0, 0.0, 0.0);
+                    // BgCache already excludes every masked player/hair/weapon pixel (storing -1.0
+                    // when no unmasked background history exists), so blended-hair holes where
+                    // DepthTex holds background depth still accept sharp BgCache pixels cleanly.
+                    const bool rejectNext = isHole && (NextIsBgCache == 0);
                     if (HasNextReal != 0 &&
-                        TrySampleDonor(NextRealColorTex, NextRealDepthTex, TargetToNext, ndc, guessZ, isHole, holeForegroundZ, donorRgb)) {
+                        TrySampleDonor(NextRealColorTex, NextRealDepthTex, TargetToNext, ndc, guessZ, rejectNext, holeForegroundZ, donorRgb)) {
                         color.rgb = lerp(color.rgb, donorRgb, fillW);
                         fillKind = 1;
                         filled = true;
@@ -632,8 +639,9 @@ void main(uint3 id : SV_DispatchThreadID)
         }
         if (needDonor && FillEdgesAndHoles != 0) {
             float3 donorRgb = float3(0.0, 0.0, 0.0);
+            const bool rejectNext = isHole && (NextIsBgCache == 0);
             if (HasNextReal != 0 &&
-                TrySampleDonor(NextRealColorTex, NextRealDepthTex, TargetToNext, ndc, farZ, isHole, holeForegroundZ, donorRgb)) {
+                TrySampleDonor(NextRealColorTex, NextRealDepthTex, TargetToNext, ndc, farZ, rejectNext, holeForegroundZ, donorRgb)) {
                 worldColor = float4(donorRgb, 1.0);
             } else if (HasPrevReal != 0 &&
                 TrySampleDonor(PrevRealColorTex, PrevRealDepthTex, TargetToPrev, ndc, farZ, isHole, holeForegroundZ, donorRgb)) {
@@ -1976,6 +1984,7 @@ void main(uint3 id : SV_DispatchThreadID)
         cb.hasPrevReal = validPrevReal ? 1u : 0u;
         cb.fillEdgesAndHoles = inputs.fillEdgesAndHoles ? 1u : 0u;
         cb.debugView = inputs.debugView ? 1u : 0u;
+        cb.nextIsBgCache = (validNextReal && inputs.nextRealIsBgCache) ? 1u : 0u;
         std::memcpy(shaderCBMapped_[slot], &cb, sizeof(cb));
 
         const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -2138,6 +2147,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 effectiveInputs.nextRealColor = bgCacheColor_[bgCacheIdx_].Get();
                 effectiveInputs.nextRealDepth = bgCacheDepth_[bgCacheIdx_].Get();
                 effectiveInputs.hasNextReal = true;
+                effectiveInputs.nextRealIsBgCache = true;
             }
         }
         effectiveInputs.depth = RecordReprojectedDepth(device, list, slot, inputs, activeMask);

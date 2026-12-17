@@ -1531,6 +1531,222 @@ namespace
         pass.ResetAfterRetirement();
     }
 
+    // Verifies BgCache carries and fills disocclusion holes behind alpha-blended hair
+    // (where DepthTex holds background depth 0.99 rather than hair depth, which previously
+    // failed IsStrictlyFurther(0.99, 0.99) and caused hair-shaped heat-distortion smear).
+    void TestBlendedHairDisocclusionBgCacheFill()
+    {
+        ComPtr<IDXGIFactory4> factory;
+        if (FAILED(::CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) { return; }
+        ComPtr<IDXGIAdapter> warpAdapter;
+        if (FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warpAdapter)))) { return; }
+        ComPtr<ID3D12Device> device;
+        if (FAILED(::D3D12CreateDevice(warpAdapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device)))) { return; }
+
+        D3D12_COMMAND_QUEUE_DESC qd{};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        ComPtr<ID3D12CommandQueue> queue;
+        CHECK(SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))));
+        ComPtr<ID3D12CommandAllocator> alloc;
+        CHECK(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))));
+        ComPtr<ID3D12GraphicsCommandList> list;
+        CHECK(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list))));
+        ComPtr<ID3D12Fence> fence;
+        CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
+        HANDLE fenceEvent = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+        constexpr UINT kW = 128, kH = 128;
+        auto createTex = [&](DXGI_FORMAT fmt, ComPtr<ID3D12Resource>& out) {
+            D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
+            D3D12_RESOURCE_DESC rd{};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            rd.Width = kW; rd.Height = kH; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+            rd.Format = fmt; rd.SampleDesc.Count = 1;
+            return SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&out)));
+        };
+        auto uploadTex = [&](ID3D12Resource* dst, const void* srcData, UINT bpp, ComPtr<ID3D12Resource>& staging) {
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+            UINT rows{}; UINT64 rowBytes{}, totalBytes{};
+            const auto desc = dst->GetDesc();
+            device->GetCopyableFootprints(&desc, 0, 1, 0, &fp, &rows, &rowBytes, &totalBytes);
+            D3D12_HEAP_PROPERTIES up{ D3D12_HEAP_TYPE_UPLOAD };
+            D3D12_RESOURCE_DESC bd{};
+            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = totalBytes; bd.Height = 1;
+            bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            CHECK(SUCCEEDED(device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd,
+                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&staging))));
+            void* mapped = nullptr; D3D12_RANGE r{ 0, 0 };
+            CHECK(SUCCEEDED(staging->Map(0, &r, &mapped)));
+            for (UINT y = 0; y < rows; ++y) {
+                std::memcpy(static_cast<std::uint8_t*>(mapped) + fp.Offset + static_cast<std::size_t>(y) * fp.Footprint.RowPitch,
+                    static_cast<const std::uint8_t*>(srcData) + static_cast<std::size_t>(y) * kW * bpp, kW * bpp);
+            }
+            staging->Unmap(0, nullptr);
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition = { dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST };
+            list->ResourceBarrier(1, &b);
+            D3D12_TEXTURE_COPY_LOCATION dloc{ dst, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+            D3D12_TEXTURE_COPY_LOCATION sloc{ staging.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, fp };
+            list->CopyTextureRegion(&dloc, 0, 0, 0, &sloc, nullptr);
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            list->ResourceBarrier(1, &b);
+        };
+        auto packObj = [](float z, std::uint32_t grp) -> float {
+            std::uint32_t bits = 0;
+            std::memcpy(&bits, &z, sizeof(bits));
+            bits = (bits & ~7u) | (grp & 7u);
+            float out = 0.0f;
+            std::memcpy(&out, &bits, sizeof(out));
+            return out;
+        };
+
+        ComPtr<ID3D12Resource> color1, color2, depthAllFar, obj1, obj2, dest;
+        CHECK(createTex(DXGI_FORMAT_R8G8B8A8_UNORM, color1));
+        CHECK(createTex(DXGI_FORMAT_R8G8B8A8_UNORM, color2));
+        CHECK(createTex(DXGI_FORMAT_R32_FLOAT, depthAllFar));
+        CHECK(createTex(DXGI_FORMAT_R32_FLOAT, obj1));
+        CHECK(createTex(DXGI_FORMAT_R32_FLOAT, obj2));
+        CHECK(createTex(DXGI_FORMAT_R8G8B8A8_UNORM, dest));
+
+        // Depth is uniform 0.99 everywhere (alpha-blended hair does not write scene depth!).
+        std::vector<float> farDepth(kW * kH, 0.99f);
+
+        // Frame 1 (camera 0 deg): clean GREEN background everywhere; hair masked far right (x=96..112).
+        std::vector<std::uint8_t> px1(kW * kH * 4, 0);
+        std::vector<float> o1(kW * kH, 0.0f);
+        for (UINT y = 0; y < kH; ++y) {
+            for (UINT x = 0; x < kW; ++x) {
+                const std::size_t i = (static_cast<std::size_t>(y) * kW + x) * 4;
+                px1[i + 1] = 255; px1[i + 3] = 255;
+                if (x >= 96 && x <= 112) {
+                    px1[i + 0] = 255; px1[i + 1] = 0; // RED hair
+                    o1[static_cast<std::size_t>(y) * kW + x] = packObj(0.50f, 6u);
+                }
+            }
+        }
+
+        // Frame 2 (camera +5 deg): blended hair sits over x=56..72 (where Frame 1 saw GREEN!).
+        // Paint unmasked area BLUE so only BgCache (carrying Frame 1's GREEN) can fill the hole GREEN.
+        std::vector<std::uint8_t> px2(kW * kH * 4, 0);
+        std::vector<float> o2(kW * kH, 0.0f);
+        for (UINT y = 0; y < kH; ++y) {
+            for (UINT x = 0; x < kW; ++x) {
+                const std::size_t i = (static_cast<std::size_t>(y) * kW + x) * 4;
+                if (x >= 56 && x <= 72) {
+                    px2[i + 0] = 255; px2[i + 3] = 255; // RED blended hair
+                    o2[static_cast<std::size_t>(y) * kW + x] = packObj(0.50f, 6u);
+                } else {
+                    px2[i + 2] = 255; px2[i + 3] = 255; // BLUE world
+                }
+            }
+        }
+
+        ComPtr<ID3D12Resource> s1, s2, s3, s4, s5;
+        uploadTex(color1.Get(), px1.data(), 4, s1);
+        uploadTex(color2.Get(), px2.data(), 4, s2);
+        uploadTex(depthAllFar.Get(), farDepth.data(), 4, s3);
+        uploadTex(obj1.Get(), o1.data(), 4, s4);
+        uploadTex(obj2.Get(), o2.data(), 4, s5);
+
+        const auto cam1 = MakeTestCamera(false, false);
+        const auto m1 = ReconstructCameraRelativeMatrices(cam1);
+        sl::Constants cam2 = cam1;
+        const float c5 = std::cos(-5.0f * kDegToRad);
+        const float s5r = std::sin(-5.0f * kDegToRad);
+        cam2.cameraFwd = { -s5r, c5, 0.0f };
+        cam2.cameraRight = { c5, s5r, 0.0f };
+        const auto m2 = ReconstructCameraRelativeMatrices(cam2);
+        // Warp Frame 2 right by +5 deg (so pixels at x=50..55 look back into hair mask x=56..72!).
+        const auto target2 = BuildRotatedCamera(cam2, 5.0f * kDegToRad, 0.0f);
+
+        LatewarpPass pass;
+        BackendMode used{};
+
+        // Step 1: prime BgCache with Frame 1 (GREEN background everywhere except x=96..112).
+        WarpInputs in1{};
+        in1.hudless = color1.Get();
+        in1.depth = depthAllFar.Get();
+        in1.objects = obj1.Get();
+        in1.objectMaskGroup = 2u;
+        in1.destination = dest.Get();
+        in1.fillEdgesAndHoles = true;
+        in1.snapshotSeq = 1;
+        in1.maskMarginPx = 0;
+        in1.bgSourceColor = color1.Get();
+        in1.bgSourceDepth = depthAllFar.Get();
+        in1.bgSourceCamera = cam1;
+        in1.bgSourceSeq = 1;
+        in1.hasBgSource = true;
+        in1.renderedCamera = cam1;
+        in1.renderedWorldToView = m1.worldToView;
+        in1.renderedViewToClip = m1.viewToClip;
+        in1.targetWorldToView = m1.worldToView;
+        in1.targetViewToClip = m1.viewToClip;
+        CHECK(pass.Record(device.Get(), list.Get(), 0, BackendMode::BuiltinShader, in1, &used) == S_OK);
+
+        // Step 2: Frame 2 updates BgCache (carrying Frame 1's GREEN behind x=56..72 hair!) and warps.
+        WarpInputs in2 = in1;
+        in2.hudless = color2.Get();
+        in2.objects = obj2.Get();
+        in2.snapshotSeq = 2;
+        in2.bgSourceColor = color2.Get();
+        in2.bgSourceCamera = cam2;
+        in2.bgSourceSeq = 2;
+        in2.renderedCamera = cam2;
+        in2.renderedWorldToView = m2.worldToView;
+        in2.renderedViewToClip = m2.viewToClip;
+        in2.targetWorldToView = target2.worldToView;
+        in2.targetViewToClip = target2.viewToClip;
+        CHECK(pass.Record(device.Get(), list.Get(), 1, BackendMode::BuiltinShader, in2, &used) == S_OK);
+
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        UINT rows{}; UINT64 rowBytes{}, totalBytes{};
+        const auto dstDesc = dest->GetDesc();
+        device->GetCopyableFootprints(&dstDesc, 0, 1, 0, &fp, &rows, &rowBytes, &totalBytes);
+        D3D12_HEAP_PROPERTIES rbHeap{ D3D12_HEAP_TYPE_READBACK };
+        D3D12_RESOURCE_DESC rbDesc{};
+        rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rbDesc.Width = totalBytes; rbDesc.Height = 1;
+        rbDesc.DepthOrArraySize = 1; rbDesc.MipLevels = 1; rbDesc.SampleDesc.Count = 1; rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ComPtr<ID3D12Resource> readback;
+        CHECK(SUCCEEDED(device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))));
+        D3D12_RESOURCE_BARRIER toSrc{};
+        toSrc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toSrc.Transition = { dest.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE };
+        list->ResourceBarrier(1, &toSrc);
+        D3D12_TEXTURE_COPY_LOCATION srcLoc{ dest.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+        D3D12_TEXTURE_COPY_LOCATION dstLoc{ readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, fp };
+        list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+        CHECK(SUCCEEDED(list->Close()));
+
+        ID3D12CommandList* lists[] = { list.Get() };
+        queue->ExecuteCommandLists(1, lists);
+        CHECK(SUCCEEDED(queue->Signal(fence.Get(), 1)));
+        if (fence->GetCompletedValue() < 1) {
+            CHECK(SUCCEEDED(fence->SetEventOnCompletion(1, fenceEvent)));
+            ::WaitForSingleObject(fenceEvent, 10000);
+        }
+        ::CloseHandle(fenceEvent);
+
+        const std::uint8_t* mapped = nullptr;
+        D3D12_RANGE readRange{ 0, static_cast<SIZE_T>(totalBytes) };
+        CHECK(SUCCEEDED(readback->Map(0, &readRange, reinterpret_cast<void**>(const_cast<std::uint8_t**>(&mapped)))));
+        const auto pixelAt = [&](UINT x, UINT y) {
+            return mapped + fp.Offset + static_cast<std::size_t>(y) * fp.Footprint.RowPitch + static_cast<std::size_t>(x) * 4;
+        };
+
+        // Pixel at (52, 64) is unmasked right beside the blended hair (x=56..72), and its
+        // source UV lands inside the hair mask! BgCache must fill it GREEN (NOT RED hair or BLUE fallback).
+        const auto* holePx = pixelAt(52, 64);
+        CHECK(holePx[0] < 15 && holePx[1] > 235 && holePx[2] < 15);
+
+        const D3D12_RANGE noWrite{ 0, 0 };
+        readback->Unmap(0, &noWrite);
+        pass.ResetAfterRetirement();
+    }
+
     // Verifies UpdateShaderMatricesForSlot updates TargetToRendered and TargetToNext in the
     // persistently mapped CB AFTER command list recording and BEFORE GPU execution (JIT HFM path).
     void TestJitDeferredShaderMatrixUpdate()
@@ -1751,6 +1967,7 @@ int main()
     TestBurstCadenceTracker();
     TestPacedMouseClock();
     TestBlendedHairMaskAndCacheReuse();
+    TestBlendedHairDisocclusionBgCacheFill();
     TestJitDeferredShaderMatrixUpdate();
 
     if (gFailures) {

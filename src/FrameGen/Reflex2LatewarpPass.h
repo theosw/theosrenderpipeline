@@ -42,6 +42,7 @@ namespace TheosRenderPipeline::Reflex2
         ID3D12Resource* nextRealDepth{};
         float targetToNext[16]{};
         bool hasNextReal{ false };
+        bool nextRealIsBgCache{ false };
         ID3D12Resource* prevRealColor{};
         ID3D12Resource* prevRealDepth{};
         float targetToPrev[16]{};
