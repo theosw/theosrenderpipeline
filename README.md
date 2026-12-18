@@ -4,8 +4,8 @@ Rendering integration for Skyrim: NVIDIA DLSS/DLAA and frame generation,
 experimental Intel XeSS upscaling and XeFG frame generation, optional Neural
 Rendering (NR), and native-resolution menus and HUD.
 
-**0.8.0 — Frame Warp** adds an experimental way to reduce mouse lag, with
-frame generation on or off. Open **Frame generation** to try the built-in TRP
+**0.8.0** adds Frame Warp, an experimental way to reduce mouse lag with or
+without frame generation. Open **Frame generation** to try the built-in TRP
 shader or NVIDIA Reflex 2. Frame Warp is off by default.
 
 See [CHANGELOG.md](CHANGELOG.md) for release changes.

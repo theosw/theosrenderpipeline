@@ -1,4 +1,4 @@
-# 0.8.0 — Frame Warp
+# 0.8.0
 
 - Added experimental Frame Warp to Standard and Universal. It uses your latest
   mouse movement to adjust the view just before display, with frame generation
