@@ -856,6 +856,9 @@ void main(uint3 id : SV_DispatchThreadID)
         auto& s = snapshots_[static_cast<std::size_t>(snapshotSlot)];
         s.readyFence = readyFence;
         s.readyFenceValue = readyFenceValue;
+        // Keep the copy fence for retirement even if a menu opened during
+        // recording. Publishing that snapshot would re-arm a paused hook.
+        if (resetFifoPending_.load(std::memory_order_acquire)) { return; }
         s.seq = ++nextSnapshotSeq_;
         s.valid = true;
         providerAllowsBurst_.store(s.params.allowBurstMode, std::memory_order_release);

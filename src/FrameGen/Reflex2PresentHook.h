@@ -373,6 +373,14 @@ namespace TheosRenderPipeline::Reflex2
             telActiveLast_.store(false, std::memory_order_release);
         }
 
+        // A dialogue can open between the game's input poll and a generated flip.
+        void PauseForDialogue() noexcept
+        {
+            RawMouseInput::Get().SuspendUntilPoll();
+            std::scoped_lock lock(fifoMutex_);
+            Pause();
+        }
+
         // Returns true if all in-flight post-FG GPU work retired cleanly.
         bool Drain();
 

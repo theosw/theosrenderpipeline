@@ -710,6 +710,7 @@ namespace TheosRenderPipeline::Reflex2
             std::uint64_t gamePolls{};
             std::int64_t lastPacketQpc{};
             std::int64_t polledQpc{};
+            bool awaitingPoll{};
         };
 
         struct TimedSample
@@ -763,6 +764,15 @@ namespace TheosRenderPipeline::Reflex2
             armed_.store(armed, std::memory_order_release);
         }
 
+        // A conversation can end before the next input poll. Don't use a
+        // pre-dialogue mouse position as the baseline for the first turn.
+        void SuspendUntilPoll() noexcept
+        {
+            SetArmed(false);
+            std::scoped_lock lock(historyMutex_);
+            counts_.awaitingPoll = true;
+        }
+
         void ObserveRawMouseHandle(HRAWINPUT handle, std::int64_t dx, std::int64_t dy) noexcept
         {
             if (handle) {
@@ -783,6 +793,7 @@ namespace TheosRenderPipeline::Reflex2
             }
             {
                 std::scoped_lock lock(historyMutex_);
+                if (counts_.awaitingPoll || !armed_.load(std::memory_order_acquire)) { return; }
                 LARGE_INTEGER qpc{};
                 ::QueryPerformanceCounter(&qpc);
                 counts_.totalX += dx;
@@ -810,6 +821,7 @@ namespace TheosRenderPipeline::Reflex2
                 counts_.polledX = counts_.totalX;
                 counts_.polledY = counts_.totalY;
                 counts_.polledQpc = qpc.QuadPart;
+                counts_.awaitingPoll = false;
                 ++counts_.gamePolls;
                 history_[historyWrite_ % kMouseHistory] = TimedSample{ qpc.QuadPart, counts_.totalX, counts_.totalY };
                 ++historyWrite_;

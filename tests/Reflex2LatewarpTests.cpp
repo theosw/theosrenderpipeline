@@ -1220,6 +1220,36 @@ namespace
         CHECK(end.totalX - start.totalX == samples);
     }
 
+    void TestDialogueMouseInput()
+    {
+        auto& mouse = RawMouseInput::Get();
+        mouse.SetArmed(true);
+        mouse.OnGameInputPoll();
+        mouse.ObserveRawMouseDelta(17, -8);
+        const auto before = mouse.Snapshot();
+        CHECK(before.totalX - before.polledX == 17);
+
+        PostFgPresentHook::Get().PauseForDialogue();
+        mouse.ObserveRawMouseDelta(200, 300);
+        mouse.OnGameInputPoll();
+        mouse.ObserveRawMouseDelta(-300, 400);
+        CHECK(mouse.Snapshot().rawPackets == before.rawPackets);
+        PostFgPresentHook::Get().PauseForDialogue();
+        CHECK(mouse.Snapshot().awaitingPoll);
+        // Even if looking controls are already back, wait for Skyrim to
+        // sample the baseline before accepting another turn.
+        mouse.SetArmed(true);
+        mouse.ObserveRawMouseDelta(100, 100);
+        mouse.OnGameInputPoll();
+        const auto resumed = mouse.Snapshot();
+        CHECK(!resumed.awaitingPoll && resumed.rawPackets == before.rawPackets);
+        CHECK(resumed.polledX == before.totalX && resumed.polledY == before.totalY);
+        mouse.ObserveRawMouseDelta(3, -2);
+        const auto turn = mouse.Snapshot();
+        CHECK(turn.totalX - turn.polledX == 3 && turn.totalY - turn.polledY == -2);
+        mouse.SetArmed(false);
+    }
+
     // Drive the actual hook on a composition chain without creating a game window.
     // Last test in this process because the final retirement fault is permanent.
     void TestPostFgLifecycle()
@@ -1274,7 +1304,7 @@ namespace
             D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&depth))));
         ComPtr<ID3D12Fence> ready;
         CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&ready))));
-        auto publish = [&](unsigned id, UINT64 target, ID3D12Resource* ui = nullptr) {
+        auto publish = [&](unsigned id, UINT64 target, ID3D12Resource* ui = nullptr, bool openDialogue = false) {
             ComPtr<ID3D12CommandAllocator> alloc;
             ComPtr<ID3D12GraphicsCommandList> list;
             CHECK(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))));
@@ -1296,6 +1326,7 @@ namespace
             CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&completed))));
             CHECK(SUCCEEDED(queue->Signal(completed.Get(), 1)));
             CHECK(SUCCEEDED(completed->SetEventOnCompletion(1, nullptr)));
+            if (openDialogue) { hook.PauseForDialogue(); }
             // Control availability independently of actual copy retirement.
             hook.PublishFrameSnapshot(slot, ready.Get(), target);
         };
@@ -1311,7 +1342,10 @@ namespace
         CHECK(flip(9).skipNoSnapshot == before.skipNoSnapshot + 2);
         CHECK(SUCCEEDED(ready->Signal(1)));
         CHECK(flip(10).warpedPresents == before.warpedPresents + 1);
-        hook.Pause();
+        hook.PauseForDialogue();
+        CHECK(!flip(11).activeLastPresent);
+        CHECK(hook.Telemetry().warpedPresents == before.warpedPresents + 1);
+        RawMouseInput::Get().OnGameInputPoll();
         publish(12, 1);
         CHECK(flip(11).skipNoSnapshot == before.skipNoSnapshot + 3);
         CHECK(flip(12).warpedPresents == before.warpedPresents + 2);
@@ -1328,7 +1362,10 @@ namespace
         CHECK(vt[8] == present && vt[22] == present1);
 
         CHECK(enable(true));
-        publish(14, 2);
+        // Opening dialogue after recording must suppress the pending warp
+        // but retain the producer fence even for a discarded snapshot.
+        publish(14, 2, nullptr, true);
+        CHECK(flip(14).skipNoSnapshot == skipped.skipNoSnapshot);
         CHECK(!hook.Drain());
         CHECK(!hook.Detach());
         CHECK(hook.Telemetry().retirementFault && hook.Attached());
@@ -1989,6 +2026,7 @@ int main()
     TestBlendedHairMaskAndCacheReuse();
     TestBlendedHairDisocclusionBgCacheFill();
     TestConcurrentMouseHistory();
+    TestDialogueMouseInput();
     TestPostFgLifecycle();
 
     if (gFailures) {

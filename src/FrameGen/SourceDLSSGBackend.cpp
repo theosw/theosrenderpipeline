@@ -66,6 +66,14 @@ namespace TheosRenderPipeline::SourceDLSSG
 			return foreground == a_window || ::IsChild(a_window, foreground) ||
 				::GetWindow(foreground, GW_OWNER) == a_window;
 		}
+
+		// Dialogue can leave both the simulation and the look controls active.
+		// Only query Skyrim's UI on the game side, never from a native Present.
+		bool DialogueOpen()
+		{
+			auto* ui = RE::UI::GetSingleton();
+			return ui && ui->IsMenuOpen(RE::DialogueMenu::MENU_NAME);
+		}
 	}
 	using Microsoft::WRL::ComPtr;
 	void Backend::ConfigurePreset(DlssgPreset a_preset)
@@ -785,7 +793,8 @@ namespace TheosRenderPipeline::SourceDLSSG
 		{
 			const auto r2Settings = Reflex2Configuration();
 			reflex2HudlessCurrent_ = (a_hudless != nullptr);
-			if (r2Settings.enabled) {
+			const bool dialogue = r2Settings.enabled && DialogueOpen();
+			if (r2Settings.enabled && !dialogue) {
 #if !defined(TRP_NO_NEURAL_RENDERING)
 				NeuralObjects::ConfigureWarp(r2Settings.noWarpDistance > 0.0f, r2Settings.allowThirdPerson);
 #endif
@@ -808,7 +817,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 					uiMgr->IsMenuOpen(RE::MainMenu::MENU_NAME) || uiMgr->IsMenuOpen(RE::LoadingMenu::MENU_NAME));
 				const bool lookingEnabled = !controlMap || controlMap->IsLookingControlsEnabled();
 				const bool inFirstPerson = playerCam && playerCam->IsInFirstPerson();
-				const bool cameraOk = playerCam && !paused && lookingEnabled &&
+				const bool cameraOk = playerCam && !counts.awaitingPoll && !paused && lookingEnabled &&
 					(r2Settings.allowThirdPerson || inFirstPerson);
 				if (cameraOk && reflex2PrevFirstPersonValid_ && reflex2PrevFirstPerson_ != inFirstPerson) {
 					std::scoped_lock lock(reflex2Mutex_);
@@ -892,7 +901,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 				reflex2FramePolledY_ = curEntryY.y;
 				reflex2FramePolledQpcY_ = curEntryY.qpc;
 				reflex2FrameCaptureQpc_ = captureQpc.QuadPart;
-				reflex2FramePrepared_ = true;
+				reflex2FramePrepared_ = !counts.awaitingPoll;
 				reflex2PrevCamera_ = a_constants;
 				reflex2PrevCameraValid_ = cameraOk;
 				reflex2PrevOrbitArm_ = curArm;
@@ -900,6 +909,11 @@ namespace TheosRenderPipeline::SourceDLSSG
 				reflex2PrevPolledY_ = baselineY;
 				reflex2PrevPolledQpc_ = baselineQpc;
 			} else {
+				if (dialogue) {
+					Reflex2::PostFgPresentHook::Get().PauseForDialogue();
+					std::scoped_lock lock(reflex2Mutex_);
+					reflex2Calibrator_.BreakContinuity();
+				}
 				reflex2FramePrepared_ = false;
 				reflex2PrevCameraValid_ = false;
 				reflex2FramePrevCameraValid_ = false;
@@ -2865,7 +2879,9 @@ namespace TheosRenderPipeline::SourceDLSSG
 			uiMgr->IsMenuOpen(RE::MainMenu::MENU_NAME) || uiMgr->IsMenuOpen(RE::LoadingMenu::MENU_NAME));
 		const bool lookingEnabled = !controlMap || controlMap->IsLookingControlsEnabled();
 		const bool inFirstPerson = playerCam && playerCam->IsInFirstPerson();
-		rawInput.SetArmed(windowFocused && !overlayVisible && !transitionBlocked && !gamePaused && lookingEnabled);
+		const bool dialogue = DialogueOpen();
+		rawInput.SetArmed(reflex2FramePrepared_ && !dialogue && windowFocused && !overlayVisible &&
+			!transitionBlocked && !gamePaused && lookingEnabled);
 
 		auto logStatusIfChanged = [&](const std::string& statusText) {
 			if (statusText != reflex2LastLoggedStatus_) {
@@ -2902,6 +2918,10 @@ namespace TheosRenderPipeline::SourceDLSSG
 			logStatusIfChanged(reasonStr);
 		};
 
+		if (dialogue) {
+			recordSkip("Paused during dialogue");
+			return;
+		}
 		if (settings.backend == Reflex2::BackendMode::NvidiaLatewarp && !probeCopy.Available()) {
 			recordSkip("NVIDIA Reflex 2 unavailable");
 			return;
@@ -3175,6 +3195,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 	void Backend::RefreshReflex2MatrixBeforeSubmit(const Reflex2MatrixUpdate& update)
 	{
 		if (!update.active || !reflex2Pass_) { return; }
+		const bool dialogue = DialogueOpen();
 		const bool overlayVisible = OverlayUI::GetSingleton()->IsVisible();
 		auto* controlMap = RE::ControlMap::GetSingleton();
 		const bool lookingEnabled = !controlMap || controlMap->IsLookingControlsEnabled();
@@ -3208,7 +3229,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 				}
 			}
 		}
-		const bool suppressMouse = overlayVisible || !lookingEnabled;
+		const bool suppressMouse = dialogue || overlayVisible || !lookingEnabled;
 		const double lateDxD = suppressMouse ? 0.0 : (sampleX - static_cast<double>(reflex2FramePolledX_));
 		const double lateDyD = suppressMouse ? 0.0 : (sampleY - static_cast<double>(reflex2FramePolledY_));
 		const std::int64_t lateDx = static_cast<std::int64_t>(std::llround(lateDxD));
@@ -3220,8 +3241,10 @@ namespace TheosRenderPipeline::SourceDLSSG
 			reflex2Calibrator_.Predict(lateDxD, lateDyD,
 				update.settings.strength, update.settings.maxWarpDegrees, yawRad, pitchRad);
 		}
-		yawRad += update.settings.testYawDegrees * Reflex2::kDegToRad;
-		pitchRad += update.settings.testPitchDegrees * Reflex2::kDegToRad;
+		if (!dialogue) {
+			yawRad += update.settings.testYawDegrees * Reflex2::kDegToRad;
+			pitchRad += update.settings.testPitchDegrees * Reflex2::kDegToRad;
+		}
 		const auto targetCam = Reflex2::BuildRotatedCamera(frameConstants_, yawRad, pitchRad, reflex2FrameCurOrbitArm_);
 		if (!targetCam.valid) { return; }
 		if (reflex2Pass_->UpdateMatrixBufferForSlot(update.slot,
