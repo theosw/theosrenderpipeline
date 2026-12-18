@@ -245,8 +245,9 @@ pauses during dialogue and has its own setting separate from Reflex low latency.
 - **NVIDIA** uses a compatible Reflex 2 runtime you supply. Neither
   edition includes `nvngx_latewarp.dll`. Place your authorized copy in
   `Data/SKSE/Plugins/TheosRenderPipeline/Reflex2/` before starting Skyrim.
-  TRP checks its own folders or an explicit `[Reflex2] RuntimePath` in the
-  INI. It does not search other games. If the runtime is missing, select TRP.
+  Keep other DLLs out of that folder. You can also set `[Reflex2] RuntimePath`
+  in the INI. TRP does not search other games. If prompted, select **NVIDIA**,
+  choose **Save as default** and restart Skyrim.
 
 Move the mouse briefly in gameplay to calibrate. Start with the defaults.
 If fast turns reveal screen edges, reduce **Lead** or **Max** under **Limits**.

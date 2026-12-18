@@ -598,8 +598,10 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
             namespace R2 = TheosRenderPipeline::Reflex2;
             auto& r2 = draft.reflex2;
             const bool nvAvailable = view.nvidiaAdapter && view.reflex2.nvidiaRuntimeFound;
+            const bool nvRestart = nvAvailable && view.reflex2.nvidiaRestartRequired;
             const char* nvHelp = !view.nvidiaAdapter ? TR("Requires an NVIDIA GPU.")
                 : !nvAvailable ? TR("NVIDIA Reflex 2 needs a compatible nvngx_latewarp.dll.")
+                : nvRestart ? TR("Save as default and restart Skyrim to switch to NVIDIA.")
                 : TR("Uses NVIDIA Reflex 2 to reduce mouse lag.");
             if (BeginSettingRows("fgReflex2", label))
             {
@@ -611,7 +613,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                         else if (r2.backend == R2::BackendMode::NvidiaLatewarp) { modeIdx = 1; }
                         else if (view.reflex2.activeLastFrame) {
                             modeIdx = view.reflex2.activeBackend == R2::BackendMode::NvidiaLatewarp ? 1 : 2;
-                        } else { modeIdx = nvAvailable ? 1 : 2; }
+                        } else { modeIdx = nvAvailable && !nvRestart ? 1 : 2; }
                     }
                     SegmentedLayout modeLayout;
                     const bool selected = Segmented("r2Mode", modeIdx, {
@@ -722,10 +724,10 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                 ImGui::EndTable();
             }
 
-            if (r2.enabled && r2.backend == R2::BackendMode::NvidiaLatewarp && !nvAvailable)
+            if (r2.enabled && r2.backend == R2::BackendMode::NvidiaLatewarp && (!nvAvailable || nvRestart))
             {
                 ImGui::PushStyleColor(ImGuiCol_Text, kOchre);
-                ImGui::TextWrapped("%s", TR("NVIDIA Reflex 2 is unavailable. Select TRP instead."));
+                ImGui::TextWrapped("%s", nvRestart ? nvHelp : TR("NVIDIA Reflex 2 is unavailable. Select TRP instead."));
                 ImGui::PopStyleColor();
             }
 

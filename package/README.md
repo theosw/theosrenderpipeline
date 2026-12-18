@@ -671,6 +671,8 @@ support is opt-in. Use **Save as default** to keep your settings.
 **NVIDIA** requires a compatible Reflex 2 runtime you supply. Place
 your authorized copy of `nvngx_latewarp.dll` in
 `Data/SKSE/Plugins/TheosRenderPipeline/Reflex2/` before starting Skyrim.
+Keep other DLLs out of that folder. If prompted, choose **Save as default**
+with **NVIDIA** selected and restart Skyrim.
 Neither edition includes this DLL or searches other games for it.
 
 ## ANR frame generation (experimental)

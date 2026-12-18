@@ -607,6 +607,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		Microsoft::WRL::ComPtr<ID3D12CommandQueue> reflex2Queue_;
 		mutable std::mutex reflex2Mutex_;
 		Reflex2::Settings reflex2Settings_{};
+		Reflex2::StreamlineDiscovery reflex2Discovery_{};
 		Reflex2::RuntimeProbeResult reflex2Probe_{};
 		bool reflex2ProbeDone_{};
 		Reflex2::Telemetry reflex2Telemetry_{};

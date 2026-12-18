@@ -214,13 +214,13 @@ namespace TheosRenderPipeline::SourceDLSSG
 			!load(api_.newFrameToken, "slGetNewFrameToken") || !load(api_.setConstants, "slSetConstants") ||
 			!load(api_.setTag, "slSetTag")) { return false; }
 		requirements_ = reinterpret_cast<PFun_slGetFeatureRequirements*>(::GetProcAddress(interposer_, "slGetFeatureRequirements"));
-		// Latewarp supplies its own NGX feature directory. Keep discovery of
-		// Streamline plugins restricted to the admitted presenter directory.
-		const wchar_t* paths[]{ directory_.c_str() };
+		const auto discovery = Reflex2::StreamlineDiscovery::Prepare(
+			Reflex2Configuration(), PluginPaths::Directory(), directory_);
+		const wchar_t* paths[]{ directory_.c_str(), discovery.extraDirectory.c_str() };
 		const sl::Feature features[]{ sl::kFeatureReflex, sl::kFeatureDLSS_G };
 		sl::Preferences preferences{};
 		preferences.pathsToPlugins = paths;
-		preferences.numPathsToPlugins = 1;
+		preferences.numPathsToPlugins = discovery.extraDirectory.empty() ? 1 : 2;
 		preferences.featuresToLoad = features;
 		preferences.numFeaturesToLoad = 2;
 		preferences.renderAPI = sl::RenderAPI::eD3D12;
@@ -234,6 +234,14 @@ namespace TheosRenderPipeline::SourceDLSSG
 		preferences.logMessageCallback = StreamlineLogCallback;
 		logger::info("[SourceDLSSG] startup stage=slInit");
 		if (!Check(init_(preferences, sl::kSDKVersion), "slInit")) { return false; }
+		{
+			std::scoped_lock lock(reflex2Mutex_);
+			reflex2Discovery_ = discovery;
+			reflex2ProbeDone_ = false; // A provider switch may follow a menu probe.
+		}
+		if (!discovery.extraDirectory.empty()) {
+			logger::info("[Reflex2] included isolated latewarp directory at Streamline startup");
+		}
 		for (const auto feature : features) {
 			const auto operation = std::format("slSetFeatureLoaded feature={}", feature);
 			logger::info("[SourceDLSSG] startup stage={}", operation);
@@ -2809,13 +2817,16 @@ namespace TheosRenderPipeline::SourceDLSSG
 	void Backend::RefreshReflex2Probe()
 	{
 		std::filesystem::path configured;
+		Reflex2::StreamlineDiscovery discovery;
 		{
 			std::scoped_lock lock(reflex2Mutex_);
 			configured = PluginPaths::FromUtf8(reflex2Settings_.runtimePath);
+			discovery = reflex2Discovery_;
 		}
 		Reflex2::RuntimeProbeResult probe;
 		if (NvidiaAdapter()) {
 			probe = Reflex2::ProbeRuntime(configured, PluginPaths::Directory(), directory_);
+			discovery.Check(probe, directory_);
 		} else {
 			probe.rejectionReason = "NVIDIA Reflex 2 requires an NVIDIA GPU.";
 		}
@@ -2825,6 +2836,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 			reflex2Probe_ = probe;
 			reflex2ProbeDone_ = true;
 			reflex2Telemetry_.nvidiaRuntimeFound = probe.Available();
+			reflex2Telemetry_.nvidiaRestartRequired = probe.restartRequired;
 			reflex2Telemetry_.runtimeSummary = probe.Available() ? probe.summary : probe.rejectionReason;
 		}
 		if (reflex2Pass_) {
@@ -2922,8 +2934,8 @@ namespace TheosRenderPipeline::SourceDLSSG
 			recordSkip("Paused during dialogue");
 			return;
 		}
-		if (settings.backend == Reflex2::BackendMode::NvidiaLatewarp && !probeCopy.Available()) {
-			recordSkip("NVIDIA Reflex 2 unavailable");
+		if (settings.backend == Reflex2::BackendMode::NvidiaLatewarp && !probeCopy.CanInitialize()) {
+			recordSkip(probeCopy.restartRequired ? "Restart required" : "NVIDIA Reflex 2 unavailable");
 			return;
 		}
 		if (!prepared || !reflex2FramePrepared_ || transitionBlocked || !windowFocused || gamePaused) {

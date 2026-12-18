@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../PluginPaths.h"
+#include "Reflex2Settings.h"
 
 #include <Windows.h>
 #include <bcrypt.h>
@@ -37,8 +38,10 @@ namespace TheosRenderPipeline::Reflex2
         std::string sha256;
         std::string summary;
         std::string rejectionReason;
+        bool restartRequired{};
 
         bool Available() const { return build != RuntimeBuild::None; }
+        bool CanInitialize() const { return Available() && !restartRequired; }
     };
 
     namespace detail
@@ -253,6 +256,23 @@ namespace TheosRenderPipeline::Reflex2
         return false;
     }
 
+    // Streamline also searches its NGX paths for plugins. Never give it a second
+    // source of presenter or interposer DLLs, even via an explicit RuntimePath.
+    inline bool IsIsolatedLatewarpDll(const std::filesystem::path& dll)
+    {
+        if (_wcsicmp(dll.filename().c_str(), L"nvngx_latewarp.dll") != 0) { return false; }
+        std::error_code ec;
+        bool found = false;
+        for (std::filesystem::directory_iterator it(dll.parent_path(), ec), end;
+             !ec && it != end; it.increment(ec)) {
+            const auto& path = it->path();
+            if (_wcsicmp(path.extension().c_str(), L".dll") != 0) { continue; }
+            if (found || !PluginPaths::EqualNormalizedPath(path, dll)) { return false; }
+            found = true;
+        }
+        return !ec && found;
+    }
+
     inline RuntimeProbeResult ProbeRuntime(const std::filesystem::path& configuredPath,
         const std::filesystem::path& pluginDirectory,
         const std::filesystem::path& streamlineDirectory = {})
@@ -287,4 +307,43 @@ namespace TheosRenderPipeline::Reflex2
         }
         return result;
     }
+
+    // NGX fixes its search paths on first initialization. A later successful
+    // D3D12_Init cannot add a directory that Streamline didn't supply.
+    struct StreamlineDiscovery
+    {
+        std::filesystem::path extraDirectory;
+        bool started{};
+
+        static std::filesystem::path AdditionalDirectory(RuntimeProbeResult& probe, const std::filesystem::path& presenter)
+        {
+            if (!probe.Available()) { return {}; }
+            const auto directory = probe.path.parent_path();
+            if (PluginPaths::EqualNormalizedPath(directory, presenter) &&
+                _wcsicmp(probe.path.filename().c_str(), L"nvngx_latewarp.dll") == 0) { return {}; }
+            if (!IsIsolatedLatewarpDll(probe.path)) {
+                probe.build = RuntimeBuild::None;
+                probe.rejectionReason = "Place nvngx_latewarp.dll in its own folder";
+                return {};
+            }
+            return directory;
+        }
+
+        void Check(RuntimeProbeResult& probe, const std::filesystem::path& presenter) const
+        {
+            if (!started) { return; }
+            const auto directory = AdditionalDirectory(probe, presenter);
+            probe.restartRequired = !directory.empty() && !PluginPaths::EqualNormalizedPath(directory, extraDirectory);
+        }
+
+        static StreamlineDiscovery Prepare(const Settings& settings, const std::filesystem::path& plugins,
+            const std::filesystem::path& presenter)
+        {
+            StreamlineDiscovery discovery{ {}, true };
+            if (!settings.enabled || settings.backend == BackendMode::BuiltinShader) { return discovery; }
+            auto probe = ProbeRuntime(PluginPaths::FromUtf8(settings.runtimePath), plugins, presenter);
+            discovery.extraDirectory = AdditionalDirectory(probe, presenter);
+            return discovery;
+        }
+    };
 }

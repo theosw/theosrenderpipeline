@@ -248,6 +248,46 @@ namespace
         const auto trpRoot = tmp / "TheosRenderPipeline";
         const auto streamline = trpRoot / "NVIDIA" / "Streamline";
         std::filesystem::create_directories(streamline, ec);
+        // A later NGX init cannot add a search directory. Off and TRP must
+        // leave Streamline untouched, but the UI can offer NVIDIA on restart.
+        Settings settings;
+        settings.backend = BackendMode::NvidiaLatewarp;
+        const auto off = StreamlineDiscovery::Prepare(settings, tmp, streamline);
+        CHECK(off.extraDirectory.empty());
+        auto pending = valid;
+        off.Check(pending, streamline);
+        CHECK(pending.Available() && pending.restartRequired && !pending.CanInitialize());
+        settings.enabled = true;
+        settings.backend = BackendMode::BuiltinShader;
+        CHECK(StreamlineDiscovery::Prepare(settings, tmp, streamline).extraDirectory.empty());
+        settings.backend = BackendMode::Auto;
+        CHECK(StreamlineDiscovery::Prepare(settings, tmp, streamline).extraDirectory == dllPath.parent_path());
+        settings.backend = BackendMode::NvidiaLatewarp;
+        const auto nvidia = StreamlineDiscovery::Prepare(settings, tmp, streamline);
+        CHECK(nvidia.extraDirectory == dllPath.parent_path());
+        nvidia.Check(pending, streamline);
+        CHECK(pending.CanInitialize() && !pending.restartRequired);
+        auto standalone = valid;
+        StreamlineDiscovery{}.Check(standalone, streamline);
+        CHECK(standalone.CanInitialize());
+
+        for (const auto* name : { "sl.common.DLL", "nvngx_dlssg.dll", "other.dll" }) {
+            const auto sibling = dllPath.parent_path() / name;
+            std::ofstream(sibling) << "foreign plugin";
+            CHECK(StreamlineDiscovery::Prepare(settings, tmp, streamline).extraDirectory.empty());
+            auto unsafe = valid;
+            nvidia.Check(unsafe, streamline);
+            CHECK(!unsafe.Available() && !unsafe.restartRequired);
+            std::filesystem::remove(sibling, ec);
+        }
+        settings.runtimePath = "other-game";
+        CHECK(StreamlineDiscovery::Prepare(settings, tmp, streamline).extraDirectory.empty());
+        std::filesystem::copy_file(dllPath, externalDll, std::filesystem::copy_options::overwrite_existing, ec);
+        CHECK(StreamlineDiscovery::Prepare(settings, tmp, streamline).extraDirectory == external);
+        auto changed = ProbeRuntime(external, tmp, streamline);
+        nvidia.Check(changed, streamline);
+        CHECK(changed.restartRequired);
+        settings.runtimePath.clear();
         const auto rootDll = trpRoot / "nvngx_latewarp.dll";
         const auto streamlineDll = streamline / "nvngx_latewarp.dll";
         std::filesystem::copy_file(dllPath, rootDll, ec);
@@ -257,6 +297,12 @@ namespace
         CHECK(ProbeRuntime({}, tmp, streamline).path == rootDll);
         std::filesystem::remove(rootDll, ec);
         CHECK(ProbeRuntime({}, tmp, streamline).path == streamlineDll);
+        std::ofstream(streamline / "sl.common.dll") << "admitted presenter";
+        const auto shared = StreamlineDiscovery::Prepare(settings, tmp, streamline);
+        CHECK(shared.extraDirectory.empty());
+        auto colocated = ProbeRuntime({}, tmp, streamline);
+        shared.Check(colocated, streamline);
+        CHECK(colocated.CanInitialize());
         CHECK(ProbeRuntime({}, tmp).path.empty());
 
         std::filesystem::remove_all(tmp, ec);

@@ -1650,6 +1650,10 @@ void main(uint3 id : SV_DispatchThreadID)
 #else
         if (ngxTried_) { return ngxReady_; }
         ngxTried_ = true;
+        if (runtimeProbe_.restartRequired) {
+            ngxStatus_ = "Restart required";
+            return false;
+        }
         if (!runtimeProbe_.Available()) {
             ngxStatus_ = runtimeProbe_.rejectionReason.empty()
                 ? "nvngx_latewarp.dll not found"
@@ -1667,8 +1671,8 @@ void main(uint3 id : SV_DispatchThreadID)
         common.PathListInfo.Length = 1;
         common.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_ON;
 
-        // Streamline may already have initialized NGX on this D3D12 device; this registers
-        // Latewarp's search directory without ever tearing down shared NGX core on exit.
+        // This path is used when we initialize NGX first. With DLSS-G, Streamline
+        // has already supplied the search paths for this session.
         const auto initRes = NVSDK_NGX_D3D12_Init(
             kLatewarpAppId, logDir.c_str(), device, &common, NVSDK_NGX_Version_API);
         if (!NVSDK_NGX_SUCCEED(initRes)) {
@@ -2183,7 +2187,7 @@ void main(uint3 id : SV_DispatchThreadID)
         }
 
         // Auto: try NVIDIA nvngx_latewarp.dll when available; fall back seamlessly to Built-in shader.
-        if (runtimeProbe_.Available() && (!ngxTried_ || ngxReady_)) {
+        if (runtimeProbe_.CanInitialize() && (!ngxTried_ || ngxReady_)) {
             const HRESULT hr = RecordNvidia(device, list, slot, effectiveInputs, activeMask, outStatus);
             if (SUCCEEDED(hr)) {
                 if (outUsedBackend) { *outUsedBackend = BackendMode::NvidiaLatewarp; }

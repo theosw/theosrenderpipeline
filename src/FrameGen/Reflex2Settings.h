@@ -137,6 +137,7 @@ namespace TheosRenderPipeline::Reflex2
         bool enabled{};
         bool activeLastFrame{};
         bool nvidiaRuntimeFound{};
+        bool nvidiaRestartRequired{};
         bool nvidiaRuntimeReady{};
         bool rawInputActive{};
         bool calibratedX{};
