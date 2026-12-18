@@ -262,7 +262,7 @@ inline bool Segmented(const char* id, int& selected, std::initializer_list<Segme
                     if (index != selected) { selected = index; changed = true; }
                 }
                 ImGui::EndDisabled();
-                if (segment.reason && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) { ImGui::SetTooltip("%s", segment.reason); }
+                if (segment.reason) { DrawSettingsHelp(segment.reason); }
                 ++index;
             }
             ImGui::EndCombo();
@@ -294,7 +294,7 @@ inline bool Segmented(const char* id, int& selected, std::initializer_list<Segme
         if (layout && index + 1 == count) { layout->lastMin = ImVec2(x, origin.y); layout->lastMax = ImVec2(x + w, origin.y + height); }
         ImGui::EndDisabled();
         const bool hovered = ImGui::IsItemHovered();
-        if (segment.reason && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) { ImGui::SetTooltip("%s", segment.reason); }
+        if (segment.reason) { DrawSettingsHelp(segment.reason); }
         const bool on = index == selected;
         // Unavailable options sit darker than the rest, so they read as out of reach.
         const auto fill = on ? ImGui::GetColorU32(ImVec4(0.23f, 0.18f, 0.08f, 1.0f))

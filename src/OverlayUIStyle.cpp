@@ -314,11 +314,14 @@ namespace TheosRenderPipeline::Overlay
     {
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         {
+            // A disabled row dims its children, including the tooltip that explains how to enable it.
+            ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 1.0f);
             ImGui::BeginTooltip();
             ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30.0f);
             ImGui::TextUnformatted(text);
             ImGui::PopTextWrapPos();
             ImGui::EndTooltip();
+            ImGui::PopStyleVar();
         }
     }
 
