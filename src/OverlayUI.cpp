@@ -174,6 +174,7 @@ void OverlayUI::SetVisible(bool a_visible)
 		if (!visible) {
 			hotkeys.CancelCapture();
 			menuKeyError.clear();
+			dynamicTargetEdit_.Cancel();
 			numericInput.Update(io, {}, false);
 			// Hidden overlays do not run another ImGui frame, so a queued focus-loss
 			// event would never clear the active InputInt. Reset it synchronously or
@@ -355,6 +356,7 @@ void OverlayUI::RefreshNeuralRuntimeAvailability()
 
 void OverlayUI::CaptureSettingsDraft()
 {
+    dynamicTargetEdit_.Cancel();
     hotkeys.CancelCapture();
     menuKeyError.clear();
     RefreshNeuralRuntimeAvailability();
@@ -389,6 +391,21 @@ void OverlayUI::ApplySettingsDraft(bool save)
 void OverlayUI::RequestFrameGeneration(bool enabled)
 {
     SourceFrameGeneration::GetSingleton()->RequestRuntimeInterpolation(enabled);
+}
+
+void OverlayUI::ConfigureReflex2Live(const TheosRenderPipeline::Reflex2::Settings& settings)
+{
+    TheosRenderPipeline::SourceDLSSG::Backend::Get().ConfigureReflex2(settings);
+}
+
+void OverlayUI::ResetReflex2Calibration()
+{
+    TheosRenderPipeline::SourceDLSSG::Backend::Get().ResetReflex2Calibration();
+}
+
+void OverlayUI::RefreshReflex2Probe()
+{
+    TheosRenderPipeline::SourceDLSSG::Backend::Get().RefreshReflex2Probe();
 }
 
 void OverlayUI::SetNeuralCompare(TheosRenderPipeline::NeuralRendering::CompareSettings compare)

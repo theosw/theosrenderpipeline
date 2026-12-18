@@ -17,6 +17,7 @@
 #include "SteadyPacing.h"
 #include "NeuralRuntimeFiles.h"
 #include "CommunityLensMode.h"
+#include "Reflex2Settings.h"
 
 namespace TheosRenderPipeline::SourceDLSSG
 {
@@ -70,6 +71,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		// Passes 2 to 5, used up to neuralPasses.
 		NeuralRendering::ExtraPasses neuralExtraPasses{};
 		HDROutput::Settings hdrOutput{};
+		Reflex2::Settings reflex2{};
 		bool operator==(const Preferences&) const = default;
 	};
 
@@ -103,6 +105,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		value.neuralReconstruction = NeuralRendering::SanitizeReconstruction(value.neuralReconstruction);
 		value.neuralExtraPasses = NeuralRendering::SanitizeExtraPasses(value.neuralExtraPasses);
 		value.hdrOutput = HDROutput::Sanitize(value.hdrOutput);
+		value.reflex2 = Reflex2::SanitizeSettings(std::move(value.reflex2));
 		return value;
 	}
 
@@ -213,6 +216,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		value.neuralExtraPasses = NeuralRendering::LoadExtraPasses(ini, section, value.neuralReconstruction, value.neuralTuning);
         value.neuralObjectMasks = NeuralRendering::LoadObjectMask(ini, section);
 		value.hdrOutput = HDROutput::Load(ini);
+		value.reflex2 = Reflex2::LoadSettings(ini);
 		return SanitizePreferences(value);
 	}
 
@@ -273,5 +277,6 @@ namespace TheosRenderPipeline::SourceDLSSG
 		NeuralRendering::StoreExtraPasses(ini, section, value.neuralExtraPasses);
         NeuralRendering::StoreObjectMask(ini, section, value.neuralObjectMasks);
 		HDROutput::Store(ini, value.hdrOutput);
+		Reflex2::StoreSettings(ini, value.reflex2);
 	}
 }

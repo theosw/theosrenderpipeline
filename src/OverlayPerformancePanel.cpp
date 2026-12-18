@@ -48,12 +48,11 @@ void OverlayUI::DrawFrameMeasurements(const FrameView& view, float columnHeight)
         ImGui::TableNextColumn();
         ImGui::TextDisabled("%s", view.outputLabel);
         ImGui::TextUnformatted(view.outputText.c_str());
-        DrawSettingsHelp(
-            TR("NVIDIA's presentation count; physical screen refreshes and scanout spacing are not measured."));
+        DrawSettingsHelp(TR("Reported FPS includes generated frames. Display timing is unmeasured."));
         ImGui::EndTable();
     }
     ImGui::TextDisabled(TR("Frame time: %.2f ms"), view.avgMs);
-    DrawSettingsHelp(TR("Game-facing Present cadence, before generated frames. This is not GPU execution time."));
+    DrawSettingsHelp(TR("Time between frames Skyrim renders, before frame generation."));
     float graphMaxMs = 50.0f;
     for (int i = 0; i < frameTimeCount; ++i)
         graphMaxMs = (std::max)(graphMaxMs, frameTimesMs[i] * 1.1f);
@@ -108,13 +107,14 @@ void OverlayUI::DrawStageMeasurements(const FrameView& view, SettingsPage page)
     if (view.timingEnabled && view.timingQuarantined)
     {
         ImGui::TextDisabled("%s", TR("GPU timings unavailable (query failure)"));
-        DrawSettingsHelp(TR("GPU timing queries failed. Restarting the game retries timings; rendering continues."));
+        DrawSettingsHelp(TR("Restart Skyrim to retry GPU timings."));
         return;
     }
     if (!view.timingEnabled || !timings.lastCompletedGeneration)
     {
         ImGui::TextDisabled("%s", view.timingEnabled ? TR("GPU timings: waiting") : TR("GPU timings: off"));
-        DrawSettingsHelp(TR("Enable stage timings in Advanced, then Apply."));
+        DrawSettingsHelp(view.timingEnabled ? TR("Waiting for the first timing sample.")
+            : TR("Enable stage timings in Advanced, then Apply."));
         return;
     }
     using Stage = PerformanceTuning::D3D11Stage;
@@ -159,25 +159,24 @@ void OverlayUI::DrawStageMeasurements(const FrameView& view, SettingsPage page)
     {
         row(TR("FG inputs"), Stage::kFrameGenInputs);
         row(TR("HUD-less copy"), Stage::kHUDLessCopy);
-        row12(TR("Input tags (D3D12)"), Stage12::kFrameGenTagList, TR("DLSS-G's copies of the tagged inputs."));
+        row12(TR("Input tags (D3D12)"), Stage12::kFrameGenTagList, TR("Time DLSS-G spends copying its inputs."));
         row12(TR("XeFG input copies"), Stage12::kXeFGInputs);
         if (row12(TR("Frame generation"), Stage12::kFrameGenerationHold,
-                  TR("GPU time from the end of TRP's output to DLSS-G releasing this frame's inputs. It covers generating "
-                     "this frame's generated frames; other GPU work running at the same time can add to it.")))
+                  TR("Time until DLSS-G releases the frame. Other GPU work can add to it.")))
         {
             const auto& hold = timings.frameGenerationHold;
             ImGui::TextWrapped(TR("Frame generation ms: p50 %.2f | p95 %.2f | p99 %.2f"), hold.p50Ms, hold.p95Ms,
                                hold.p99Ms);
             ImGui::TextDisabled(TR("%llu measured, %llu upper bounds only"), static_cast<unsigned long long>(timings.holdExact),
                                 static_cast<unsigned long long>(timings.holdBounded));
-            DrawSettingsHelp(TR("An upper bound is a frame where DLSS-G had already finished before TRP could measure it."));
+            DrawSettingsHelp(TR("DLSS-G finished before TRP could measure the exact time."));
         }
         const auto& present = timings.sourcePresentCpu;
         if (present.samples)
         {
             ImGui::TextWrapped(TR("CPU Present ms: p50 %.2f | p95 %.2f | p99 %.2f"), present.p50Ms, present.p95Ms,
                                present.p99Ms);
-            DrawSettingsHelp(TR("CPU Present includes waits. Physical display cadence is not measured."));
+            DrawSettingsHelp(TR("Includes time the CPU spent waiting to present a frame."));
         }
     }
     else if (page == SettingsPage::Advanced)

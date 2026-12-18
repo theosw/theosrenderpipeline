@@ -1,4 +1,9 @@
-# Theo's Render Pipeline — Standard, 0.7.9
+# Theo's Render Pipeline — Standard, 0.8.0
+
+Version 0.8.0 adds experimental Frame Warp. It works with frame generation
+on or off and starts disabled. In **Frame generation > Reflex 2**, choose
+**TRP** for the built-in shader or **NVIDIA** if you have a compatible runtime.
+Neither edition includes `nvngx_latewarp.dll`.
 
 Version 0.7.9 fixes invisible third-party D3D11/ImGui overlays (such as
 Resonance Hub v2.1.1) that obtain their device via `IDXGISwapChain::GetDevice()`
@@ -369,7 +374,7 @@ an RTX 4080 SUPER: ordinary 6.8.0.2158 and full add-on 6.8.0.2155, with
 early NR and x4. Sky Reflection Fix's ReShade registration was excluded;
 Rumble passed a separate initial test. Combined third-party add-ons,
 Standard gameplay and CS with ReShade remain unverified. These were earlier
-development builds; the exact 0.7.9 package has not been tested with ReShade.
+development builds; the exact 0.8.0 package has not been tested with ReShade.
 
 MartysMods ReGrade+ (ReShade 6.6 or newer) used to crash the game while TRP
 started ReShade: it prepares itself only in a device event that ReShade does not
@@ -431,7 +436,7 @@ rendering dimensions.
 ## With the Universal edition
 
 For the RTX 40 MFG unlock or experimental RTX 20/30 support, install the matching
-0.7.9 Universal ZIP after Standard in MO2's left pane. Let Universal win file conflicts. Universal uses
+0.8.0 Universal ZIP after Standard in MO2's left pane. Let Universal win file conflicts. Universal uses
 the NVIDIA runtimes included here, including NR.
 
 Both editions contain settings files; the later mod's files win. Switching
@@ -510,6 +515,20 @@ renderer's GPL license. This software contains source code provided by NVIDIA Co
 experimental Vulkan engine) to Universal. Standard lists those choices greyed
 out with the reason. To use them, install Universal below Standard in MO2's left
 pane and let Universal win conflicts; Universal's README describes them.
+
+## Frame Warp (experimental)
+
+Open **End > Frame generation > Reflex 2**. Frame Warp adjusts the view using
+recent mouse input. It works with frame generation on or off and pauses during dialogue.
+It defaults to **Off**. Choose **TRP** for the built-in shader, then move
+the mouse briefly in gameplay to calibrate. If quick turns reveal the edges
+of the image, lower the lead time or angle under **Limits**. Third-person
+support is opt-in. Use **Save as default** to keep your settings.
+
+**NVIDIA** requires a compatible Reflex 2 runtime you supply. Place
+your authorized copy of `nvngx_latewarp.dll` in
+`Data/SKSE/Plugins/TheosRenderPipeline/Reflex2/` before starting Skyrim.
+Neither edition includes this DLL or searches other games for it.
 
 ## ANR frame generation (experimental)
 

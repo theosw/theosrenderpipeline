@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.21)
 
 project(
 	TheosRenderPipeline
-	VERSION 0.7.9
+	VERSION 0.8.0
 	LANGUAGES C CXX
 )
 
@@ -353,6 +353,14 @@ if(TRP_BUILD_COMPATIBILITY_TESTS)
     target_link_libraries(TRPAnrUnitTests PRIVATE d3d12 dxgi d3dcompiler bcrypt)
     add_test(NAME AnrUnitTests COMMAND TRPAnrUnitTests)
     set_tests_properties(AnrUnitTests PROPERTIES TIMEOUT 30)
+    add_executable(TRPReflex2LatewarpTests tests/Reflex2LatewarpTests.cpp
+        src/FrameGen/Reflex2LatewarpPass.cpp src/FrameGen/Reflex2PresentHook.cpp)
+    target_compile_features(TRPReflex2LatewarpTests PRIVATE cxx_std_23)
+    target_compile_definitions(TRPReflex2LatewarpTests PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN TRP_REFLEX2_NO_NGX TRP_REFLEX2_STANDALONE)
+    target_include_directories(TRPReflex2LatewarpTests PRIVATE src "${TRP_SIMPLEINI_INCLUDE_DIR}" "${TRP_NGX_SDK_DIR}/include" "${TRP_STREAMLINE_INCLUDE_DIR}")
+    target_link_libraries(TRPReflex2LatewarpTests PRIVATE d3d12 dxgi d3dcompiler bcrypt user32 spdlog::spdlog)
+    add_test(NAME Reflex2LatewarpTests COMMAND TRPReflex2LatewarpTests)
+    set_tests_properties(Reflex2LatewarpTests PROPERTIES TIMEOUT 30)
     add_executable(TRPStartupHintsTests tests/StartupHintsTests.cpp)
     target_compile_features(TRPStartupHintsTests PRIVATE cxx_std_23)
     target_include_directories(TRPStartupHintsTests PRIVATE src)

@@ -18,7 +18,8 @@ namespace TheosRenderPipeline
     public:
         explicit PresenterFactory(IDXGIFactory2* factory, IDXGISwapChain* reuse = nullptr) : factory_(factory), native_(reuse), reuse_(reuse != nullptr) {}
         IDXGISwapChain* Native() const { return native_.Get(); }
-        void ReleaseNative() { native_.Reset(); }
+        ID3D12CommandQueue* Queue() const { return queue_.Get(); }
+        void ReleaseNative() { native_.Reset(); queue_.Reset(); }
         static HRESULT NativeFallbackAfterRetirement(IDXGISwapChain* chain, ID3D12CommandQueue* queue)
         {
             if (!chain || !queue) { return E_POINTER; }
@@ -59,7 +60,10 @@ namespace TheosRenderPipeline
         {
             if (reuse_) { if (out) { *out = nullptr; } return DXGI_ERROR_UNSUPPORTED; }
             const auto hr = factory_->CreateSwapChain(d, desc, out);
-            if (SUCCEEDED(hr) && out) { native_ = *out; }
+            if (SUCCEEDED(hr) && out) {
+                native_ = *out;
+                if (d) { d->QueryInterface(IID_PPV_ARGS(&queue_)); }
+            }
             return hr;
         }
         HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd(IUnknown* d, HWND w, const DXGI_SWAP_CHAIN_DESC1* desc,
@@ -92,10 +96,14 @@ namespace TheosRenderPipeline
                 std::vector<UINT> masks(desc->BufferCount, 0);
                 std::vector<IUnknown*> queues(desc->BufferCount, queue.Get());
                 hr = indexed->ResizeBuffers1(desc->BufferCount, desc->Width, desc->Height, desc->Format, desc->Flags, masks.data(), queues.data());
+                if (SUCCEEDED(hr)) { queue_ = queue; }
                 return FAILED(hr) ? hr : native_->QueryInterface(IID_PPV_ARGS(out));
             }
             const auto hr = factory_->CreateSwapChainForHwnd(d,w,desc,full,restrict,out);
-            if (SUCCEEDED(hr) && out) { native_ = *out; }
+            if (SUCCEEDED(hr) && out) {
+                native_ = *out;
+                if (d) { d->QueryInterface(IID_PPV_ARGS(&queue_)); }
+            }
             return hr;
         }
         HRESULT STDMETHODCALLTYPE CreateSwapChainForCoreWindow(IUnknown* d, IUnknown* w, const DXGI_SWAP_CHAIN_DESC1* desc,
@@ -113,6 +121,7 @@ namespace TheosRenderPipeline
         std::atomic<ULONG> refs_{1};
         Microsoft::WRL::ComPtr<IDXGIFactory2> factory_;
         Microsoft::WRL::ComPtr<IDXGISwapChain> native_;
+        Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
         bool reuse_{};
     };
 }

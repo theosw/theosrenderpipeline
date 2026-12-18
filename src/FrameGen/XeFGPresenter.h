@@ -52,6 +52,7 @@ namespace TheosRenderPipeline
             IDXGISwapChain* existingNative = nullptr, bool vsyncCadence = false);
         HRESULT BeginFrame();
         IDXGISwapChain* NativeSwapChain() const { return factoryCapture_ ? factoryCapture_->Native() : nullptr; }
+        ID3D12CommandQueue* NativeQueue() const { return factoryCapture_ ? factoryCapture_->Queue() : nullptr; }
         bool HasContext() const { return fg_ != nullptr; }
         bool HasLatencyContext() const { return ll_ != nullptr; }
         // frameTime sends the measured interval between application frames as

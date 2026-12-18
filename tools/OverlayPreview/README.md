@@ -14,6 +14,7 @@ It is built with the compatibility tests (the public presets enable them):
 cmake --build out/build/base --config Release --target TRPOverlayPreview
 out/build/base/Release/TRPOverlayPreview.exe --list
 out/build/base/Release/TRPOverlayPreview.exe --scenario healthy,presets --tab neural --size 1920x1080,2560x1440
+out/build/base/Release/TRPOverlayPreview.exe --scenario healthy,frame-warp-trp,reflex2,reflex2-lab --tab generation --warp
 ```
 
 Images go to `out/overlay-preview/<scenario>-<tab>-<width>x<height>.png`,

@@ -73,8 +73,22 @@ static void SuspendForKeyPicker()
     Require(FocusLost() == 1, "real focus loss is still reported while suspended");
     ImGui::DestroyContext();
 }
+static void DynamicTarget()
+{
+    DynamicTargetEdit edit;
+    Require(!edit.Draw(1, true, false, 144), "saved Dynamic does not steal focus on the first frame");
+    Require(edit.Draw(2, true, true, 144) && edit.number == 144, "second click opens the saved target");
+    edit.number = 165;
+    Require(edit.Draw(3, true, false, 144) && edit.number == 165, "draft persists across draws");
+    Require(!edit.Draw(5, true, false, 144), "leaving the tab abandons the edit");
+    Require(edit.Draw(6, true, true, 0) && !edit.Draw(7, false, false, 0), "switching multiplier cancels editing");
+    Require(edit.Draw(8, true, true, 144), "can reopen");
+    edit.Cancel();
+    Require(!edit.Draw(9, true, false, 144), "hidden menu can reopen without an intervening ImGui frame");
+}
 int main()
 {
+    DynamicTarget();
     SuspendForKeyPicker();
     Require(Type({0x32}, true) == std::vector<unsigned>{0xE9}, "the unshifted number row types the layout's character");
     Require(Type({0x10, 0x32}, true) == std::vector<unsigned>{'2'}, "Shift and the number row types the layout's digit once");

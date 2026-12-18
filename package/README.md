@@ -1,4 +1,9 @@
-# Theo's Render Pipeline — Universal, 0.7.9
+# Theo's Render Pipeline — Universal, 0.8.0
+
+Version 0.8.0 adds experimental Frame Warp. It works with frame generation
+on or off and starts disabled. In **Frame generation > Reflex 2**, choose
+**TRP** for the built-in shader or **NVIDIA** if you have a compatible runtime.
+Neither edition includes `nvngx_latewarp.dll`.
 
 Version 0.7.9 fixes invisible third-party D3D11/ImGui overlays (such as
 Resonance Hub v2.1.1) that obtain their device via `IDXGISwapChain::GetDevice()`
@@ -212,7 +217,7 @@ GTX 10 DLSS-G provider, its compatibility pack and NVIDIA-LICENSES.txt.
 For the other NVIDIA runtimes, download the SR/FG files below and the NR
 runtime if you want NR.
 Alternatively, install Standard first and Universal after it in MO2; Standard
-0.7.9 supplies the complete NVIDIA and Intel runtime bundles, including the
+0.8.0 supplies the complete NVIDIA and Intel runtime bundles, including the
 original NR 310.9.16 and the retained older NR runtime. Universal adds the
 compatibility pack and legacy INT8 alternative. In that setup,
 skip the runtime downloads below.
@@ -484,7 +489,7 @@ an RTX 4080 SUPER: ordinary 6.8.0.2158 and full add-on 6.8.0.2155, with
 early NR and x4. Sky Reflection Fix's ReShade registration was excluded;
 Rumble passed a separate initial test. Combined third-party add-ons,
 Standard gameplay and CS with ReShade remain unverified. These were earlier
-development builds; the exact 0.7.9 package has not been tested with ReShade.
+development builds; the exact 0.8.0 package has not been tested with ReShade.
 
 MartysMods ReGrade+ (ReShade 6.6 or newer) used to crash the game while TRP
 started ReShade: it prepares itself only in a device event that ReShade does not
@@ -653,6 +658,22 @@ pin"). If HIP/ZLUDA still crashes, disable the integrated GPU in Device Manager
 **Reports.** If something goes wrong, copy
 `TheosRenderPipeline.log` from `Documents\My Games\Skyrim Special Edition\SKSE`
 before starting Skyrim again, and include your GPU and driver version.
+
+## Frame Warp (experimental)
+
+Open **End > Frame generation > Reflex 2**. Frame Warp adjusts the view using
+recent mouse input. It works with frame generation on or off and pauses during dialogue.
+It defaults to **Off**. Choose **TRP** for the built-in shader, then move
+the mouse briefly in gameplay to calibrate. If quick turns reveal the edges
+of the image, lower the lead time or angle under **Limits**. Third-person
+support is opt-in. Use **Save as default** to keep your settings.
+
+**NVIDIA** requires a compatible Reflex 2 runtime you supply. Place
+your authorized copy of `nvngx_latewarp.dll` in
+`Data/SKSE/Plugins/TheosRenderPipeline/Reflex2/` before starting Skyrim.
+Keep other DLLs out of that folder. If prompted, choose **Save as default**
+with **NVIDIA** selected and restart Skyrim.
+Neither edition includes this DLL or searches other games for it.
 
 ## ANR frame generation (experimental)
 

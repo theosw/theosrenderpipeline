@@ -46,7 +46,7 @@ void OverlayUI::DrawZoomButtons()
             layout.uiScale = next;
         ImGui::EndDisabled();
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip(TR("%s by 25%%. Save as default remembers the zoom."), action);
+            ImGui::SetTooltip(TR("%s by 25%%."), action);
     };
     step("-##zoomOut", -1, TR("Zoom out"));
     ImGui::SameLine();
@@ -61,9 +61,9 @@ void OverlayUI::DrawZoomButtons()
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
     {
         if (manual)
-            ImGui::SetTooltip(TR("Click to return to automatic zoom (%.0f%% for this output)."), automatic * 100.0f);
+            ImGui::SetTooltip(TR("Click to restore automatic zoom at %.0f%%."), automatic * 100.0f);
         else
-            ImGui::SetTooltip("%s", TR("Automatic zoom from the output height; 1080p is 100%."));
+            ImGui::SetTooltip("%s", TR("Zoom follows your screen resolution."));
     }
     step("+##zoomIn", 1, TR("Zoom in"));
     ImGui::PopStyleVar();
@@ -145,18 +145,18 @@ void OverlayUI::DrawPipelineSummary(const FrameView& view)
 #if !defined(TRP_NO_NEURAL_RENDERING)
     const auto neuralTooltip = withAlert(view.neuralAlertText,
         TheosRenderPipeline::Localization::TranslateText(view.sourceNeural.status) + "\n" +
-        TR("Click to open Neural Rendering settings."));
+        TR("Open Neural Rendering settings."));
 #endif
     const auto upscaleTooltip = withAlert(view.upscaleAlertText,
-        view.communityShaders ? TR("Upscaling is controlled in the Community Shaders menu.\nClick to open Image status.") :
-        TR("DLSS, XeSS, or FSR reconstruction, or native-resolution DLAA.\nClick to open Image settings."));
+        view.communityShaders ? TR("Open Image status. Change upscaling in Community Shaders.") :
+        TR("Open Image settings to change upscaling or anti-aliasing."));
     const auto generationTooltip = withAlert(view.generationAlertText,
-        TR("Adds generated frames between game-rendered frames.\nClick to open Frame generation settings."));
+        TR("Open Frame generation settings."));
     const bool appOverride = view.upscaleAlert != 0 || view.generationAlert != 0 || view.neuralAlert != 0 || view.sessionDegraded;
     const auto statusColor = view.pipelineHealth != UIHealth::kHealthy ? HealthColor(view.pipelineHealth)
                              : appOverride ? kRust : HealthColor(view.pipelineHealth);
     PipelineDiagram diagram{
-        {{{TR("World"), view.renderDetail, TR("Game-rendered scene.\nClick to open Image settings."),
+        {{{TR("World"), view.renderDetail, TR("Resolution before upscaling. Click for Image settings."),
            SettingsPage::Image},
 #if !defined(TRP_NO_NEURAL_RENDERING)
           {TR("Neural Rendering"), view.neuralDetail, neuralTooltip.c_str(), SettingsPage::NeuralRendering,
@@ -167,7 +167,7 @@ void OverlayUI::DrawPipelineSummary(const FrameView& view)
            SettingsPage::FrameGeneration, !view.frameGenerationRuntimeActive && view.generationAlert == 0,
            view.generationAlert},
           {TR("Output"), view.nativeDetail,
-           TR("Final output resolution.\nClick to open Image settings."), SettingsPage::Image}}},
+           TR("Final resolution. Click for Image settings."), SettingsPage::Image}}},
         view.nativeDetail,
         view.nativeUIHealth == UIHealth::kHealthy,
         view.pipelineLabel,
@@ -219,13 +219,21 @@ void OverlayUI::DrawSettingsActions(const FrameView& view)
         ImGui::BeginDisabled(stagedChanges == 0 && !capturingHotkey);
         if (ImGui::Button(TR("Discard"), ImVec2(Px(110.0f), 0.0f)))
         {
+            const auto preview = settingsDraft.sourceDLSSG.reflex2;
             CaptureSettingsDraft();
+            // Frame Warp previews edits immediately, so restore the renderer as well as the controls.
+            if (preview != settingsDraft.sourceDLSSG.reflex2)
+            {
+                reflex2TestYaw_ = reflex2TestPitch_ = 0.0f;
+                reflex2DebugView_ = false;
+                ConfigureReflex2Live(settingsDraft.sourceDLSSG.reflex2);
+            }
             actionMessage = TR("Unapplied edits discarded.");
             actionMessageIsError = false;
         }
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         {
-            ImGui::SetTooltip("%s", TR("Discard edits you have not applied. Applied settings and saved defaults stay as they are."));
+            ImGui::SetTooltip("%s", TR("Undo changes you haven't applied."));
         }
         ImGui::EndDisabled();
         ImGui::SameLine();
@@ -236,8 +244,7 @@ void OverlayUI::DrawSettingsActions(const FrameView& view)
         }
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         {
-            ImGui::SetTooltip("%s", TR("Apply live settings for this session. Saved defaults stay unchanged.\nMode and render "
-                              "scale changes require Save and restart."));
+            ImGui::SetTooltip("%s", TR("Apply changes for this session only."));
         }
         ImGui::EndDisabled();
         ImGui::SameLine();
@@ -254,8 +261,7 @@ void OverlayUI::DrawSettingsActions(const FrameView& view)
         ImGui::PopStyleColor(4);
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         {
-            ImGui::SetTooltip("%s", TR("Apply live settings and save your choices, zoom, window layout and divider for future launches.\n"
-                              "Mode and render scale changes take effect after restarting."));
+            ImGui::SetTooltip("%s", TR("Apply and save your settings, zoom and menu layout."));
         }
         ImGui::EndTable();
     }
@@ -304,16 +310,13 @@ void OverlayUI::DrawLanguageControl(float a_right, float a_top)
     const float mark = error.empty() ? 0.0f : ImGui::CalcTextSize("!").x + style.ItemInnerSpacing.x;
     ImGui::SetCursorScreenPos(ImVec2(a_right - width - mark, a_top));
 
-    std::string tooltip = TR("Menu language. Applies at once; Save as default keeps it.");
+    std::string tooltip = TR("Choose the menu language.");
     if (!error.empty()) {
-        tooltip = TRF("{} could not be loaded, so {} is kept.", languageDraft, active) + "\n" + error + "\n" +
-                  TR("Details are in TheosRenderPipeline.log.");
-    } else if (const auto table = Active()) {
-        tooltip += "\n" + TRF("{} ({}) - {} labels. Labels it does not cover show in English.",
-                              table->Description().name, table->Description().code, table->Count());
+        tooltip = TRF("Couldn't load {}. Using {}.", languageDraft, active) + "\n" + error;
+    } else if (Active()) {
+        tooltip = TR("Missing translations appear in English.");
     } else if (catalog.empty()) {
-        tooltip += "\n" + std::string(TR("No other languages are installed. Language files go in "
-                                         "Data/SKSE/Plugins/TheosRenderPipeline/Lang."));
+        tooltip = TR("Add language files to Data/SKSE/Plugins/TheosRenderPipeline/Lang.");
     }
 
     // Greyed, not hidden, while English is all there is: it still says where languages go.

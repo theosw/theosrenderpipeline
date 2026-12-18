@@ -2,13 +2,12 @@
 
 Rendering integration for Skyrim: NVIDIA DLSS/DLAA and frame generation,
 experimental Intel XeSS upscaling and XeFG frame generation, optional Neural
-Rendering (NR), and native-resolution menus and HUD. Current version:
-**0.7.9**, fixing invisible third-party D3D11/ImGui overlays that query
-`IDXGISwapChain::GetDevice()` under ENB (such as Resonance Hub v2.1.1) by
-routing `IID_ID3D11Device` to the registered game-facing device whose immediate
-context carries TRP's native UI hooks, on top of 0.7.8's `WorldAttachedUI`
-floating quest marker reprojection and alt-tab/focus-loss/occlusion frame
-generation suspension.
+Rendering (NR), and native-resolution menus and HUD.
+
+**0.8.0** adds Frame Warp, an experimental way to reduce mouse lag with or
+without frame generation. Open **Frame generation > Reflex 2** to try the
+built-in TRP shader or NVIDIA Reflex 2. Frame Warp is off by default.
+
 See [CHANGELOG.md](CHANGELOG.md) for release changes.
 
 Universal adds experimental Neural Rendering on GTX 10 (Pascal, sm_61), using
@@ -27,6 +26,7 @@ x4 in 8-bit SDR. Select it under **Frame generation > Provider**, then **Apply**
 - DLSS Super Resolution, DLAA, model presets and sharpening.
 - Experimental AMD FSR 3.1 temporal upscaling through TRP's native UI path. See [FSR](#fsr-31-experimental).
 - Frame generation and multi-frame generation (MFG).
+- [Experimental Frame Warp](#frame-warp-experimental) with built-in TRP and optional NVIDIA Reflex 2 modes.
 - Experimental Intel XeSS upscaling and XeFG frame generation, including on AMD
   GPUs. See [XeSS and XeFG](#xess-and-xefg-experimental).
 - NR before or after DLSS/DLAA, one to five independently configured passes,
@@ -233,6 +233,30 @@ Evidence is one volunteer RX 7900 XT run at 2560x1440 with XeSS and XeFG x2
 (88 rendered, 176 output FPS) on an earlier development build. x3-x6 have run
 in game only on one RTX 4080 SUPER. Intel Arc GPUs and physical frame cadence
 are untested.
+
+## Frame Warp (experimental)
+
+Open **End > Frame generation > Reflex 2**. Frame Warp adjusts the displayed
+view using the latest mouse input. It works with frame generation on or off,
+pauses during dialogue and has its own setting separate from Reflex low latency.
+
+- **Off** is the default in Standard and Universal.
+- **TRP** uses the built-in D3D12 shader. No extra runtime is needed.
+- **NVIDIA** uses a compatible Reflex 2 runtime you supply. Neither
+  edition includes `nvngx_latewarp.dll`. Place your authorized copy in
+  `Data/SKSE/Plugins/TheosRenderPipeline/Reflex2/` before starting Skyrim.
+  Keep other DLLs out of that folder. You can also set `[Reflex2] RuntimePath`
+  in the INI. TRP does not search other games. If prompted, select **NVIDIA**,
+  choose **Save as default** and restart Skyrim.
+
+Move the mouse briefly in gameplay to calibrate. Start with the defaults.
+If fast turns reveal screen edges, reduce **Lead** or **Max** under **Limits**.
+The angle cap is saved separately for frame generation on and off.
+**Weapon mask** keeps nearby arms and weapons steady. **3rd person** is opt-in
+and has its own lead limit. Check for artifacts around the character and at
+screen edges. Use **Apply** for this session or **Save as default** to keep
+your settings. Hardware coverage and in-game performance of the TRP mode
+still need testing.
 
 ## ANR frame generation (experimental, bring your own runtime)
 

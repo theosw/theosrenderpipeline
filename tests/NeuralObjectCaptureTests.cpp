@@ -54,6 +54,12 @@ float4 ps():SV_Target {return float4(0.25,0.5,0.75,1);})";
         const auto pixels=Read(device.Get(),context.Get(),mask,1);
         for(unsigned i=0;i<256;++i){Require(PackedObjectGroup(pixels[i])==static_cast<ObjectGroup>(group)&&PackedObjectDepth(pixels[i])==0.25f,
             "every pixel packs the exact group and depth");}
+        // A warp-only attachment may cover the very same pixels as an NR draw.
+        ObjectCapture warp;
+        Check(warp.Record(context.Get(),ObjectGroup::Player,frame,{16,16},depth.Get(),nullptr,
+            [&]{context->Draw(3,0);},true,true),"record overlapping warp attachment");
+        Require(warp.Current(frame) && warp.Current(frame)!=mask,"independent warp capture");
+        Require(Read(device.Get(),context.Get(),mask,1)==pixels,"NR guide unchanged by Frame Warp");
         Require(!capture.Current(frame+1),"stale capture rejected");
         ComPtr<ID3D11PixelShader> restored;context->PSGetShader(&restored,nullptr,nullptr);Require(restored.Get()==ps.Get(),"pixel shader restored");
         ComPtr<ID3D11RenderTargetView> restoredTarget;ComPtr<ID3D11DepthStencilView> restoredDepth;

@@ -2,6 +2,7 @@
 
 #include "RenderPipeline.h"
 #include "FrameTrace.h"
+#include "FrameGen/Reflex2PresentHook.h"
 #include "MenuRenderState.h"
 #include "../compatibility/ImGuiCompat/ModexMenuScope.h"
 
@@ -48,6 +49,10 @@ RE::BSEventNotifyControl MenuOpenCloseEventHandler::ProcessEvent(const RE::MenuO
 	static TheosRenderPipeline::MenuRenderState menuState;
 	if (a_event->opening && a_event->menuName == "ModexGUIMenu") {
 		TheosRenderPipeline::ModexMenuScope::OnMenuOpened();
+	}
+	if (a_event->opening && a_event->menuName == RE::DialogueMenu::MENU_NAME) {
+		// Stop late camera updates immediately, without pausing frame generation.
+		TheosRenderPipeline::Reflex2::PostFgPresentHook::Get().PauseForDialogue();
 	}
 	bool transitionEvent = true;
 	auto boundary = MenuRenderBoundary::Main;

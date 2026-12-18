@@ -249,6 +249,9 @@ The following copyright notices use the MIT permission and warranty text below:
 - DirectXMath: Copyright (c) Microsoft Corporation
 - DirectXTK: Copyright (c) Microsoft Corporation
 - RenoDX: Copyright (c) 2025 Carlos Lopez Jr.
+- [reflex2-warp-lab](https://github.com/chasmlol/reflex2-warp-lab) and
+  [reflex2-framewarp-reshade](https://github.com/chasmlol/reflex2-framewarp-reshade),
+  references for the optional NVIDIA Latewarp integration: Copyright (c) 2026 chasmlol
 - AMD FidelityFX SDK 1.1.4 headers and FSR runtime: Copyright (C) 2024 Advanced Micro Devices, Inc.
 - AMD FidelityFX RCAS source used through RCAS for ReShade: Copyright (C) 2023 Advanced Micro Devices, Inc.
 - Streamline 2.11.1 public headers: Copyright (c) 2022-2023 NVIDIA CORPORATION. All rights reserved.
@@ -281,6 +284,8 @@ separate restrictive grant.
 
 The Streamline notices above cover its public MIT-licensed material, including
 the headers used here. Vendor binaries retain their separate terms.
+The Frame Warp reference projects' MIT notices cover their code. TRP does
+not distribute NVIDIA's `nvngx_latewarp.dll`.
 
 ### fmt
 

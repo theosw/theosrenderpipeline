@@ -61,6 +61,9 @@ private:
     int CountStagedChanges() const;
     void ApplySettingsDraft(bool a_saveAsDefault);
     void RequestFrameGeneration(bool enabled);
+    void ConfigureReflex2Live(const TheosRenderPipeline::Reflex2::Settings& settings);
+    void ResetReflex2Calibration();
+    void RefreshReflex2Probe();
     void SetNeuralCompare(TheosRenderPipeline::NeuralRendering::CompareSettings compare);
     void PausePresets(bool paused);
     void RefreshWeatherList();
@@ -124,6 +127,9 @@ private:
 	bool initialized{ false };
 	bool visible{ false };
 	bool showDeveloperControls{ false };
+	float reflex2TestYaw_{ 0.0f };
+	float reflex2TestPitch_{ 0.0f };
+	bool reflex2DebugView_{ false };
     // Presets tab: 0 selects Base; preset IDs are nonzero.
     std::uint32_t presetSelected{}, presetShown{};
     int presetTime{3}, presetWeatherGroup{};
@@ -157,6 +163,7 @@ private:
 	bool lookingWasEnabled{ true };
 	bool textInputCaptured{ false };
 	TheosRenderPipeline::Overlay::NumericInput numericInput;
+	TheosRenderPipeline::Overlay::DynamicTargetEdit dynamicTargetEdit_;
 	TheosRenderPipeline::Overlay::WindowHotkeys hotkeys;
 	std::atomic_int pendingWheel{0};
 

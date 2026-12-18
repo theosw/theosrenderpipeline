@@ -41,6 +41,7 @@
 #include "PipelineCache.h"
 #include "XeFGSettleGate.h"
 #include "AnrHost.h"
+#include "Reflex2LatewarpPass.h"
 #if defined(ARP_DEVELOPER_DIAGNOSTICS)
 #include "FrameGen/SourceOutputCapture.h"
 #endif
@@ -151,7 +152,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		std::uint32_t FrameIndex() const { return startupTransport_ ? transportFrame_ : NativePascalPresenter() ? nativePascalFrame_ : nativePresenterFallback_ || UsesANR() || presenterReplacement_.Pending() ? replacementFrame_ : provider_ == FrameGenerationProvider::XeFG ? xefg_.Snapshot().frameId : nvidiaNeedsPresent_ ? xefg_.Snapshot().frameId + 1 : session_.Snapshot().frameIndex; }
 		bool ApplyProviderSwitch(SwapChain& wrapper);
 		bool PresenterRecoveryPending() const { return presenterReplacement_.Pending(); }
-		// A live switch to NVIDIA would be refused: NR initialized NGX before
+		// A live switch to NVIDIA would be refused: NR or Frame Warp initialized NGX before
 		// Streamline in this session. Saving NVIDIA and restarting resolves it.
 		bool NvidiaSwitchBlocked() const;
 		bool NvidiaServicesReady() const { return Ready() && nvidiaInitialized_ && !startupTransport_; }
@@ -270,6 +271,11 @@ namespace TheosRenderPipeline::SourceDLSSG
 		}
 		HDROutput::Settings HDROutputConfiguration() const { std::scoped_lock lock(hdrMutex_); return hdrSettings_; }
 		HDROutputState HDRState() const { std::scoped_lock lock(hdrMutex_); return hdrState_; }
+		void ConfigureReflex2(const Reflex2::Settings& a_settings);
+		Reflex2::Settings Reflex2Configuration() const;
+		Reflex2::Telemetry Reflex2State();
+		void ResetReflex2Calibration();
+		void RefreshReflex2Probe();
 		// Native swapchain format for a game-facing format. Renderer-owned HDR
 		// keeps 8-bit producers unchanged and presents RGB10A2 underneath.
 		DXGI_FORMAT NativeFormat(DXGI_FORMAT a_gameFormat) const
@@ -553,8 +559,9 @@ namespace TheosRenderPipeline::SourceDLSSG
 		// Same-provider XeFG rebuilds keep the actual HWND owner, independent of
 		// the retired Intel proxy. Also supplies a native fallback on SDK refusal.
 		Microsoft::WRL::ComPtr<IDXGISwapChain> replacementNative_;
-		SharedTexture motion_, depth_, ui_, hudless_, earlyNeuralColor_, objectMask_, worldUI_;
+		SharedTexture motion_, depth_, ui_, hudless_, earlyNeuralColor_, objectMask_, warpObjectMask_, worldUI_;
         bool objectMaskCurrent_{};
+        bool warpObjectMaskRefused_{};
         bool objectMaskRefused_{}; // Its shared texture could not be created; normal NR for the session.
         bool CopyObjectMask(FrameExtent extent);
 #if !defined(TRP_NO_NEURAL_RENDERING)
@@ -581,6 +588,63 @@ namespace TheosRenderPipeline::SourceDLSSG
 #endif
 		std::unique_ptr<HDRPass> hdrPass_;
 		std::unique_ptr<WorldUIComposePass> worldUIComposePass_;
+		struct Reflex2MatrixUpdate
+		{
+			bool active{};
+			std::size_t slot{};
+			Reflex2::Settings settings{};
+			DirectX::XMFLOAT4X4 renderedWorldToView{};
+			DirectX::XMFLOAT4X4 renderedViewToClip{};
+		};
+		void RecordReflex2Warp(ID3D12GraphicsCommandList* list, ID3D12Resource* destination,
+			bool prepared, bool generationAllowed, bool transitionBlocked, bool windowFocused,
+			bool rendererHDR, bool hdrLayersComposed, Reflex2MatrixUpdate& outMatrixUpdate,
+			int& outPostFgSnapshotSlot);
+		void RefreshReflex2MatrixBeforeSubmit(const Reflex2MatrixUpdate& update);
+		// Borrowed from the presenter until ReleasePresenter. Keep the actual
+		// presenting queue for live enablement without owning the swapchain.
+		IDXGISwapChain* reflex2Chain_{};
+		Microsoft::WRL::ComPtr<ID3D12CommandQueue> reflex2Queue_;
+		mutable std::mutex reflex2Mutex_;
+		Reflex2::Settings reflex2Settings_{};
+		Reflex2::StreamlineDiscovery reflex2Discovery_{};
+		Reflex2::RuntimeProbeResult reflex2Probe_{};
+		bool reflex2ProbeDone_{};
+		Reflex2::Telemetry reflex2Telemetry_{};
+		std::unique_ptr<Reflex2::LatewarpPass> reflex2Pass_;
+		Reflex2::SensitivityCalibrator reflex2Calibrator_{};
+		sl::Constants reflex2PrevCamera_{};
+		bool reflex2PrevCameraValid_{};
+		sl::Constants reflex2FramePrevCamera_{};
+		bool reflex2FramePrevCameraValid_{};
+		Reflex2::OrbitArm reflex2PrevOrbitArm_{};
+		Reflex2::OrbitArm reflex2FramePrevOrbitArm_{};
+		Reflex2::OrbitArm reflex2FrameCurOrbitArm_{};
+		struct Reflex2PollEntry
+		{
+			std::int64_t x{};
+			std::int64_t y{};
+			std::int64_t qpc{};
+			bool valid{};
+		};
+		std::array<Reflex2PollEntry, 4> reflex2PollHist_{};
+		bool reflex2PrevFirstPerson_{ true };
+		bool reflex2PrevFirstPersonValid_{ false };
+		std::int64_t reflex2PrevPolledX_{}, reflex2PrevPolledY_{};
+		std::int64_t reflex2PrevPolledQpc_{};
+		std::int64_t reflex2FramePrevPolledX_{}, reflex2FramePrevPolledY_{};
+		std::int64_t reflex2FramePrevPolledQpcX_{}, reflex2FramePrevPolledQpcY_{};
+		bool reflex2FramePrevPolledValidX_{}, reflex2FramePrevPolledValidY_{};
+		std::int64_t reflex2FramePolledX_{}, reflex2FramePolledY_{};
+		std::int64_t reflex2FramePolledQpcX_{}, reflex2FramePolledQpcY_{};
+		std::int64_t reflex2FrameCaptureQpc_{};
+		std::uint64_t reflex2PrevGamePolls_{};
+		bool reflex2FramePrepared_{};
+		bool reflex2HudlessCurrent_{};
+		bool reflex2ObjectsCurrent_{};
+		bool reflex2LoggedActive_{};
+		std::string reflex2LastLoggedStatus_;
+		std::uint64_t reflex2LogCounter_{};
 		// Renderer-owned HDR output (render thread except the guarded settings/state).
 		mutable std::mutex hdrMutex_;
 		HDROutput::Settings hdrSettings_;

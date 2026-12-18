@@ -82,21 +82,19 @@ void OverlayUI::DrawLabXeFGControls()
     // Session-only diagnostics: separate generated-frame artifacts from upscaler ones.
     bool onlyGenerated = sourceBackend.XeFGOnlyGenerated(), tagGenerated = sourceBackend.XeFGTagGenerated();
     bool changed = ImGui::Checkbox(TR("Show only generated frames (Lab)"), &onlyGenerated);
+    DrawSettingsHelp(TR("Check generated frames for artifacts. Resets on restart."));
     changed |= ImGui::Checkbox(TR("Tag generated frames (Lab)"), &tagGenerated);
     if (changed)
         sourceBackend.ConfigureXeFGDebugView(onlyGenerated, tagGenerated);
-    DrawSettingsHelp(TR("Intel debug views, not saved. Only generated frames hides every real frame; "
-                     "tagging marks generated frames with corner boxes."));
+    DrawSettingsHelp(TR("Marks generated frames with corner boxes. Resets on restart."));
     bool steady = sourceBackend.SteadyWithXeFG();
     if (ImGui::Checkbox(TR("Allow Steady with XeFG (Lab)"), &steady))
         sourceBackend.ConfigureSteadyWithXeFG(steady);
-    DrawSettingsHelp(TR("Not saved. XeFG paces its own frames, so Steady can make them microstutter."));
+    DrawSettingsHelp(TR("Steady can cause stutter with XeFG. Resets on restart."));
     bool gpuInputWait = sourceBackend.XeFGGpuInputWait();
     if (ImGui::Checkbox(TR("Input reuse: GPU fence wait (Lab)"), &gpuInputWait))
         sourceBackend.ConfigureXeFGGpuInputWait(gpuInputWait);
-    DrawSettingsHelp(TR("A/B for the post-Present wait, not saved. Off drains every host lane on the CPU; "
-                     "on queues a GPU wait for Intel's input copies. The log reports both waits every 600 frames. "
-                     "With heavy NR, on can make rendered frames alternate long and short."));
+    DrawSettingsHelp(TR("GPU waits can cause stutter under heavy NR load. Session only."));
 }
 
 void OverlayUI::DrawLabGenerationControls(const FrameView& view)
@@ -108,41 +106,34 @@ void OverlayUI::DrawLabGenerationControls(const FrameView& view)
     if (ImGui::Checkbox(TR("Even NR pacing (plain XeFG x2, Lab)"), &beat))
         sourceBackend.ConfigureXeFGModelBeat(beat);
     ImGui::EndDisabled();
-    if (beatReason) DrawSettingsHelp(TR(beatReason));
-    DrawSettingsHelp(TR("Off by default, not saved. Learns 16 model/skip pairs, then holds each frame after its GPU work is queued. "
-        "Only holds when a persistent timing difference follows the model phase. "
-        "Adds delay to fast frames; screen pacing and FPS need testing. "
-        "Turn off and on to learn a new scene. Frame limit must be Off."));
+    DrawSettingsHelp(beatReason ? TR(beatReason)
+        : TR("Delays faster NR frames for steadier pacing. Session only."));
     if (view.provider != TheosRenderPipeline::FrameGenerationProvider::XeFG)
     {
         // Session-only diagnostic: an artifact only in generated frames comes from generation.
         bool onlyGenerated = sourceBackend.XeFGOnlyGenerated();
         if (ImGui::Checkbox(TR("Show only generated frames (Lab)"), &onlyGenerated))
             sourceBackend.ConfigureXeFGDebugView(onlyGenerated, sourceBackend.XeFGTagGenerated());
-        DrawSettingsHelp(TR("NVIDIA debug view, not saved. Hides every rendered frame, so an artifact still visible here "
-                         "comes from frame generation; one that disappears comes from rendering, the upscaler or NR."));
+        DrawSettingsHelp(TR("Check generated frames for artifacts. Resets on restart."));
         bool overlap = sourceBackend.NvidiaOverlapNextFrame();
         if (ImGui::Checkbox(TR("Overlap the next frame with generation (Lab)"), &overlap))
             sourceBackend.ConfigureNvidiaOverlapNextFrame(overlap);
-        DrawSettingsHelp(TR("A/B, not saved. Off: the game's next frame waits on the GPU until frame generation has read this "
-                         "frame's inputs. On: it waits only where TRP first writes them, so the world can render meanwhile. "
-                         "Compare FPS and the frame generation time."));
+        DrawSettingsHelp(TR("Skyrim can start the next frame sooner. Session only."));
         if (view.provider == TheosRenderPipeline::FrameGenerationProvider::ANR)
         {
             const char* reuseModes[] = { TR("Auto"), TR("GPU fence wait"), TR("CPU drain") };
             int reuseMode = static_cast<int>(sourceBackend.AnrInputReuseOverride());
             if (ImGui::Combo(TR("ANR input reuse (Lab)"), &reuseMode, reuseModes, static_cast<int>(std::size(reuseModes))))
                 sourceBackend.ConfigureAnrInputReuseOverride(static_cast<TheosRenderPipeline::ANR::InputReuseOverride>(reuseMode));
-            DrawSettingsHelp(TR("A/B for the post-Present wait on ANR, not saved. Auto uses GPU fence wait "
-                "(one frame in flight) at x2-x3 and whenever Neural Rendering is active, and CPU drain at x4-x6 without NR."));
+            DrawSettingsHelp(TR("Auto uses GPU waits at x2, x3 or with NR. Session only."));
         }
     }
     {
         // Bottled Shaders' Camera FX lens overlay under TRP's frame generation.
         using TheosRenderPipeline::CommunityLensMode;
         namespace Lens = TheosRenderPipeline::BottledLens;
-        const char* lensReason = !view.communityShaders ? TR("Community Shaders is not the renderer here.")
-            : Lens::Installed() != Lens::State::Installed ? TR("This Community Shaders build has no Camera FX lens function TRP recognises.")
+        const char* lensReason = !view.communityShaders ? TR("Requires Community Shaders.")
+            : Lens::Installed() != Lens::State::Installed ? TR("TRP couldn't find Camera FX in this build of Community Shaders.")
             : nullptr;
         const char* lensModes[] = {TR("On the scene"), TR("With the HUD")};
         int lensMode = static_cast<int>(settingsDraft.sourceDLSSG.communityLens);
@@ -150,11 +141,8 @@ void OverlayUI::DrawLabGenerationControls(const FrameView& view)
         if (ImGui::Combo(TR("Bottled lens effects (Lab)"), &lensMode, lensModes, static_cast<int>(std::size(lensModes))))
             settingsDraft.sourceDLSSG.communityLens = static_cast<CommunityLensMode>(lensMode);
         ImGui::EndDisabled();
-        if (lensReason) DrawSettingsHelp(lensReason);
-        DrawSettingsHelp(TR("Where Camera FX's rain, frost and blood on the lens are drawn while TRP generates frames. On the scene: "
-            "they are part of the picture generation moves with the world. With the HUD: TRP has Bottled draw them into a layer "
-            "under the HUD, as it does for its own frame generation, so generation sees them the way it sees the HUD. "
-            "Not yet tested in game. Apply to compare; Save as default keeps it."));
+        DrawSettingsHelp(lensReason ? lensReason
+            : TR("Draw rain, frost and blood with the scene or on a separate layer under the HUD."));
         if (!lensReason)
             ImGui::TextWrapped(TR("Last lens draw: %s"), TR(NvidiaHost::GetSingleton()->CommunityFrame().LensRoute()));
     }
@@ -167,7 +155,9 @@ void OverlayUI::DrawLabGenerationControls(const FrameView& view)
             : !view.dedicatedUITexture || !host->WorldUIAvailable()
             ? TR("Dedicated native UI composition (HUD Recompose) is required.")
             : nullptr;
-        if (ImGui::TreeNode(TR("World icons diagnostics (Lab)")))
+        const bool open = ImGui::TreeNode(TR("World icons diagnostics (Lab)"));
+        DrawSettingsHelp(TR("Test individual icon types until you restart Skyrim."));
+        if (open)
         {
             if (worldUIReason)
             {
@@ -234,22 +224,17 @@ void OverlayUI::DrawLabGenerationControls(const FrameView& view)
             }
             ImGui::TreePop();
         }
-        DrawSettingsHelp(TR("Session-only per-source and isolation diagnostics for the saved World icons setting."));
     }
     auto& repair = TheosRenderPipeline::FGMotionRepair::Get();
     bool repairMotion = repair.Enabled();
     if (ImGui::Checkbox(TR("Repair missing motion (Lab)"), &repairMotion))
         repair.Enable(repairMotion);
-    DrawSettingsHelp(TR("On by default; turning it off lasts until the game restarts. Underwater, Skyrim writes no real motion, "
-                     "and generated frames show an offset copy. When nearly the whole frame disagrees with the camera, "
-                     "NR and generation get the camera's motion instead."));
+    DrawSettingsHelp(TR("Uses camera motion to reduce ghosting when Skyrim omits motion data underwater."));
     auto& inputs = TheosRenderPipeline::FGInputDebugView::Get();
     bool showInputs = inputs.Enabled();
     if (ImGui::Checkbox(TR("Show frame generation inputs (Lab)"), &showInputs))
         inputs.Enable(showInputs);
-    DrawSettingsHelp(TR("Not saved. Shows what generation receives, after any repair. Left: motion vectors (grey = none). Middle: depth (dark = near). "
-                     "Right: where the motion vectors disagree with the camera's own motion at that depth "
-                     "(black = agree, red = 8+ pixels off). Static scenery should stay black while the camera moves."));
+    DrawSettingsHelp(TR("Left shows motion, middle shows depth. Red on the right means motion differs from the camera by 8 pixels or more."));
     if (showInputs)
     {
         if (auto* strip = inputs.Strip())

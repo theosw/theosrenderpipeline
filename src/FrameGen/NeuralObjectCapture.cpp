@@ -10,7 +10,7 @@ namespace TheosRenderPipeline::NeuralRendering
     void ObjectCapture::Reset()
     {
         mask_.Reset(); target_.Reset(); shader_.Reset(); constants_.Reset(); blend_.Reset();
-        depths_.clear(); device_.Reset(); frame_ = (std::numeric_limits<std::uint64_t>::max)(); draws_ = 0;
+        depths_.clear(); blendedDepths_.clear(); device_.Reset(); frame_ = (std::numeric_limits<std::uint64_t>::max)(); draws_ = 0;
     }
     HRESULT ObjectCapture::Initialize(ID3D11Device* device, UINT width, UINT height)
     {
@@ -53,7 +53,8 @@ namespace TheosRenderPipeline::NeuralRendering
         return S_OK;
     }
     HRESULT ObjectCapture::Record(ID3D11DeviceContext* context, ObjectGroup group, std::uint64_t frame,
-        FrameExtent active, ID3D11Resource* mainDepth, ID3D11Resource* copiedDepth, const std::function<void()>& draw)
+        FrameExtent active, ID3D11Resource* mainDepth, ID3D11Resource* copiedDepth,
+        const std::function<void()>& draw, bool allowAlphaToCoverage, bool allowBlended)
     {
         if (!context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE ||
             group == ObjectGroup::World || static_cast<unsigned>(group) > 4 || !active.width || !active.height) { lastSkip_ = Skip::Input; return S_FALSE; }
@@ -103,9 +104,19 @@ namespace TheosRenderPipeline::NeuralRendering
         if (!state.DepthEnable) { lastSkip_ = Skip::DepthState; return S_FALSE; }
         ComPtr<ID3D11BlendState> blend; float factors[4]{}; UINT sampleMask{};
         context->OMGetBlendState(&blend, factors, &sampleMask);
+        bool isBlended = false;
         if (blend) {
             D3D11_BLEND_DESC blendDesc{}; blend->GetDesc(&blendDesc);
-            if (blendDesc.AlphaToCoverageEnable || blendDesc.RenderTarget[0].BlendEnable) { lastSkip_ = Skip::Blend; return S_FALSE; }
+            if (!allowAlphaToCoverage && blendDesc.AlphaToCoverageEnable) {
+                lastSkip_ = Skip::Blend; return S_FALSE;
+            }
+            if (blendDesc.RenderTarget[0].BlendEnable) {
+                if (allowBlended && (group == ObjectGroup::FirstPerson || group == ObjectGroup::Player)) {
+                    isBlended = true;
+                } else {
+                    lastSkip_ = Skip::Blend; return S_FALSE;
+                }
+            }
         }
         ComPtr<ID3D11Device> device; context->GetDevice(&device);
         auto hr = Initialize(device.Get(), depthDesc.Width, depthDesc.Height);
@@ -114,10 +125,14 @@ namespace TheosRenderPipeline::NeuralRendering
             const float clear[4]{}; context->ClearRenderTargetView(target_.Get(), clear);
             frame_ = frame; draws_ = 0;
         }
-        auto found = depths_.find(depthState.Get());
-        if (found == depths_.end()) {
-            if (depths_.size() >= 64) { lastSkip_ = Skip::StateCache; return S_FALSE; }
-            state.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO; state.DepthFunc = D3D11_COMPARISON_EQUAL;
+        auto& depthCache = isBlended ? blendedDepths_ : depths_;
+        auto found = depthCache.find(depthState.Get());
+        if (found == depthCache.end()) {
+            if (depthCache.size() >= 64) { lastSkip_ = Skip::StateCache; return S_FALSE; }
+            state.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+            if (!isBlended) {
+                state.DepthFunc = D3D11_COMPARISON_EQUAL;
+            }
             state.StencilWriteMask = 0;
             if (!state.StencilEnable) {
                 state.FrontFace.StencilFunc = state.BackFace.StencilFunc = D3D11_COMPARISON_ALWAYS;
@@ -126,11 +141,16 @@ namespace TheosRenderPipeline::NeuralRendering
             state.BackFace.StencilFailOp = state.BackFace.StencilDepthFailOp = state.BackFace.StencilPassOp = D3D11_STENCIL_OP_KEEP;
             DepthState replacement; replacement.original = depthState;
             if (FAILED(hr = device->CreateDepthStencilState(&state, &replacement.readOnly))) { return hr; }
-            found = depths_.emplace(depthState.Get(), std::move(replacement)).first;
+            found = depthCache.emplace(depthState.Get(), std::move(replacement)).first;
         }
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(hr = context->Map(constants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) { return hr; }
-        const float values[4]{float(static_cast<unsigned>(group)),0,0,0};
+        // Pack alpha-blended 1P/3P hair & attachment draws into unused group slots 5/6 so
+        // Reflex 2 can mask outer hair shells without disturbing NR's opaque 1..4 contract.
+        const unsigned packedGroup = isBlended
+            ? (static_cast<unsigned>(group) + 4u)
+            : static_cast<unsigned>(group);
+        const float values[4]{float(packedGroup),0,0,0};
         std::memcpy(mapped.pData, values, sizeof(values)); context->Unmap(constants_.Get(), 0);
         ComPtr<ID3D11PixelShader> shader; ID3D11ClassInstance* classes[256]{}; UINT count=256;
         context->PSGetShader(&shader, classes, &count);
