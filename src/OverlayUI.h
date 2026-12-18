@@ -75,6 +75,7 @@ private:
     TheosRenderPipeline::Support::Summary CaptureSupportSystem();
     void DrawLabImageDetails(const FrameView& view);
     void DrawLabXeFGControls();
+    void DrawBottledMotionControl(const FrameView& view, const char* source);
     void DrawLabGenerationControls(const FrameView& view);
     void DrawLabGenerationDetails(const FrameView& view);
     void DrawLabMenuDiagnostics();

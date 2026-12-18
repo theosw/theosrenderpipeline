@@ -238,10 +238,11 @@ PreviewScenario Presets()
     return scenario;
 }
 
-PreviewScenario CommunityShaders()
+PreviewScenario CommunityShaders(bool lab = false)
 {
     auto scenario = Healthy();
-    scenario.name = "community-shaders";
+    scenario.name = lab ? "bottled-lab" : "community-shaders";
+    scenario.labMode = lab;
     scenario.summary = "Community Shaders upscaling with TRP NR and DLSS-G x3";
     auto& view = scenario.view;
     view.communityShaders = true;
@@ -249,6 +250,7 @@ PreviewScenario CommunityShaders()
     view.effectiveMultiplier = 3;
     view.outputRate.fps = 171.3f;
     scenario.applied.sourceDLSSG.generation.generatedFrames = 2;
+    scenario.applied.sourceDLSSG.bottledMotionVectors = lab;
     scenario.draft = scenario.applied;
     return scenario;
 }
@@ -974,7 +976,7 @@ PreviewScenario Reflex2Active(bool lab, Reflex2::BackendMode backend = Reflex2::
 
 std::vector<PreviewScenario> PreviewScenarios()
 {
-    return {Healthy(), NROff(), Presets(), CommunityShaders(), HostUnavailable(), Objects(), FivePasses(), Compare(), Exposure(), Steady(), ModelRate(), ModelRateLab(), Intel(), TensorRefused(), NRFriendly(),
+    return {Healthy(), NROff(), Presets(), CommunityShaders(), CommunityShaders(true), HostUnavailable(), Objects(), FivePasses(), Compare(), Exposure(), Steady(), ModelRate(), ModelRateLab(), Intel(), TensorRefused(), NRFriendly(),
         Pascal("pascal-universal", ""),
         Pascal("pascal-standard", NeuralRendering::kPascalEditionReason),
         Pascal("pascal-driver", NeuralRendering::kPascalDriverReason),

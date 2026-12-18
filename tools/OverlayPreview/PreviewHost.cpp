@@ -186,8 +186,9 @@ void OverlayUI::DrawLabXeFGControls()
     LabDetailsUnavailable();
 }
 
-void OverlayUI::DrawLabGenerationControls(const FrameView&)
+void OverlayUI::DrawLabGenerationControls(const FrameView& view)
 {
+    DrawBottledMotionControl(view, TR("Using Bottled"));
     LabDetailsUnavailable();
 }
 

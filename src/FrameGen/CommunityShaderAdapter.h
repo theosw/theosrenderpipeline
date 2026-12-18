@@ -2,6 +2,7 @@
 
 #include "CommunityShaderFrame.h"
 #include "CommunityShaderLens.h"
+#include "RuntimeStateDiagnostics.h"
 #include "SourceDLSSGCamera.h"
 #include "SourceDLSSGNeuralState.h"
 #include <atomic>
@@ -72,6 +73,7 @@ namespace TheosRenderPipeline
         CommunityShaderFrame resources_;
         std::atomic<bool> bottledMotionRequested_{false};
         std::atomic<MotionSource> motionSource_{MotionSource::Idle};
+        SourceDLSSG::StateLogLimiter<MotionSource> motionLog_;
         CommunityShaderLens lens_;
         const char* lensRoute_{"No lens overlay seen yet"};
         unsigned lensRoutesLogged_{};

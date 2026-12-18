@@ -242,9 +242,11 @@ namespace TheosRenderPipeline
             nullptr, hudless, render, output.width, output.height, eligible_, filtered);
         const auto source = !prepared_ || !compare ? MotionSource::Idle :
             filtered ? MotionSource::Bottled : MotionSource::Game;
-        if (source != motionSource_.load()) {
-            motionSource_.store(source);
-            logger::info("[CS Adapter] FG motion test: {} (frame={})",
+        // The Lab indicator follows every frame. Throttle only the diagnostic,
+        // including the case where a missing dispatch alternates with a match.
+        if (source != motionSource_.load()) { motionSource_.store(source); }
+        if (motionLog_.ShouldLogChange(GetTickCount64(), source, 1000)) {
+            logger::info("[CS Adapter] FG motion source: {} (frame={})",
                 source == MotionSource::Bottled ? "Bottled DLSS vectors" :
                 source == MotionSource::Game ? "game vectors, no matching Bottled dispatch" : "inactive",
                 resources_.Frame());
@@ -268,6 +270,7 @@ namespace TheosRenderPipeline
     {
         resources_.ResetAfterRetirement(); lens_.ResetAfterRetirement(); context_.Reset();
         motionSource_.store(MotionSource::Idle);
+        motionLog_ = {};
         history_.Reset(); candidate_.Reset();
         worldBegun_ = upscalingCompleted_ = worldCompleted_ = prepared_ = cameraValid_ = false;
         neuralBoundaryReported_ = extendedScene_ = false;

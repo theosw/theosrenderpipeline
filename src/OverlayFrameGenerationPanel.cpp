@@ -18,6 +18,23 @@ bool NoTensorCores(const OverlayUI::FrameView& view)
 }
 }
 
+void OverlayUI::DrawBottledMotionControl(const FrameView& view, const char* source)
+{
+    auto& useBottled = settingsDraft.sourceDLSSG.bottledMotionVectors;
+    ImGui::BeginDisabled(!view.communityShaders);
+    if (ImGui::Checkbox(TR("Bottled motion vectors (Lab)"), &useBottled))
+        ConfigureBottledMotionLive(useBottled);
+    ImGui::EndDisabled();
+    DrawSettingsHelp(view.communityShaders
+        ? TR("Use Bottled's DLSS motion vectors for frame generation when available.")
+        : TR("Requires Community Shaders."));
+    if (view.communityShaders && useBottled)
+    {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", source);
+    }
+}
+
 void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& view)
 {
     const auto& sourceDLSSGActive = view.sourceDLSSGActive;

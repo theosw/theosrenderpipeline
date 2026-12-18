@@ -128,20 +128,11 @@ void OverlayUI::DrawLabGenerationControls(const FrameView& view)
             DrawSettingsHelp(TR("Auto uses GPU waits at x2, x3 or with NR. Session only."));
         }
     }
-    if (view.communityShaders)
     {
-        auto& useBottled = settingsDraft.sourceDLSSG.bottledMotionVectors;
-        if (ImGui::Checkbox(TR("Bottled motion vectors (Lab)"), &useBottled))
-            ConfigureBottledMotionLive(useBottled);
-        DrawSettingsHelp(TR("Use Bottled's DLSS motion vectors for frame generation when available."));
-        if (useBottled)
-        {
-            using Source = TheosRenderPipeline::CommunityShaderAdapter::MotionSource;
-            const auto source = NvidiaHost::GetSingleton()->CommunityFrame().LastMotionSource();
-            ImGui::SameLine();
-            ImGui::TextDisabled("%s", source == Source::Bottled ? TR("Using Bottled") :
-                source == Source::Game ? TR("Using game vectors") : TR("Waiting for frame generation"));
-        }
+        using Source = TheosRenderPipeline::CommunityShaderAdapter::MotionSource;
+        const auto source = NvidiaHost::GetSingleton()->CommunityFrame().LastMotionSource();
+        DrawBottledMotionControl(view, source == Source::Bottled ? TR("Using Bottled") :
+            source == Source::Game ? TR("Using game vectors") : TR("Waiting for frame generation"));
     }
     {
         // Bottled Shaders' Camera FX lens overlay under TRP's frame generation.
