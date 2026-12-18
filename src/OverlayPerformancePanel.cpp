@@ -48,7 +48,7 @@ void OverlayUI::DrawFrameMeasurements(const FrameView& view, float columnHeight)
         ImGui::TableNextColumn();
         ImGui::TextDisabled("%s", view.outputLabel);
         ImGui::TextUnformatted(view.outputText.c_str());
-        DrawSettingsHelp(TR("Total FPS reported by the game or provider, including generated frames."));
+        DrawSettingsHelp(TR("Reported FPS includes generated frames. Display timing is unmeasured."));
         ImGui::EndTable();
     }
     ImGui::TextDisabled(TR("Frame time: %.2f ms"), view.avgMs);

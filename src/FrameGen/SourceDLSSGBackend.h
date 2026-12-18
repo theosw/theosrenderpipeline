@@ -152,7 +152,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		std::uint32_t FrameIndex() const { return startupTransport_ ? transportFrame_ : NativePascalPresenter() ? nativePascalFrame_ : nativePresenterFallback_ || UsesANR() || presenterReplacement_.Pending() ? replacementFrame_ : provider_ == FrameGenerationProvider::XeFG ? xefg_.Snapshot().frameId : nvidiaNeedsPresent_ ? xefg_.Snapshot().frameId + 1 : session_.Snapshot().frameIndex; }
 		bool ApplyProviderSwitch(SwapChain& wrapper);
 		bool PresenterRecoveryPending() const { return presenterReplacement_.Pending(); }
-		// A live switch to NVIDIA would be refused: NR initialized NGX before
+		// A live switch to NVIDIA would be refused: NR or Frame Warp initialized NGX before
 		// Streamline in this session. Saving NVIDIA and restarting resolves it.
 		bool NvidiaSwitchBlocked() const;
 		bool NvidiaServicesReady() const { return Ready() && nvidiaInitialized_ && !startupTransport_; }
@@ -273,7 +273,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		HDROutputState HDRState() const { std::scoped_lock lock(hdrMutex_); return hdrState_; }
 		void ConfigureReflex2(const Reflex2::Settings& a_settings);
 		Reflex2::Settings Reflex2Configuration() const;
-		Reflex2::Telemetry Reflex2State() const;
+		Reflex2::Telemetry Reflex2State();
 		void ResetReflex2Calibration();
 		void RefreshReflex2Probe();
 		// Native swapchain format for a game-facing format. Renderer-owned HDR
@@ -559,8 +559,9 @@ namespace TheosRenderPipeline::SourceDLSSG
 		// Same-provider XeFG rebuilds keep the actual HWND owner, independent of
 		// the retired Intel proxy. Also supplies a native fallback on SDK refusal.
 		Microsoft::WRL::ComPtr<IDXGISwapChain> replacementNative_;
-		SharedTexture motion_, depth_, ui_, hudless_, earlyNeuralColor_, objectMask_, worldUI_;
+		SharedTexture motion_, depth_, ui_, hudless_, earlyNeuralColor_, objectMask_, warpObjectMask_, worldUI_;
         bool objectMaskCurrent_{};
+        bool warpObjectMaskRefused_{};
         bool objectMaskRefused_{}; // Its shared texture could not be created; normal NR for the session.
         bool CopyObjectMask(FrameExtent extent);
 #if !defined(TRP_NO_NEURAL_RENDERING)
@@ -600,7 +601,10 @@ namespace TheosRenderPipeline::SourceDLSSG
 			bool rendererHDR, bool hdrLayersComposed, Reflex2MatrixUpdate& outMatrixUpdate,
 			int& outPostFgSnapshotSlot);
 		void RefreshReflex2MatrixBeforeSubmit(const Reflex2MatrixUpdate& update);
-		void AttachReflex2PostFgHook(IDXGISwapChain* realChain, ID3D12CommandQueue* realQueue);
+		// Borrowed from the presenter until ReleasePresenter. Keep the actual
+		// presenting queue for live enablement without owning the swapchain.
+		IDXGISwapChain* reflex2Chain_{};
+		Microsoft::WRL::ComPtr<ID3D12CommandQueue> reflex2Queue_;
 		mutable std::mutex reflex2Mutex_;
 		Reflex2::Settings reflex2Settings_{};
 		Reflex2::RuntimeProbeResult reflex2Probe_{};

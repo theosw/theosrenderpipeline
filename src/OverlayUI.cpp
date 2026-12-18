@@ -174,6 +174,7 @@ void OverlayUI::SetVisible(bool a_visible)
 		if (!visible) {
 			hotkeys.CancelCapture();
 			menuKeyError.clear();
+			dynamicTargetEdit_.Cancel();
 			numericInput.Update(io, {}, false);
 			// Hidden overlays do not run another ImGui frame, so a queued focus-loss
 			// event would never clear the active InputInt. Reset it synchronously or
@@ -355,6 +356,7 @@ void OverlayUI::RefreshNeuralRuntimeAvailability()
 
 void OverlayUI::CaptureSettingsDraft()
 {
+    dynamicTargetEdit_.Cancel();
     hotkeys.CancelCapture();
     menuKeyError.clear();
     RefreshNeuralRuntimeAvailability();

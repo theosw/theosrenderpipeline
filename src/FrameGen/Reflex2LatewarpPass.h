@@ -141,6 +141,10 @@ namespace TheosRenderPipeline::Reflex2
             const sl::Constants* nextDonorCamera = nullptr,
             const sl::Constants* prevDonorCamera = nullptr) noexcept;
 
+        // A closed but unsubmitted list never populated its cached GPU textures.
+        void DiscardRecording() noexcept;
+        static bool PublicNgxInitialized() noexcept;
+
         // Caller must retire GPU work referencing owned textures/handles before calling.
         void ResetAfterRetirement();
 

@@ -891,7 +891,9 @@ namespace
 
     // Verifies rolling unoccluded BgCache carries real background behind a masked weapon
     // across frames and fills the disocclusion hole cleanly with ZERO weapon ghosting.
-    void TestRollingBgCacheHoleFill()
+    enum class Drop { None, InvalidMatrix, MissingNgx };
+
+    void TestRollingBgCacheHoleFill(Drop drop = Drop::None)
     {
         ComPtr<IDXGIFactory4> factory;
         if (FAILED(::CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) { return; }
@@ -1037,6 +1039,23 @@ namespace
         in1.bgSourceCamera = cam1;
         in1.bgSourceSeq = 1;
         in1.hasBgSource = true;
+        in1.snapshotSeq = 1;
+        auto badHud = in1;
+        badHud.ui = frame2Depth.Get();
+        CHECK(pass.Record(device.Get(), list.Get(), 0, BackendMode::BuiltinShader, badHud) == DXGI_ERROR_UNSUPPORTED);
+        if (drop != Drop::None) {
+            ComPtr<ID3D12CommandAllocator> unusedAlloc;
+            ComPtr<ID3D12GraphicsCommandList> abandoned;
+            CHECK(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&unusedAlloc))));
+            CHECK(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, unusedAlloc.Get(),
+                nullptr, IID_PPV_ARGS(&abandoned))));
+            auto input = in1;
+            if (drop == Drop::InvalidMatrix) { input.targetWorldToView = {}; }
+            const auto mode = drop == Drop::InvalidMatrix ? BackendMode::BuiltinShader : BackendMode::NvidiaLatewarp;
+            CHECK(pass.Record(device.Get(), abandoned.Get(), 2, mode, input) != S_OK);
+            pass.DiscardRecording();
+            CHECK(SUCCEEDED(abandoned->Close()));
+        }
         CHECK(pass.Record(device.Get(), list.Get(), 0, BackendMode::BuiltinShader, in1) == S_OK);
 
         // Pass 2 (seq=2): weapon now occludes [52..84], warp +5 deg right uncovers x=46..51 from behind weapon.
@@ -1163,6 +1182,162 @@ namespace
     // Reproduces the live provider-switch stack overflow (0xC00000FD) when a third-party
     // overlay such as Steam's gameoverlayrenderer64.dll re-hooks CDXGISwapChain::Present1
     // on each CreateSwapChainForHwnd (e.g. DLSS-G -> XeFG switch).
+    void TestConcurrentMouseHistory()
+    {
+        auto& mouse = RawMouseInput::Get();
+        mouse.SetArmed(true);
+        const auto start = mouse.Snapshot();
+        std::atomic<bool> go{};
+        std::atomic<unsigned> running{ 2 };
+        constexpr int samples = 8192;
+        auto writer = [&](bool poll) {
+            while (!go.load()) { std::this_thread::yield(); }
+            for (int i = 0; i < samples; ++i) {
+                if (poll) { mouse.OnGameInputPoll(); }
+                else { mouse.ObserveRawMouseDelta(1, -1); }
+            }
+            --running;
+        };
+        std::thread raw(writer, false), polls(writer, true);
+        go = true;
+        do {
+            const auto state = mouse.Snapshot();
+            CHECK(state.totalX == -state.totalY && state.polledX == -state.polledY);
+            CHECK(state.polledX <= state.totalX);
+            double x{}, y{};
+            mouse.SampleAtQpcInterp(state.lastPacketQpc, 0, x, y);
+            CHECK(x == -y);
+            std::int64_t ix{}, iy{};
+            mouse.SampleAtQpc(state.polledQpc, 0, ix, iy);
+            CHECK(ix == -iy);
+        } while (running.load());
+        raw.join();
+        polls.join();
+        mouse.SetArmed(false);
+        const auto end = mouse.Snapshot();
+        CHECK(end.rawPackets - start.rawPackets == samples);
+        CHECK(end.gamePolls - start.gamePolls == samples);
+        CHECK(end.totalX - start.totalX == samples);
+    }
+
+    // Drive the actual hook on a composition chain without creating a game window.
+    // Last test in this process because the final retirement fault is permanent.
+    void TestPostFgLifecycle()
+    {
+        ComPtr<IDXGIFactory4> factory;
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<ID3D12Device> device;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) ||
+            FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter))) ||
+            FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device)))) {
+            std::puts("Skipping PostFgLifecycle (no D3D12 WARP)");
+            return;
+        }
+        ComPtr<ID3D12CommandQueue> queue;
+        D3D12_COMMAND_QUEUE_DESC desc{};
+        CHECK(SUCCEEDED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue))));
+        DXGI_SWAP_CHAIN_DESC1 sc{};
+        sc.Width = sc.Height = 128;
+        sc.BufferCount = 2;
+        sc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sc.SampleDesc.Count = 1;
+        sc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        sc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        sc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+        ComPtr<IDXGISwapChain1> chain;
+        CHECK(SUCCEEDED(factory->CreateSwapChainForComposition(queue.Get(), &sc, nullptr, &chain)));
+        if (!chain) { return; }
+        auto** vt = *reinterpret_cast<void***>(chain.Get());
+        auto* present = vt[8];
+        auto* present1 = vt[22];
+        auto& hook = PostFgPresentHook::Get();
+        auto enable = [&](bool enabled) {
+            return hook.SetEnabled(enabled, device.Get(), chain.Get(), queue.Get());
+        };
+        CHECK(enable(false));
+        CHECK(!hook.Attached() && vt[8] == present && vt[22] == present1);
+        CHECK(enable(true));
+        CHECK(hook.Attached() && vt[8] != present && vt[22] != present1);
+        CHECK(enable(false));
+        CHECK(!hook.Attached() && vt[8] == present && vt[22] == present1);
+        CHECK(enable(true));
+
+        ComPtr<ID3D12Resource> depth;
+        D3D12_HEAP_PROPERTIES heap{ D3D12_HEAP_TYPE_DEFAULT };
+        D3D12_RESOURCE_DESC td{};
+        td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        td.Width = td.Height = 128;
+        td.MipLevels = td.DepthOrArraySize = 1;
+        td.Format = DXGI_FORMAT_R32_FLOAT;
+        td.SampleDesc.Count = 1;
+        CHECK(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &td,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&depth))));
+        ComPtr<ID3D12Fence> ready;
+        CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&ready))));
+        auto publish = [&](unsigned id, UINT64 target, ID3D12Resource* ui = nullptr) {
+            ComPtr<ID3D12CommandAllocator> alloc;
+            ComPtr<ID3D12GraphicsCommandList> list;
+            CHECK(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))));
+            CHECK(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(),
+                nullptr, IID_PPV_ARGS(&list))));
+            PostFgFrameParams params{};
+            params.source = id;
+            params.tagged = true;
+            params.depth = depth.Get();
+            params.ui = ui;
+            params.curCamera = MakeTestCamera();
+            params.settings.testYawDegrees = 1.0f;
+            const int slot = hook.RecordFrameSnapshot(device.Get(), list.Get(), params);
+            CHECK(slot >= 0);
+            CHECK(SUCCEEDED(list->Close()));
+            ID3D12CommandList* submit[]{ list.Get() };
+            queue->ExecuteCommandLists(1, submit);
+            ComPtr<ID3D12Fence> completed;
+            CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&completed))));
+            CHECK(SUCCEEDED(queue->Signal(completed.Get(), 1)));
+            CHECK(SUCCEEDED(completed->SetEventOnCompletion(1, nullptr)));
+            // Control availability independently of actual copy retirement.
+            hook.PublishFrameSnapshot(slot, ready.Get(), target);
+        };
+        auto flip = [&](unsigned source) {
+            ScopedOutput tag({ source, 0, 1, false });
+            chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+            return hook.Telemetry();
+        };
+        publish(10, 1);
+        publish(11, 0);
+        const auto before = hook.Telemetry();
+        CHECK(flip(10).skipNoSnapshot == before.skipNoSnapshot + 1);
+        CHECK(flip(9).skipNoSnapshot == before.skipNoSnapshot + 2);
+        CHECK(SUCCEEDED(ready->Signal(1)));
+        CHECK(flip(10).warpedPresents == before.warpedPresents + 1);
+        hook.Pause();
+        publish(12, 1);
+        CHECK(flip(11).skipNoSnapshot == before.skipNoSnapshot + 3);
+        CHECK(flip(12).warpedPresents == before.warpedPresents + 2);
+        // R32_FLOAT cannot represent an RGBA HUD. Leave the composed frame untouched.
+        ComPtr<ID3D12Resource> badUi;
+        CHECK(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &td,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&badUi))));
+        publish(13, 1, badUi.Get());
+        const auto skipped = flip(13);
+        CHECK(!skipped.activeLastPresent && skipped.skipPassFailed == before.skipPassFailed + 1);
+        CHECK(skipped.warpedPresents == before.warpedPresents + 2);
+        CHECK(hook.Drain());
+        CHECK(enable(false));
+        CHECK(vt[8] == present && vt[22] == present1);
+
+        CHECK(enable(true));
+        publish(14, 2);
+        CHECK(!hook.Drain());
+        CHECK(!hook.Detach());
+        CHECK(hook.Telemetry().retirementFault && hook.Attached());
+        CHECK(SUCCEEDED(ready->Signal(2)));
+        CHECK(!enable(true));
+        CHECK(!enable(false));
+        std::puts("Exercised native Present, tagged guides, disable and retirement failure");
+    }
+
     void TestVtableRehookNoCycle()
     {
         using Fn = int(*)(int);
@@ -1805,12 +1980,16 @@ int main()
     TestNgxParameterContract();
     TestBuiltinD3D12WarpExecution();
     TestRollingBgCacheHoleFill();
+    TestRollingBgCacheHoleFill(Drop::InvalidMatrix);
+    TestRollingBgCacheHoleFill(Drop::MissingNgx);
     TestDonorMatrixAndLeadCap();
     TestVtableRehookNoCycle();
     TestBurstCadenceTracker();
     TestPacedMouseClock();
     TestBlendedHairMaskAndCacheReuse();
     TestBlendedHairDisocclusionBgCacheFill();
+    TestConcurrentMouseHistory();
+    TestPostFgLifecycle();
 
     if (gFailures) {
         std::fprintf(stderr, "Reflex2LatewarpTests FAILED (%d failures)\n", gFailures);

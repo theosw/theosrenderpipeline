@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 namespace TheosRenderPipeline::Reflex2
@@ -695,7 +696,7 @@ namespace TheosRenderPipeline::Reflex2
 
     // High-frequency Raw Input accumulator fed by a passive GetRawInputData/Buffer observer
     // (or fallback message-only window when no mouse raw input is registered yet).
-    // Uses a lock-free seqlock so Snapshot() always returns a mutually coherent tuple.
+    // Protect the history and counters together so each read sees one coherent sample.
     class RawMouseInput
     {
     public:
@@ -780,16 +781,17 @@ namespace TheosRenderPipeline::Reflex2
                 const HWND fg = ::GetForegroundWindow();
                 if (!fg || (fg != game && !::IsChild(game, fg))) { return; }
             }
-            LARGE_INTEGER qpc{};
-            ::QueryPerformanceCounter(&qpc);
-            WriteSpin([&] {
+            {
+                std::scoped_lock lock(historyMutex_);
+                LARGE_INTEGER qpc{};
+                ::QueryPerformanceCounter(&qpc);
                 counts_.totalX += dx;
                 counts_.totalY += dy;
                 ++counts_.rawPackets;
                 counts_.lastPacketQpc = qpc.QuadPart;
                 history_[historyWrite_ % kMouseHistory] = TimedSample{ qpc.QuadPart, counts_.totalX, counts_.totalY };
                 ++historyWrite_;
-            });
+            }
             active_.store(true, std::memory_order_release);
         }
 
@@ -801,109 +803,48 @@ namespace TheosRenderPipeline::Reflex2
         // Called from Skyrim's BSInputDeviceManager event sink whenever Skyrim polls input.
         void OnGameInputPoll() noexcept
         {
-            LARGE_INTEGER qpc{};
-            ::QueryPerformanceCounter(&qpc);
-            WriteSpin([&] {
+            {
+                std::scoped_lock lock(historyMutex_);
+                LARGE_INTEGER qpc{};
+                ::QueryPerformanceCounter(&qpc);
                 counts_.polledX = counts_.totalX;
                 counts_.polledY = counts_.totalY;
                 counts_.polledQpc = qpc.QuadPart;
                 ++counts_.gamePolls;
                 history_[historyWrite_ % kMouseHistory] = TimedSample{ qpc.QuadPart, counts_.totalX, counts_.totalY };
                 ++historyWrite_;
-            });
+            }
         }
 
         Counts Snapshot() const noexcept
         {
-            Counts out{};
-            for (;;) {
-                const auto s1 = seq_.load(std::memory_order_acquire);
-                if (s1 & 1u) { continue; }
-                out = counts_;
-                std::atomic_thread_fence(std::memory_order_acquire);
-                if (seq_.load(std::memory_order_relaxed) == s1) { return out; }
-            }
+            std::scoped_lock lock(historyMutex_);
+            return counts_;
         }
 
-        // Returns the cumulative (totalX, totalY) at `max(targetQpc, minQpc)` from the
-        // lock-free timestamped mouse history (used to stagger burst-submitted HFM FG frames
-        // along the true 1000 Hz mouse trajectory instead of collapsing them all to `now`).
         bool SampleAtQpc(std::int64_t targetQpc, std::int64_t minQpc,
             std::int64_t& outX, std::int64_t& outY) const noexcept
         {
-            const std::int64_t aimQpc = (targetQpc > minQpc) ? targetQpc : minQpc;
-            for (int tries = 0; tries < 8; ++tries) {
-                const auto s1 = seq_.load(std::memory_order_acquire);
-                if (s1 & 1u) { continue; }
-                const std::uint64_t count = historyWrite_;
-                const std::int64_t latestX = counts_.totalX;
-                const std::int64_t latestY = counts_.totalY;
-                if (count == 0) {
-                    outX = latestX;
-                    outY = latestY;
-                    std::atomic_thread_fence(std::memory_order_acquire);
-                    if (seq_.load(std::memory_order_relaxed) == s1) { return false; }
-                    continue;
-                }
-                const std::size_t available = static_cast<std::size_t>((std::min<std::uint64_t>)(count, kMouseHistory));
-                std::int64_t foundX = latestX;
-                std::int64_t foundY = latestY;
-                bool matched = false;
-                for (std::size_t back = 0; back < available; ++back) {
-                    const auto& s = history_[(count - 1 - back) % kMouseHistory];
-                    foundX = s.totalX;
-                    foundY = s.totalY;
-                    if (s.qpc <= aimQpc) {
-                        matched = true;
-                        break;
-                    }
-                }
-                std::atomic_thread_fence(std::memory_order_acquire);
-                if (seq_.load(std::memory_order_relaxed) == s1) {
-                    outX = foundX;
-                    outY = foundY;
-                    return matched;
-                }
+            std::scoped_lock lock(historyMutex_);
+            const auto aim = (std::max)(targetQpc, minQpc);
+            const auto available = (std::min<std::uint64_t>)(historyWrite_, kMouseHistory);
+            outX = counts_.totalX;
+            outY = counts_.totalY;
+            for (std::size_t back = 0; back < available; ++back) {
+                const auto& sample = history_[(historyWrite_ - 1 - back) % kMouseHistory];
+                outX = sample.totalX;
+                outY = sample.totalY;
+                if (sample.qpc <= aim) { return true; }
             }
-            const auto snap = Snapshot();
-            outX = snap.totalX;
-            outY = snap.totalY;
             return false;
         }
 
-        // Linearly interpolated cumulative (totalX, totalY) at `max(targetQpc, minQpc)` from
-        // the lock-free 1000 Hz mouse history, preventing integer stair-stepping on high-res
-        // displays when sampling between discrete USB mouse reports.
+        // Interpolate between USB reports to avoid steps on high-resolution displays.
         bool SampleAtQpcInterp(std::int64_t targetQpc, std::int64_t minQpc,
             double& outX, double& outY) const noexcept
         {
-            for (int tries = 0; tries < 8; ++tries) {
-                const auto s1 = seq_.load(std::memory_order_acquire);
-                if (s1 & 1u) { continue; }
-                const std::uint64_t count = historyWrite_;
-                const double latestX = static_cast<double>(counts_.totalX);
-                const double latestY = static_cast<double>(counts_.totalY);
-                if (count == 0) {
-                    outX = latestX;
-                    outY = latestY;
-                    std::atomic_thread_fence(std::memory_order_acquire);
-                    if (seq_.load(std::memory_order_relaxed) == s1) { return false; }
-                    continue;
-                }
-                double foundX = latestX;
-                double foundY = latestY;
-                const bool matched = QueryRingAtQpcInterp(history_, count, targetQpc, minQpc, foundX, foundY);
-                std::atomic_thread_fence(std::memory_order_acquire);
-                if (seq_.load(std::memory_order_relaxed) == s1) {
-                    outX = foundX;
-                    outY = foundY;
-                    return matched;
-                }
-            }
-            const auto snap = Snapshot();
-            outX = static_cast<double>(snap.totalX);
-            outY = static_cast<double>(snap.totalY);
-            return false;
+            std::scoped_lock lock(historyMutex_);
+            return QueryRingAtQpcInterp(history_, historyWrite_, targetQpc, minQpc, outX, outY);
         }
 
         // Pure helper for unit testing timestamped history lookup without hardware QPC.
@@ -958,17 +899,6 @@ namespace TheosRenderPipeline::Reflex2
 
     private:
         RawMouseInput() = default;
-
-        template <class Fn>
-        void WriteSpin(Fn&& fn) noexcept
-        {
-            while (writeLock_.exchange(true, std::memory_order_acquire)) {}
-            const auto s = seq_.load(std::memory_order_relaxed);
-            seq_.store(s + 1u, std::memory_order_release);
-            fn();
-            seq_.store(s + 2u, std::memory_order_release);
-            writeLock_.store(false, std::memory_order_release);
-        }
 
         static LRESULT CALLBACK MessageProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         {
@@ -1071,8 +1001,9 @@ namespace TheosRenderPipeline::Reflex2
         std::atomic<bool> running_{ false };
         std::atomic<bool> active_{ false };
         std::atomic<bool> armed_{ false };
-        std::atomic<bool> writeLock_{ false };
-        std::atomic<std::uint64_t> seq_{ 0 };
+        // The poll, raw input and Present threads share both counters and history.
+        // Timestamp inside the lock so ring order also matches sample time.
+        mutable std::mutex historyMutex_;
         Counts counts_{};
         std::array<TimedSample, kMouseHistory> history_{};
         std::uint64_t historyWrite_{ 0 };

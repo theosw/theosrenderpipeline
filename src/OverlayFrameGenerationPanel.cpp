@@ -236,9 +236,9 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
             DrawSettingsHelp(TR("NVIDIA only. Blurs any gaps left at the screen edges."));
             if (labFlags.Checkbox(TR("MatrixBuffer"), &r2.useMatrixBuffer)) { r2LiveChanged = true; }
             DrawSettingsHelp(TR("NVIDIA only. Sends warp matrices through a GPU buffer."));
+            ImGui::EndDisabled();
             if (labFlags.Checkbox(TR("Debug tint"), &reflex2DebugView_)) { r2LiveChanged = true; }
             DrawSettingsHelp(TR("Green marks the mask, blue and cyan show fills, orange shows gaps, and magenta marks the HUD."));
-            ImGui::EndDisabled();
             if (ImGui::SmallButton(TR("Reset test")))
             {
                 reflex2TestYaw_ = 0.0f;
@@ -390,15 +390,8 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                             : TR("Targets your refresh rate. Click to set a custom FPS."))
                         : TR("Adjusts the multiplier to reach your target FPS.");
 
-                auto* storage = ImGui::GetStateStorage();
-                const ImGuiID editId = ImGui::GetID("##dynamicEdit");
-                const ImGuiID draftId = ImGui::GetID("##dynamicDraft");
-                const ImGuiID frameId = ImGui::GetID("##dynamicFrame");
-                int& editing = *storage->GetIntRef(editId, 0);
-                // Drop any abandoned edit when the row stopped drawing (tab change or menu closed).
-                if (editing && storage->GetInt(frameId, -1) != ImGui::GetFrameCount() - 1) { editing = 0; }
-                storage->SetInt(frameId, ImGui::GetFrameCount());
-
+                const int frame = ImGui::GetFrameCount();
+                const bool editing = dynamicTargetEdit_.Active(frame);
                 const std::string dynamicLabel = request.dynamic && request.dynamicTargetFPS
                     ? TRF("Dynamic {}", request.dynamicTargetFPS)
                     : std::string(TR("Dynamic"));
@@ -425,18 +418,13 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                 }
                 // First click selects Dynamic at display refresh (or saved target); clicking Dynamic
                 // again while already selected opens the inline target FPS input (like NR's Custom style).
-                if (layout.clicked == 5 && wasDynamic && !dynamicDisabled)
-                {
-                    editing = 1;
-                    storage->SetInt(draftId, static_cast<int>(request.dynamicTargetFPS));
-                }
-                if (index != 5 || dynamicDisabled) { editing = 0; }
-                if (editing)
+                const bool open = !editing && layout.clicked == 5 && wasDynamic;
+                if (dynamicTargetEdit_.Draw(frame, index == 5 && !dynamicDisabled, open, request.dynamicTargetFPS))
                 {
                     ImGui::SetCursorScreenPos(layout.lastMin);
                     ImGui::SetNextItemWidth(layout.lastMax.x - layout.lastMin.x);
-                    if (editing == 1) { ImGui::SetKeyboardFocusHere(); editing = 2; }
-                    int number = storage->GetInt(draftId, 0);
+                    if (open) { ImGui::SetKeyboardFocusHere(); }
+                    int& number = dynamicTargetEdit_.number;
                     const ImVec4 selectedFill(0.23f, 0.18f, 0.08f, 1.0f);
                     ImGui::PushStyleColor(ImGuiCol_FrameBg, selectedFill);
                     ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, selectedFill);
@@ -444,14 +432,13 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                     ImGui::PushStyleColor(ImGuiCol_Text, kAmber);
                     ImGui::InputInt("##dynamicTarget", &number, 0, 0, ImGuiInputTextFlags_AutoSelectAll | ImGuiInputTextFlags_CharsDecimal);
                     ImGui::PopStyleColor(4);
-                    storage->SetInt(draftId, number);
                     DrawSettingsHelp(TR("Enter 61 to 1000 FPS, or 0 to match your refresh rate."));
                     if (ImGui::IsItemDeactivated())
                     {
                         const auto value = static_cast<unsigned>(std::clamp(number, 0, 1000));
                         changed |= value != request.dynamicTargetFPS;
                         request.dynamicTargetFPS = value;
-                        editing = 0;
+                        dynamicTargetEdit_.Cancel();
                     }
                 }
                 return changed;
@@ -575,8 +562,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
 
         // Notes about the shared rows: pending switches and runtime limits.
         if (!editIntel && !editANR && (intel || anr) && view.nvidiaSwitchBlocked)
-            ImGui::TextColored(kOchre, "%s", TR("Switching to NVIDIA needs a restart this session: NR started before "
-                                         "NVIDIA's runtime. Save as default, then restart Skyrim."));
+            ImGui::TextColored(kOchre, "%s", TR("Save as default and restart Skyrim to switch to NVIDIA."));
         else if (view.requestedProvider != view.provider)
             ImGui::TextDisabled("%s", TR("Provider change pending; waiting for world inputs..."));
         if (view.frameGenerationRequested != view.hostFrameGenerationEnabled)
@@ -627,11 +613,15 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                             modeIdx = view.reflex2.activeBackend == R2::BackendMode::NvidiaLatewarp ? 1 : 2;
                         } else { modeIdx = nvAvailable ? 1 : 2; }
                     }
-                    const bool changed = Segmented("r2Mode", modeIdx, {
+                    SegmentedLayout modeLayout;
+                    const bool selected = Segmented("r2Mode", modeIdx, {
                         Segment{TR("Off"), true, TR("Turns off Frame Warp only.")},
                         Segment{TR("NVIDIA Reflex 2"), nvAvailable, nvHelp},
                         Segment{"TRP", true, TR("Uses your latest mouse movement to adjust the view.")},
-                    });
+                    }, &modeLayout);
+                    // An explicit click also pins the highlighted mode on legacy Auto profiles.
+                    const bool changed = selected || (modeLayout.clicked > 0 &&
+                        (r2.backend == R2::BackendMode::Auto || !r2.allowWithFrameGen));
                     if (changed)
                     {
                         if (modeIdx == 0)

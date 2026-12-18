@@ -7,6 +7,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -18,6 +19,9 @@ namespace TheosRenderPipeline::Reflex2
     {
         using Microsoft::WRL::ComPtr;
         using D3D12Helpers::BarrierBatch;
+
+        // Both native and post-FG passes use the same process-wide NGX loader.
+        std::atomic_bool publicNgxInitialized{};
 
 #if !defined(TRP_REFLEX2_NO_NGX)
         // NVIDIA's public sample application ID accepted by NGX core for local feature init.
@@ -1633,6 +1637,11 @@ void main(uint3 id : SV_DispatchThreadID)
         return S_OK;
     }
 
+    bool LatewarpPass::PublicNgxInitialized() noexcept
+    {
+        return publicNgxInitialized.load(std::memory_order_acquire);
+    }
+
     bool LatewarpPass::EnsureNvidiaInitialized([[maybe_unused]] ID3D12Device* device)
     {
 #if defined(TRP_REFLEX2_NO_NGX)
@@ -1666,6 +1675,9 @@ void main(uint3 id : SV_DispatchThreadID)
             ngxStatus_ = std::format("NGX init failed (0x{:08X})", static_cast<std::uint32_t>(initRes));
             return false;
         }
+        // A refused feature or a later pass reset does not undo NGX startup.
+        publicNgxInitialized.store(true, std::memory_order_release);
+        if (ngxParams_) { NVSDK_NGX_D3D12_DestroyParameters(ngxParams_); ngxParams_ = nullptr; }
         const auto paramRes = NVSDK_NGX_D3D12_AllocateParameters(&ngxParams_);
         if (!NVSDK_NGX_SUCCEED(paramRes) || !ngxParams_) {
             ngxParams_ = nullptr;
@@ -1855,22 +1867,21 @@ void main(uint3 id : SV_DispatchThreadID)
             if (wantFinish) {
                 toNext.Add(output_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
                 toNext.Flush();
-                if (RecordFinishNgx(device, list, slot, inputs, activeMask, output_.Get()) == S_OK) {
-                    ngxStatus_ = "Active (NVIDIA Reflex 2)";
+                // The NGX output contains no HUD. If composition fails, leave the
+                // original destination intact and allow Auto to retry via TRP.
+                const auto finish = RecordFinishNgx(device, list, slot, inputs, activeMask, output_.Get());
+                if (finish != S_OK) {
+                    ngxStatus_ = "Frame Warp could not composite the HUD";
                     if (outStatus) { *outStatus = ngxStatus_; }
-                    return S_OK;
+                    return FAILED(finish) ? finish : E_FAIL;
                 }
-                // Fall back to direct copy if finish shader allocation ever fails.
-                BarrierBatch fallbackCopy(list);
-                fallbackCopy.Add(output_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                fallbackCopy.Add(inputs.destination, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-                fallbackCopy.Flush();
-            } else {
-                toNext.Add(output_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                toNext.Add(inputs.destination, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-                toNext.Flush();
+                ngxStatus_ = "Active (NVIDIA Reflex 2)";
+                if (outStatus) { *outStatus = ngxStatus_; }
+                return S_OK;
             }
-
+            toNext.Add(output_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            toNext.Add(inputs.destination, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            toNext.Flush();
             list->CopyResource(inputs.destination, output_.Get());
 
             BarrierBatch exit(list);
@@ -2134,6 +2145,14 @@ void main(uint3 id : SV_DispatchThreadID)
             return S_FALSE;
         }
 
+        if (inputs.ui) {
+            const auto ui = inputs.ui->GetDesc();
+            const auto dst = inputs.destination->GetDesc();
+            if (ui.Width != dst.Width || ui.Height != dst.Height || TypedSRVFormat(ui.Format) == DXGI_FORMAT_UNKNOWN) {
+                if (outStatus) { *outStatus = "Incompatible HUD texture"; }
+                return DXGI_ERROR_UNSUPPORTED;
+            }
+        }
         ID3D12Resource* activeMask = RecordDepthNoWarpMask(device, list, slot, inputs);
         RecordUpdateBgCache(device, list, slot, inputs, activeMask);
         WarpInputs effectiveInputs = inputs;
@@ -2174,6 +2193,14 @@ void main(uint3 id : SV_DispatchThreadID)
         const HRESULT hr = RecordBuiltinShader(device, list, slot, effectiveInputs, activeMask, outStatus);
         if (outUsedBackend) { *outUsedBackend = BackendMode::BuiltinShader; }
         return hr;
+    }
+
+    void LatewarpPass::DiscardRecording() noexcept
+    {
+        maskCacheSeq_ = 0;
+        maskCacheDepth_ = nullptr;
+        bgCacheValid_ = false;
+        bgCacheSeq_ = 0;
     }
 
     void LatewarpPass::ResetAfterRetirement()

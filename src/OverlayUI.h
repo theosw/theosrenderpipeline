@@ -163,6 +163,7 @@ private:
 	bool lookingWasEnabled{ true };
 	bool textInputCaptured{ false };
 	TheosRenderPipeline::Overlay::NumericInput numericInput;
+	TheosRenderPipeline::Overlay::DynamicTargetEdit dynamicTargetEdit_;
 	TheosRenderPipeline::Overlay::WindowHotkeys hotkeys;
 	std::atomic_int pendingWheel{0};
 

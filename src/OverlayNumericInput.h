@@ -5,6 +5,24 @@
 
 namespace TheosRenderPipeline::Overlay
 {
+	// The Dynamic segment is also its own FPS editor. Keep the draft in the
+	// menu instance, independent of movable ImGuiStorage entries and label IDs.
+	struct DynamicTargetEdit
+	{
+		int number{};
+		int lastFrame{ -1 };
+
+		bool Active(int frame) const { return lastFrame >= 0 && lastFrame == frame - 1; }
+		void Cancel() { lastFrame = -1; }
+		bool Draw(int frame, bool available, bool open, unsigned saved)
+		{
+			if (!available || (!open && !Active(frame))) { Cancel(); return false; }
+			if (open) { number = static_cast<int>(saved); }
+			lastFrame = frame;
+			return true;
+		}
+	};
+
 	// Polled editing input. No window subclass or input-thread ImGui calls. The
 	// owner supplies Win32 virtual-key state on the render thread, and optionally
 	// a layout translator for text characters beyond the digits typed here.

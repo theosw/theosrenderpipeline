@@ -21,7 +21,11 @@ namespace TheosRenderPipeline::NeuralObjects
         std::atomic<std::uint64_t> playerFrame{ UINT64_MAX };
         thread_local Group currentGroup{};
         thread_local bool currentLighting{};
-        NeuralRendering::ObjectCapture capture;
+        thread_local bool currentOpaque{};
+        // Warp can replay alpha-tested hair and attachments over pixels that
+        // already have an NR classification. Keep their render targets distinct.
+        NeuralRendering::ObjectCapture capture, warpCapture;
+        std::atomic<bool> warpFailed{};
         std::array<bool,4> loggedGroups{};
         std::atomic<const char*> status{"Object capture is unavailable on this Skyrim version"};
         // Set when installing was refused, so the rows grey out instead of retrying.
@@ -88,6 +92,7 @@ namespace TheosRenderPipeline::NeuralObjects
         {
             const auto previous = currentGroup;
             const bool prevLighting = currentLighting;
+            const bool prevOpaque = currentOpaque;
             const bool on = enabled.load(std::memory_order_relaxed);
             const bool wantWarp = warpFirstPerson.load(std::memory_order_relaxed) || warpThirdPerson.load(std::memory_order_relaxed);
             const auto shaderType = (pass && pass->shader) ? pass->shader->shaderType.get() : RE::BSShader::Type::None;
@@ -104,6 +109,7 @@ namespace TheosRenderPipeline::NeuralObjects
             }
             currentGroup = classified;
             currentLighting = lighting;
+            currentOpaque = lighting && !alphaTest;
             if (on) {
                 counters.passes.fetch_add(1, std::memory_order_relaxed);
                 if (eligible) {
@@ -114,6 +120,7 @@ namespace TheosRenderPipeline::NeuralObjects
             original(pass, technique, alphaTest, flags);
             currentGroup = previous;
             currentLighting = prevLighting;
+            currentOpaque = prevOpaque;
         }
     }
     void Install()
@@ -180,7 +187,8 @@ namespace TheosRenderPipeline::NeuralObjects
     bool Active() { return enabled.load(std::memory_order_relaxed); }
     void ResetAfterRetirement()
     {
-        capture.Reset(); loggedGroups = {};
+        capture.Reset(); warpCapture.Reset(); loggedGroups = {};
+        warpFailed.store(false, std::memory_order_relaxed);
         firstPersonFrame.store(UINT64_MAX, std::memory_order_relaxed);
         playerFrame.store(UINT64_MAX, std::memory_order_relaxed);
     }
@@ -191,10 +199,11 @@ namespace TheosRenderPipeline::NeuralObjects
         counters.draws.fetch_add(1, std::memory_order_relaxed);
         Summarize(host->PresentCount());
         if (currentGroup == Group::World) { return; }
-        const bool wantThisGroup = nrRequested.load(std::memory_order_relaxed) ||
-            (currentGroup == Group::FirstPerson && warpFirstPerson.load(std::memory_order_relaxed)) ||
-            (currentGroup == Group::Player && warpThirdPerson.load(std::memory_order_relaxed));
-        if (!wantThisGroup) { return; }
+        const bool forNR = currentOpaque && nrRequested.load(std::memory_order_relaxed);
+        const bool forWarp = !warpFailed.load(std::memory_order_relaxed) &&
+            ((currentGroup == Group::FirstPerson && warpFirstPerson.load(std::memory_order_relaxed)) ||
+             (currentGroup == Group::Player && warpThirdPerson.load(std::memory_order_relaxed)));
+        if (!forNR && !forWarp) { return; }
         counters.tagged.fetch_add(1, std::memory_order_relaxed);
         if (!host->UpscalerReady() || !host->SourceContext(context) || host->NativeUIPassActive()) {
             counters.hostSkipped.fetch_add(1, std::memory_order_relaxed); return;
@@ -203,16 +212,21 @@ namespace TheosRenderPipeline::NeuralObjects
         if (!renderer) { counters.hostSkipped.fetch_add(1, std::memory_order_relaxed); return; }
         const auto& targets = renderer->GetDepthStencilData().depthStencils;
         const FrameExtent active{host->RenderWidth(), host->RenderHeight()};
-        const bool allowAlphaToCoverage =
-            (currentGroup == Group::FirstPerson && warpFirstPerson.load(std::memory_order_relaxed)) ||
-            (currentGroup == Group::Player && warpThirdPerson.load(std::memory_order_relaxed));
-        // Capture alpha-blended BSLightingShaderProperty hair/fur outer shells into
-        // unused group slots 5/6 when NR Object Controls are off (avoids big Effect auras).
-        const bool allowBlended = allowAlphaToCoverage && currentLighting &&
-            !nrRequested.load(std::memory_order_relaxed);
-        const auto hr = capture.Record(context, currentGroup, host->PresentCount(), active,
-            reinterpret_cast<ID3D11Resource*>(targets[0].texture), reinterpret_cast<ID3D11Resource*>(targets[7].texture),
-            draw, allowAlphaToCoverage, allowBlended);
+        auto* main = reinterpret_cast<ID3D11Resource*>(targets[0].texture);
+        auto* copied = reinterpret_cast<ID3D11Resource*>(targets[7].texture);
+        if (forWarp) {
+            const auto result = warpCapture.Record(context, currentGroup, host->PresentCount(), active,
+                main, copied, draw, true, currentLighting);
+            if (result == S_OK) {
+                auto& frame = currentGroup == Group::FirstPerson ? firstPersonFrame : playerFrame;
+                frame.store(host->PresentCount(), std::memory_order_relaxed);
+            } else if (FAILED(result)) {
+                warpFailed.store(true, std::memory_order_relaxed);
+                logger::warn("[Reflex2] object capture disabled hr=0x{:08X}", static_cast<unsigned>(result));
+            }
+        }
+        if (!forNR) { return; }
+        const auto hr = capture.Record(context, currentGroup, host->PresentCount(), active, main, copied, draw);
         if (hr == S_OK) { counters.captured.fetch_add(1, std::memory_order_relaxed); }
         else if (hr == S_FALSE) {
             const auto skip = static_cast<std::size_t>(capture.LastSkip());
@@ -225,13 +239,6 @@ namespace TheosRenderPipeline::NeuralObjects
                         NeuralRendering::ObjectCapture::kSkipNames[skip], active.width, active.height,
                         viewport.Width, viewport.Height, viewport.TopLeftX, viewport.TopLeftY, capture.LastViewportCount());
                 }
-            }
-        }
-        if (hr == S_OK) {
-            if (currentGroup == Group::FirstPerson) {
-                firstPersonFrame.store(host->PresentCount(), std::memory_order_relaxed);
-            } else if (currentGroup == Group::Player) {
-                playerFrame.store(host->PresentCount(), std::memory_order_relaxed);
             }
         }
         const auto group = static_cast<unsigned>(currentGroup)-1;
@@ -247,6 +254,11 @@ namespace TheosRenderPipeline::NeuralObjects
     ID3D11Texture2D* Current()
     {
         return enabled.load(std::memory_order_relaxed) ? capture.Current(NvidiaHost::GetSingleton()->PresentCount()) : nullptr;
+    }
+    ID3D11Texture2D* CurrentWarp()
+    {
+        if (!enabled.load(std::memory_order_relaxed) || warpFailed.load(std::memory_order_relaxed)) { return nullptr; }
+        return warpCapture.Current(NvidiaHost::GetSingleton()->PresentCount());
     }
     const char* Status()
     {

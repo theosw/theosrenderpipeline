@@ -258,7 +258,7 @@ namespace TheosRenderPipeline::Reflex2
     void EnsureRawInputObserverInstalled();
 
     // Scoped vtable intercept on the real IDXGIFactory / IDXGIFactory2 around
-    // presenter swapchain creation (Streamline DLSS-G, Intel XeFG, or ANR) to
+    // Streamline swapchain creation to
     // capture the actual underlying DXGI swapchain and the exact D3D12 command
     // queue that submits its Presents. Unrelated threads always forward cleanly
     // through the preserved original factory methods.
@@ -282,13 +282,7 @@ namespace TheosRenderPipeline::Reflex2
             const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc, IDXGIOutput* pRestrictToOutput,
             IDXGISwapChain1** ppSwapChain);
 
-        using FnCreateSwapChain = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
-        using FnCreateSwapChainForHwnd = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, HWND,
-            const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
-
         void** vtable_{};
-        FnCreateSwapChain origCreateSwapChain_{};
-        FnCreateSwapChainForHwnd origCreateSwapChainForHwnd_{};
         bool hookedCreate_{};
         bool hookedCreateForHwnd_{};
         IDXGISwapChain* capturedChain_{};
@@ -362,8 +356,8 @@ namespace TheosRenderPipeline::Reflex2
     public:
         static PostFgPresentHook& Get();
 
-        bool Attach(ID3D12Device* device, IDXGISwapChain* realChain, ID3D12CommandQueue* realQueue,
-            const RuntimeProbeResult& probe, const std::filesystem::path& logDir);
+        // Called by the presenter owner between frames, never from the settings callback.
+        bool SetEnabled(bool enabled, ID3D12Device* device, IDXGISwapChain* realChain, ID3D12CommandQueue* realQueue);
 
         void ConfigureRuntime(const RuntimeProbeResult& probe, const std::filesystem::path& logDir);
 
@@ -407,8 +401,7 @@ namespace TheosRenderPipeline::Reflex2
             ID3D12Resource* cleanSceneTex, UINT width, UINT height);
         HRESULT EnsureSnapshotTextures(ID3D12Device* device, std::size_t idx,
             ID3D12Resource* depth, ID3D12Resource* ui, ID3D12Resource* clean, ID3D12Resource* objects);
-        bool WaitForFenceValue(UINT64 target);
-        void RetainUnretired(Microsoft::WRL::ComPtr<IUnknown> obj);
+        bool WaitForFenceValue(ID3D12Fence* fence, UINT64 target);
 
         static constexpr std::size_t kCommandRingSlots = LatewarpPass::kWarpSlots; // 8 slots
         static constexpr std::size_t kSnapshotSlots = 8;
@@ -510,8 +503,5 @@ namespace TheosRenderPipeline::Reflex2
         std::uint64_t totalNativePresents_{ 0 };
         std::uint32_t qpcBurstLogged_{ 0 };
         std::string qpcBurstLine_;
-
-        // Process-retained objects if a fence wait ever times out (never free GPU-referenced memory).
-        std::vector<Microsoft::WRL::ComPtr<IUnknown>> retainedOnFault_;
     };
 }

@@ -1,6 +1,11 @@
 #include "Reflex2PresentHook.h"
 #include "D3D12Helpers.h"
+#if defined(TRP_REFLEX2_STANDALONE)
+#include <spdlog/spdlog.h>
+namespace logger = spdlog;
+#else
 #include <PCH.h>
+#endif
 
 #include <d3dcompiler.h>
 
@@ -189,8 +194,8 @@ void main(uint3 id : SV_DispatchThreadID)
 
         struct PatchedFactoryVtable
         {
-            FnFactoryCreate origCreate{};
-            FnFactoryCreateHwnd origCreateHwnd{};
+            VtableHookSlot create;
+            VtableHookSlot createHwnd;
         };
 
         std::mutex gFactoryVtableMutex;
@@ -256,6 +261,7 @@ void main(uint3 id : SV_DispatchThreadID)
         }
     }
 
+#if !defined(TRP_REFLEX2_STANDALONE)
     void EnsureRawInputObserverInstalled()
     {
         static std::once_flag once;
@@ -291,6 +297,8 @@ void main(uint3 id : SV_DispatchThreadID)
         });
     }
 
+#endif
+
     // ---- NativeSwapChainCaptureScope ------------------------------------------------------------
 
     NativeSwapChainCaptureScope::NativeSwapChainCaptureScope(IDXGIFactory* factory)
@@ -301,34 +309,13 @@ void main(uint3 id : SV_DispatchThreadID)
 
         std::scoped_lock flock(gFactoryVtableMutex);
         auto& entry = gPatchedFactoryVtables[vtable_];
-        void* origCreate = nullptr;
-        if (VtableHookSlot::ExchangeSlot(vtable_, kFactoryCreateSwapChainSlot,
-                reinterpret_cast<void*>(&HookCreateSwapChain), &origCreate)) {
-            if (origCreate != reinterpret_cast<void*>(&HookCreateSwapChain)) {
-                origCreateSwapChain_ = reinterpret_cast<FnCreateSwapChain>(origCreate);
-                if (!entry.origCreate) { entry.origCreate = origCreateSwapChain_; }
-            } else {
-                origCreateSwapChain_ = entry.origCreate;
-            }
-            hookedCreate_ = true;
-        }
-
+        hookedCreate_ = entry.create.Attach(vtable_, kFactoryCreateSwapChainSlot,
+            reinterpret_cast<void*>(&HookCreateSwapChain));
         ComPtr<IDXGIFactory2> factory2;
-        if (SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(&factory2))) && factory2) {
-            void** vtable2 = *reinterpret_cast<void***>(factory2.Get());
-            if (vtable2 == vtable_) {
-                void* origHwnd = nullptr;
-                if (VtableHookSlot::ExchangeSlot(vtable_, kFactoryCreateSwapChainForHwndSlot,
-                        reinterpret_cast<void*>(&HookCreateSwapChainForHwnd), &origHwnd)) {
-                    if (origHwnd != reinterpret_cast<void*>(&HookCreateSwapChainForHwnd)) {
-                        origCreateSwapChainForHwnd_ = reinterpret_cast<FnCreateSwapChainForHwnd>(origHwnd);
-                        if (!entry.origCreateHwnd) { entry.origCreateHwnd = origCreateSwapChainForHwnd_; }
-                    } else {
-                        origCreateSwapChainForHwnd_ = entry.origCreateHwnd;
-                    }
-                    hookedCreateForHwnd_ = true;
-                }
-            }
+        if (SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(&factory2))) && factory2 &&
+            *reinterpret_cast<void***>(factory2.Get()) == vtable_) {
+            hookedCreateForHwnd_ = entry.createHwnd.Attach(vtable_, kFactoryCreateSwapChainForHwndSlot,
+                reinterpret_cast<void*>(&HookCreateSwapChainForHwnd));
         }
         tCaptureScope = this;
     }
@@ -338,15 +325,14 @@ void main(uint3 id : SV_DispatchThreadID)
         if (tCaptureScope == this) { tCaptureScope = nullptr; }
         if (vtable_) {
             std::scoped_lock flock(gFactoryVtableMutex);
-            if (hookedCreateForHwnd_ && origCreateSwapChainForHwnd_) {
-                VtableHookSlot::CompareExchangeSlot(vtable_, kFactoryCreateSwapChainForHwndSlot,
-                    reinterpret_cast<void*>(&HookCreateSwapChainForHwnd),
-                    reinterpret_cast<void*>(origCreateSwapChainForHwnd_));
+            auto& entry = gPatchedFactoryVtables.at(vtable_);
+            if (hookedCreateForHwnd_) {
+                entry.createHwnd.Detach(vtable_, kFactoryCreateSwapChainForHwndSlot,
+                    reinterpret_cast<void*>(&HookCreateSwapChainForHwnd));
             }
-            if (hookedCreate_ && origCreateSwapChain_) {
-                VtableHookSlot::CompareExchangeSlot(vtable_, kFactoryCreateSwapChainSlot,
-                    reinterpret_cast<void*>(&HookCreateSwapChain),
-                    reinterpret_cast<void*>(origCreateSwapChain_));
+            if (hookedCreate_) {
+                entry.create.Detach(vtable_, kFactoryCreateSwapChainSlot,
+                    reinterpret_cast<void*>(&HookCreateSwapChain));
             }
         }
     }
@@ -355,11 +341,8 @@ void main(uint3 id : SV_DispatchThreadID)
         IDXGIFactory* self, IUnknown* pDevice, DXGI_SWAP_CHAIN_DESC* pDesc, IDXGISwapChain** ppSwapChain)
     {
         auto* scope = tCaptureScope;
-        FnCreateSwapChain orig = scope ? scope->origCreateSwapChain_ : nullptr;
-        if (!orig && self) {
-            void** vt = *reinterpret_cast<void***>(self);
-            orig = FindPatchedFactory(vt).origCreate;
-        }
+        const auto patched = FindPatchedFactory(*reinterpret_cast<void***>(self));
+        const auto orig = reinterpret_cast<FnFactoryCreate>(patched.create.original);
         if (!orig) { return E_UNEXPECTED; }
         const HRESULT hr = orig(self, pDevice, pDesc, ppSwapChain);
         if (scope && SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && pDevice) {
@@ -378,11 +361,8 @@ void main(uint3 id : SV_DispatchThreadID)
         IDXGISwapChain1** ppSwapChain)
     {
         auto* scope = tCaptureScope;
-        FnCreateSwapChainForHwnd orig = scope ? scope->origCreateSwapChainForHwnd_ : nullptr;
-        if (!orig && self) {
-            void** vt = *reinterpret_cast<void***>(self);
-            orig = FindPatchedFactory(vt).origCreateHwnd;
-        }
+        const auto patched = FindPatchedFactory(*reinterpret_cast<void***>(self));
+        const auto orig = reinterpret_cast<FnFactoryCreateHwnd>(patched.createHwnd.original);
         if (!orig) { return E_UNEXPECTED; }
         const HRESULT hr = orig(self, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
         if (scope && SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && pDevice) {
@@ -412,16 +392,28 @@ void main(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    void PostFgPresentHook::RetainUnretired(ComPtr<IUnknown> obj)
+    bool PostFgPresentHook::SetEnabled(bool enabled, ID3D12Device* device, IDXGISwapChain* realChain,
+        ID3D12CommandQueue* realQueue)
     {
-        if (obj) { retainedOnFault_.push_back(std::move(obj)); }
-    }
-
-    bool PostFgPresentHook::Attach(ID3D12Device* device, IDXGISwapChain* realChain, ID3D12CommandQueue* realQueue,
-        const RuntimeProbeResult& probe, const std::filesystem::path& logDir)
-    {
-        Detach();
+        if (retirementFault_.load(std::memory_order_acquire)) { return false; }
+        if (!enabled) { return !Attached() || Detach(); }
         if (!device || !realChain || !realQueue) { return false; }
+        if (Attached()) {
+            // Only ReleasePresenter may replace the owner.
+            return activeChain_.load(std::memory_order_acquire) == realChain && queue_.Get() == realQueue;
+        }
+        ComPtr<ID3D12Device> queueDevice;
+        if (FAILED(realQueue->GetDevice(IID_PPV_ARGS(&queueDevice))) || queueDevice.Get() != device) {
+            return false;
+        }
+        // Publish a fully initialized fence with the chain. The producer must
+        // never race the Present thread's first command list allocation.
+        ComPtr<ID3D12Fence> fence;
+        if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) { return false; }
+        if (!fenceEvent_) {
+            fenceEvent_ = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!fenceEvent_) { return false; }
+        }
 
         void** vtable = *reinterpret_cast<void***>(realChain);
         if (!vtable) { return false; }
@@ -451,9 +443,8 @@ void main(uint3 id : SV_DispatchThreadID)
             std::scoped_lock flock(fifoMutex_);
             device_ = device;
             queue_ = realQueue;
-            probe_ = probe;
-            logDir_ = logDir;
-            pass_.ConfigureRuntime(probe, logDir);
+            fence_ = std::move(fence);
+            pass_.ConfigureRuntime(probe_, logDir_);
             batchFifo_.clear();
             activeBatchSlot_ = -1;
             lastCompletedSlot_ = -1;
@@ -471,7 +462,6 @@ void main(uint3 id : SV_DispatchThreadID)
             totalNativePresents_ = 0;
             qpcBurstLogged_ = 0;
             qpcBurstLine_.clear();
-            retirementFault_.store(false, std::memory_order_release);
             telAttached_.store(true, std::memory_order_release);
             telActiveLast_.store(false, std::memory_order_release);
             activeChain_.store(realChain, std::memory_order_release);
@@ -507,16 +497,6 @@ void main(uint3 id : SV_DispatchThreadID)
             if (FAILED(hr)) { return hr; }
             list_->Close();
         }
-        if (!fence_) {
-            const HRESULT hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
-            if (FAILED(hr)) { return hr; }
-            fenceValue_ = 0;
-            slotFenceValues_.fill(0);
-        }
-        if (!fenceEvent_) {
-            fenceEvent_ = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            if (!fenceEvent_) { return HRESULT_FROM_WIN32(::GetLastError()); }
-        }
         return S_OK;
     }
 
@@ -527,11 +507,7 @@ void main(uint3 id : SV_DispatchThreadID)
         if (backbufferCopy_ && cleanHudless_ && copyWidth_ == width && copyHeight_ == height && copyFormat_ == typed) {
             return S_OK;
         }
-        if (!WaitForFenceValue(fenceValue_)) {
-            RetainUnretired(backbufferCopy_);
-            RetainUnretired(cleanHudless_);
-            return DXGI_ERROR_DEVICE_HUNG;
-        }
+        if (!WaitForFenceValue(fence_.Get(), fenceValue_)) { return DXGI_ERROR_DEVICE_HUNG; }
         backbufferCopy_.Reset();
         cleanHudless_.Reset();
         copyWidth_ = 0;
@@ -727,11 +703,8 @@ void main(uint3 id : SV_DispatchThreadID)
             if (!src) { return S_OK; }
             const auto desc = src->GetDesc();
             if (SameTexDesc(dst.Get(), desc)) { return S_OK; }
-            const UINT64 readVal = s.lastReadFenceValue.load(std::memory_order_acquire);
-            if (readVal != 0 && !WaitForFenceValue(readVal)) {
-                RetainUnretired(dst);
-                return DXGI_ERROR_DEVICE_HUNG;
-            }
+            // RecordFrameSnapshot reserved this slot only after both fences
+            // completed. The shared wait event belongs to the GPU lock.
             dst.Reset();
             return D3D12Helpers::CreateDefaultTexture2D(
                 device, desc.Width, desc.Height, desc.Format, D3D12_RESOURCE_FLAG_NONE, &dst);
@@ -745,28 +718,21 @@ void main(uint3 id : SV_DispatchThreadID)
         return ensureCopy(objects, s.objects);
     }
 
-    bool PostFgPresentHook::WaitForFenceValue(UINT64 target)
+    bool PostFgPresentHook::WaitForFenceValue(ID3D12Fence* fence, UINT64 target)
     {
         if (retirementFault_.load(std::memory_order_acquire)) { return false; }
-        if (!fence_ || target == 0) { return true; }
-        const UINT64 completed = fence_->GetCompletedValue();
-        if (completed == UINT64_MAX) {
-            retirementFault_.store(true, std::memory_order_release);
-            return false;
+        if (!target) { return true; }
+        UINT64 done = fence ? fence->GetCompletedValue() : UINT64_MAX;
+        if (done != UINT64_MAX && done >= target) { return true; }
+        if (done != UINT64_MAX && fenceEvent_ &&
+            SUCCEEDED(fence->SetEventOnCompletion(target, fenceEvent_)) &&
+            ::WaitForSingleObject(fenceEvent_, 500) == WAIT_OBJECT_0) {
+            done = fence->GetCompletedValue();
+            if (done != UINT64_MAX && done >= target) { return true; }
         }
-        if (completed >= target) { return true; }
-        if (!fenceEvent_ || FAILED(fence_->SetEventOnCompletion(target, fenceEvent_))) {
-            retirementFault_.store(true, std::memory_order_release);
-            return false;
-        }
-        const DWORD waited = ::WaitForSingleObject(fenceEvent_, 500);
-        if (waited != WAIT_OBJECT_0) {
-            retirementFault_.store(true, std::memory_order_release);
-            logger::warn("[Reflex2] post-FG fence wait timed out target={} completed={}",
-                target, fence_->GetCompletedValue());
-            return false;
-        }
-        return true;
+        retirementFault_.store(true, std::memory_order_release);
+        logger::error("[Reflex2] GPU retirement failed target={} completed={}; retaining presenter", target, done);
+        return false;
     }
 
     int PostFgPresentHook::RecordFrameSnapshot(ID3D12Device* device, ID3D12GraphicsCommandList* list,
@@ -788,6 +754,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 lastCompletedSlot_ = -1;
                 prevRealSlot_ = -1;
                 flipInBatch_ = 0;
+                for (auto& s : snapshots_) { s.valid = false; }
             }
 
             while (batchFifo_.size() >= 3) {
@@ -814,7 +781,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 if (readVal != 0 && (presentCompleted == UINT64_MAX || presentCompleted < readVal)) {
                     continue;
                 }
-                if (s.valid && s.readyFence) {
+                if (s.readyFence) {
                     const UINT64 readyDone = s.readyFence->GetCompletedValue();
                     if (readyDone == UINT64_MAX || readyDone < s.readyFenceValue) { continue; }
                 }
@@ -911,12 +878,20 @@ void main(uint3 id : SV_DispatchThreadID)
             for (auto& s : snapshots_) { s.valid = false; }
         }
         pacedClock_.Reset();
-        return WaitForFenceValue(fenceValue_);
+        if (!WaitForFenceValue(fence_.Get(), fenceValue_)) { return false; }
+        // A live disable may precede the host queue drain. Even an unread or
+        // invalidated snapshot can still be the destination of a producer copy.
+        for (const auto& s : snapshots_) {
+            if (!WaitForFenceValue(s.readyFence.Get(), s.readyFenceValue)) { return false; }
+        }
+        return true;
     }
 
     bool PostFgPresentHook::Detach()
     {
-        warpArmed_.store(false, std::memory_order_release);
+        // On failure the process-lifetime singleton keeps the entire generation
+        // intact, including the pass, descriptors, fences and outstanding slots.
+        if (!Drain()) { return false; }
         activeChain_.store(nullptr, std::memory_order_release);
         {
             // Restore native DXGI swapchain vtable slots before any replacement presenter
@@ -937,7 +912,6 @@ void main(uint3 id : SV_DispatchThreadID)
             }
         }
         std::scoped_lock glock(gpuMutex_);
-        const bool retired = WaitForFenceValue(fenceValue_);
         {
             std::scoped_lock flock(fifoMutex_);
             batchFifo_.clear();
@@ -946,18 +920,12 @@ void main(uint3 id : SV_DispatchThreadID)
             prevRealSlot_ = -1;
             flipInBatch_ = 0;
             for (auto& s : snapshots_) {
-                if (!retired) {
-                    RetainUnretired(s.depth);
-                    RetainUnretired(s.ui);
-                    RetainUnretired(s.clean);
-                    RetainUnretired(s.objects);
-                    RetainUnretired(s.readyFence);
-                }
                 s.depth.Reset();
                 s.ui.Reset();
                 s.clean.Reset();
                 s.objects.Reset();
                 s.readyFence.Reset();
+                s.readyFenceValue = 0;
                 s.hasUI = false;
                 s.hasClean = false;
                 s.hasObjects = false;
@@ -967,20 +935,7 @@ void main(uint3 id : SV_DispatchThreadID)
             }
             nextSnapshotSeq_ = 0;
         }
-        if (retired) {
-            pass_.ResetAfterRetirement();
-        } else {
-            RetainUnretired(backbufferCopy_);
-            RetainUnretired(cleanHudless_);
-            RetainUnretired(list_);
-            RetainUnretired(fence_);
-            RetainUnretired(queue_);
-            RetainUnretired(cleanPso_);
-            RetainUnretired(cleanRoot_);
-            for (auto& a : allocators_) { RetainUnretired(a); }
-            for (auto& h : cleanHeaps_) { RetainUnretired(h); }
-            for (auto& b : cleanCBs_) { RetainUnretired(b); }
-        }
+        pass_.ResetAfterRetirement();
         backbufferCopy_.Reset();
         cleanHudless_.Reset();
         copyWidth_ = copyHeight_ = 0;
@@ -1006,7 +961,8 @@ void main(uint3 id : SV_DispatchThreadID)
         device_.Reset();
         telAttached_.store(false, std::memory_order_release);
         telActiveLast_.store(false, std::memory_order_release);
-        return retired;
+        telNvidiaReady_.store(false, std::memory_order_release);
+        return true;
     }
 
     PostFgTelemetry PostFgPresentHook::Telemetry() const
@@ -1131,18 +1087,13 @@ void main(uint3 id : SV_DispatchThreadID)
             };
 
             if (tag) {
-                // Authoritative ANR path: match exact source frameId when present.
+                // A tagged flip must use its own guides or pass through unchanged.
                 int bestSlot = -1;
-                std::uint64_t bestSeq = 0;
                 for (std::size_t i = 0; i < kSnapshotSlots; ++i) {
                     if (!isSlotReady(static_cast<int>(i))) { continue; }
                     if (snapshots_[i].params.source == tag->source) {
                         bestSlot = static_cast<int>(i);
                         break;
-                    }
-                    if (snapshots_[i].seq > bestSeq) {
-                        bestSeq = snapshots_[i].seq;
-                        bestSlot = static_cast<int>(i);
                     }
                 }
                 if (bestSlot >= 0) {
@@ -1228,6 +1179,7 @@ void main(uint3 id : SV_DispatchThreadID)
         if (chosenSlot < 0) {
             telSkipped_.fetch_add(1, std::memory_order_relaxed);
             telSkipNoSnap_.fetch_add(1, std::memory_order_relaxed);
+            telActiveLast_.store(false, std::memory_order_release);
             return;
         }
 
@@ -1235,6 +1187,7 @@ void main(uint3 id : SV_DispatchThreadID)
         if (!snap.depth) {
             telSkipped_.fetch_add(1, std::memory_order_relaxed);
             telSkipNoSnap_.fetch_add(1, std::memory_order_relaxed);
+            telActiveLast_.store(false, std::memory_order_release);
             return;
         }
 
@@ -1244,6 +1197,7 @@ void main(uint3 id : SV_DispatchThreadID)
         if (snap.params.captureQpc > 0 && !FreshGuides(guideAgeMs)) {
             telSkipped_.fetch_add(1, std::memory_order_relaxed);
             telSkipNoSnap_.fetch_add(1, std::memory_order_relaxed);
+            telActiveLast_.store(false, std::memory_order_release);
             return;
         }
 
@@ -1439,19 +1393,21 @@ void main(uint3 id : SV_DispatchThreadID)
         copyExit.Flush();
 
         // Allow different-format UI (e.g. HDR10 R16G16B16A16_UNORM UI with R10G10B10A2 backbuffer).
-        ID3D12Resource* uiTex = nullptr;
-        if (snap.hasUI && snap.ui) {
-            const auto ud = snap.ui->GetDesc();
-            if (ud.Width == dstDesc.Width && ud.Height == dstDesc.Height &&
-                TypedColorFormat(ud.Format) != DXGI_FORMAT_UNKNOWN) {
-                uiTex = snap.ui.Get();
-            }
-        }
-
+        ID3D12Resource* uiTex = snap.hasUI ? snap.ui.Get() : nullptr;
         ID3D12Resource* hudlessForWarp = backbufferCopy_.Get();
         ID3D12Resource* cleanSceneTex = (snap.hasClean && snap.clean) ? snap.clean.Get() : nullptr;
-        if (uiTex && SUCCEEDED(RecordCleanHudless(device_.Get(), list_.Get(), slot,
-                backbufferCopy_.Get(), uiTex, cleanSceneTex, width, height))) {
+        if (uiTex) {
+            const auto uiDesc = uiTex->GetDesc();
+            if (uiDesc.Width != width || uiDesc.Height != height ||
+                RecordCleanHudless(device_.Get(), list_.Get(), slot,
+                    backbufferCopy_.Get(), uiTex, cleanSceneTex, width, height) != S_OK) {
+                // Never warp a baked-in HUD and composite it a second time.
+                list_->Close();
+                telSkipped_.fetch_add(1, std::memory_order_relaxed);
+                telSkipPassFail_.fetch_add(1, std::memory_order_relaxed);
+                telActiveLast_.store(false, std::memory_order_release);
+                return;
+            }
             hudlessForWarp = cleanHudless_.Get();
         }
 
@@ -1530,6 +1486,7 @@ void main(uint3 id : SV_DispatchThreadID)
             &usedBackend, &passStatus);
         failWindowMask_ = (failWindowMask_ << 1) | (hr != S_OK ? 1u : 0u);
         if (hr != S_OK) {
+            pass_.DiscardRecording();
             list_->Close();
             telSkipped_.fetch_add(1, std::memory_order_relaxed);
             telSkipPassFail_.fetch_add(1, std::memory_order_relaxed);
@@ -1553,6 +1510,8 @@ void main(uint3 id : SV_DispatchThreadID)
         }
 
         if (FAILED(list_->Close())) {
+            pass_.DiscardRecording();
+            telActiveLast_.store(false, std::memory_order_release);
             telSkipped_.fetch_add(1, std::memory_order_relaxed);
             telSkipPassFail_.fetch_add(1, std::memory_order_relaxed);
             return;
@@ -1567,7 +1526,7 @@ void main(uint3 id : SV_DispatchThreadID)
             retirementFault_.store(true, std::memory_order_release);
             warpArmed_.store(false, std::memory_order_release);
             telActiveLast_.store(false, std::memory_order_release);
-            logger::error("[Reflex2] post-FG fence Signal failed (0x{:08X}); post-FG warp disarmed until presenter reset",
+            logger::error("[Reflex2] post-FG fence Signal failed (0x{:08X}); retaining presenter until exit",
                 static_cast<std::uint32_t>(sigHr));
             return;
         }

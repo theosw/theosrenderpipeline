@@ -82,19 +82,19 @@ void OverlayUI::DrawLabXeFGControls()
     // Session-only diagnostics: separate generated-frame artifacts from upscaler ones.
     bool onlyGenerated = sourceBackend.XeFGOnlyGenerated(), tagGenerated = sourceBackend.XeFGTagGenerated();
     bool changed = ImGui::Checkbox(TR("Show only generated frames (Lab)"), &onlyGenerated);
-    DrawSettingsHelp(TR("Hides rendered frames so you can check generated frames for artifacts."));
+    DrawSettingsHelp(TR("Check generated frames for artifacts. Resets on restart."));
     changed |= ImGui::Checkbox(TR("Tag generated frames (Lab)"), &tagGenerated);
     if (changed)
         sourceBackend.ConfigureXeFGDebugView(onlyGenerated, tagGenerated);
-    DrawSettingsHelp(TR("Marks generated frames with boxes in the corners."));
+    DrawSettingsHelp(TR("Marks generated frames with corner boxes. Resets on restart."));
     bool steady = sourceBackend.SteadyWithXeFG();
     if (ImGui::Checkbox(TR("Allow Steady with XeFG (Lab)"), &steady))
         sourceBackend.ConfigureSteadyWithXeFG(steady);
-    DrawSettingsHelp(TR("XeFG already paces frames. Steady can cause stutter."));
+    DrawSettingsHelp(TR("Steady can cause stutter with XeFG. Resets on restart."));
     bool gpuInputWait = sourceBackend.XeFGGpuInputWait();
     if (ImGui::Checkbox(TR("Input reuse: GPU fence wait (Lab)"), &gpuInputWait))
         sourceBackend.ConfigureXeFGGpuInputWait(gpuInputWait);
-    DrawSettingsHelp(TR("Waits on the GPU instead of the CPU. Heavy NR can cause uneven frame times."));
+    DrawSettingsHelp(TR("GPU waits can cause stutter under heavy NR load. Session only."));
 }
 
 void OverlayUI::DrawLabGenerationControls(const FrameView& view)
@@ -107,25 +107,25 @@ void OverlayUI::DrawLabGenerationControls(const FrameView& view)
         sourceBackend.ConfigureXeFGModelBeat(beat);
     ImGui::EndDisabled();
     DrawSettingsHelp(beatReason ? TR(beatReason)
-        : TR("Delays faster frames to even out NR timing. Toggle to relearn the scene."));
+        : TR("Delays faster NR frames for steadier pacing. Session only."));
     if (view.provider != TheosRenderPipeline::FrameGenerationProvider::XeFG)
     {
         // Session-only diagnostic: an artifact only in generated frames comes from generation.
         bool onlyGenerated = sourceBackend.XeFGOnlyGenerated();
         if (ImGui::Checkbox(TR("Show only generated frames (Lab)"), &onlyGenerated))
             sourceBackend.ConfigureXeFGDebugView(onlyGenerated, sourceBackend.XeFGTagGenerated());
-        DrawSettingsHelp(TR("Hides rendered frames so you can check generated frames for artifacts."));
+        DrawSettingsHelp(TR("Check generated frames for artifacts. Resets on restart."));
         bool overlap = sourceBackend.NvidiaOverlapNextFrame();
         if (ImGui::Checkbox(TR("Overlap the next frame with generation (Lab)"), &overlap))
             sourceBackend.ConfigureNvidiaOverlapNextFrame(overlap);
-        DrawSettingsHelp(TR("Lets Skyrim start the next frame while frame generation reads the last one."));
+        DrawSettingsHelp(TR("Skyrim can start the next frame sooner. Session only."));
         if (view.provider == TheosRenderPipeline::FrameGenerationProvider::ANR)
         {
             const char* reuseModes[] = { TR("Auto"), TR("GPU fence wait"), TR("CPU drain") };
             int reuseMode = static_cast<int>(sourceBackend.AnrInputReuseOverride());
             if (ImGui::Combo(TR("ANR input reuse (Lab)"), &reuseMode, reuseModes, static_cast<int>(std::size(reuseModes))))
                 sourceBackend.ConfigureAnrInputReuseOverride(static_cast<TheosRenderPipeline::ANR::InputReuseOverride>(reuseMode));
-            DrawSettingsHelp(TR("Auto waits on the GPU at x2 or x3 and whenever NR is on. Otherwise it waits on the CPU."));
+            DrawSettingsHelp(TR("Auto uses GPU waits at x2, x3 or with NR. Session only."));
         }
     }
     {

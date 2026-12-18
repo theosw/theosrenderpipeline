@@ -159,6 +159,8 @@ int main()
     }
     Require(NvidiaSwitchNeedsRestart(false, true), "NR-initialized NGX before Streamline refuses the live NVIDIA switch");
     Require(!NvidiaSwitchNeedsRestart(false, false), "XeSS start without NR still switches to NVIDIA live");
+    Require(NvidiaSwitchNeedsRestart(false, false, true), "Frame Warp started NGX before Streamline");
+    Require(!NvidiaSwitchNeedsRestart(true, false, true), "Streamline initialized before Frame Warp keeps live switching");
     Require(!NvidiaSwitchNeedsRestart(true, true), "Streamline initialized before NR keeps live switching");
     {
         SlowPresentGate gate;

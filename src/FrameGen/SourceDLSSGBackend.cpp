@@ -206,23 +206,13 @@ namespace TheosRenderPipeline::SourceDLSSG
 			!load(api_.newFrameToken, "slGetNewFrameToken") || !load(api_.setConstants, "slSetConstants") ||
 			!load(api_.setTag, "slSetTag")) { return false; }
 		requirements_ = reinterpret_cast<PFun_slGetFeatureRequirements*>(::GetProcAddress(interposer_, "slGetFeatureRequirements"));
-		std::vector<const wchar_t*> paths{ directory_.c_str() };
-		std::wstring reflex2DirStr;
-		{
-			const auto candidate = Reflex2::FindCandidateRuntime({}, PluginPaths::Directory(), directory_);
-			if (!candidate.empty()) {
-				const auto reflex2Dir = candidate.parent_path();
-				if (!PluginPaths::EqualPath(reflex2Dir, directory_)) {
-					reflex2DirStr = reflex2Dir.wstring();
-					paths.push_back(reflex2DirStr.c_str());
-					logger::info("[SourceDLSSG] adding Reflex2 plugin path for NGX discovery: {}", reflex2Dir.string());
-				}
-			}
-		}
+		// Latewarp supplies its own NGX feature directory. Keep discovery of
+		// Streamline plugins restricted to the admitted presenter directory.
+		const wchar_t* paths[]{ directory_.c_str() };
 		const sl::Feature features[]{ sl::kFeatureReflex, sl::kFeatureDLSS_G };
 		sl::Preferences preferences{};
-		preferences.pathsToPlugins = paths.data();
-		preferences.numPathsToPlugins = static_cast<std::uint32_t>(paths.size());
+		preferences.pathsToPlugins = paths;
+		preferences.numPathsToPlugins = 1;
 		preferences.featuresToLoad = features;
 		preferences.numFeaturesToLoad = 2;
 		preferences.renderAPI = sl::RenderAPI::eD3D12;
@@ -563,7 +553,10 @@ namespace TheosRenderPipeline::SourceDLSSG
 		IDXGISwapChain* capturedRealChain = nullptr;
 		ComPtr<ID3D12CommandQueue> capturedRealQueue;
 		{
-			Reflex2::NativeSwapChainCaptureScope capture(nativeFactory_.Get());
+			// Only Streamline hides the native queue. Capture it during creation
+			// to allow enabling warp later, without installing a Present hook.
+			const bool streamline = !anrStartup && !startupTransport_ && !NativePascalPresenter() && !intelStartup;
+			Reflex2::NativeSwapChainCaptureScope capture(streamline ? nativeFactory_.Get() : nullptr);
 			if (anrStartup) {
 				if (!Check(nativeFactory_->CreateSwapChain(anr_.Queue(), &desc, &native), "ANR native swapchain")) { return fault_; }
 			} else if (NativePascalPresenter()) {
@@ -585,19 +578,18 @@ namespace TheosRenderPipeline::SourceDLSSG
 			capturedRealQueue = capture.Queue();
 		}
 		retainedNative_ = native;
-		const bool proxyPresenter = !anrStartup && !startupTransport_ && !NativePascalPresenter();
-		if (capturedRealChain && capturedRealQueue) {
-			AttachReflex2PostFgHook(capturedRealChain, capturedRealQueue.Get());
-		} else if (!proxyPresenter) {
-			ID3D12CommandQueue* directQueue = anrStartup ? anr_.Queue() : queue_.Get();
+		if (intelStartup) {
+			reflex2Chain_ = xefg_.NativeSwapChain();
+			reflex2Queue_ = xefg_.NativeQueue();
+		} else if (anrStartup || startupTransport_ || NativePascalPresenter()) {
+			reflex2Chain_ = native.Get();
+			reflex2Queue_ = anrStartup ? anr_.Queue() : queue_.Get();
 #if defined(TRP_DLSSG_PASCAL)
-			if (NativePascalPresenter()) { directQueue = nativePascalPresentQueue_.Get(); }
+			if (NativePascalPresenter()) { reflex2Queue_ = nativePascalPresentQueue_; }
 #endif
-			AttachReflex2PostFgHook(native.Get(), directQueue);
 		} else {
-			logger::warn("[Reflex2] real DXGI swapchain capture missed for {} presenter; post-FG hook disabled",
-				intelStartup ? "XeFG" : "Streamline");
-			Reflex2::PostFgPresentHook::Get().Detach();
+			reflex2Chain_ = capturedRealChain;
+			reflex2Queue_ = capturedRealQueue;
 		}
 		PollDisplayHDR(true);
 		api_.context = this;
@@ -651,7 +643,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 	}
 	void Backend::ReleaseGuides()
 	{
-		motion_ = {}; depth_ = {}; ui_ = {}; hudless_ = {}; earlyNeuralColor_ = {}; objectMask_ = {}; objectMaskCurrent_ = false; worldUI_ = {};
+		motion_ = {}; depth_ = {}; ui_ = {}; hudless_ = {}; earlyNeuralColor_ = {}; objectMask_ = {}; warpObjectMask_ = {}; objectMaskCurrent_ = false; reflex2ObjectsCurrent_ = false; worldUI_ = {};
 		uiSource_.Reset(); worldUISource_.Reset(); worldUIMotion_.clear(); depthCopy_.ResetViews();
 		// New guide textures follow (a resize, a new presenter): try the copies once more.
 		if (GuidesRefused()) {
@@ -670,20 +662,22 @@ namespace TheosRenderPipeline::SourceDLSSG
         const auto r2Cfg = Reflex2Configuration();
         const bool wantWarp = r2Cfg.enabled &&
             (NeuralObjects::CurrentFirstPerson() || (r2Cfg.allowThirdPerson && NeuralObjects::CurrentPlayer()));
-        if (!wantNr && !wantWarp) { return true; }
-        auto* source = NeuralObjects::Current();
-        if (!source || objectMaskRefused_) { return true; }
-        // Masks are experimental: a mask texture that cannot be shared turns them
-        // off for the session and the frame continues with normal NR.
-        if (!EnsureGuide(source,objectMask_,DXGI_FORMAT_R32_FLOAT,extent,true)) {
-            if (FAILED(fault_)) { return false; }
-            objectMaskRefused_ = true;
-            logger::warn("[NR Objects] shared classification texture unavailable; object masks off for this session, normal NR continues");
+        auto copy = [&](ID3D11Texture2D* source, SharedTexture& guide, bool& refused, bool& current, const char* name) {
+            if (!source || refused) { return true; }
+            if (!EnsureGuide(source, guide, DXGI_FORMAT_R32_FLOAT, extent, true)) {
+                if (FAILED(fault_)) { return false; }
+                refused = true;
+                logger::warn("[{}] object mask unavailable for this session", name);
+                return true;
+            }
+            if (!Check(interop_.CopyInputRegion(source, guide, extent), name)) { return false; }
+            current = true;
             return true;
-        }
-        if (!Check(interop_.CopyInputRegion(source,objectMask_,extent),"NR object-classification copy")) { return false; }
-        objectMaskCurrent_ = wantNr;
-        reflex2ObjectsCurrent_ = wantWarp;
+        };
+        if (wantNr && !copy(NeuralObjects::Current(), objectMask_, objectMaskRefused_, objectMaskCurrent_,
+                "NR object-classification copy")) { return false; }
+        if (wantWarp && !copy(NeuralObjects::CurrentWarp(), warpObjectMask_, warpObjectMaskRefused_, reflex2ObjectsCurrent_,
+                "Frame Warp object-classification copy")) { return false; }
 #endif
         return true;
     }
@@ -1158,6 +1152,15 @@ namespace TheosRenderPipeline::SourceDLSSG
 	HRESULT Backend::BeforePresent(ID3D12Resource* a_source, ID3D12Resource* a_destination, DXGI_COLOR_SPACE_TYPE a_colorSpace)
 	{
 		if (!Ready()) { return FAILED(fault_) ? fault_ : E_UNEXPECTED; }
+		auto& warp = Reflex2::PostFgPresentHook::Get();
+		if (warp.Attached()) {
+			const auto settings = Reflex2Configuration();
+			if ((!settings.enabled || !settings.allowWithFrameGen) &&
+				!warp.SetEnabled(false, nullptr, nullptr, nullptr)) {
+				Check(E_FAIL, "retire Frame Warp on disable");
+				return fault_;
+			}
+		}
 		FinishScreenshot();
 		const auto frameStart = std::chrono::steady_clock::now();
 		const double frameInterval = lastHostFrame_ == std::chrono::steady_clock::time_point{} ? 0.0 :
@@ -1906,7 +1909,9 @@ namespace TheosRenderPipeline::SourceDLSSG
                 "Pascal presentation retirement bridge")) return false;
         }
 #endif
-		Reflex2::PostFgPresentHook::Get().Drain();
+		if (!Reflex2::PostFgPresentHook::Get().Drain()) {
+			return Check(E_FAIL, "retire Frame Warp before host changes");
+		}
 		xefgModelBeat_.Reset(); xefgBeatPaced_ = false;
 		lastHostFrame_ = {};
 		focusResumeGuard_.Reset();
@@ -2227,9 +2232,8 @@ namespace TheosRenderPipeline::SourceDLSSG
 			RequestProvider(provider_); return false;
 		}
 		if (request == FrameGenerationProvider::NVIDIA && NvidiaSwitchBlocked()) {
-			providerStatus_ = "NVIDIA switch needs a restart (NR started first); current presenter retained";
-			logger::warn("[FrameGeneration] NVIDIA frame generation needs a restart: NR started NVIDIA NGX before "
-				"Streamline in this session. Current presenter retained; save NVIDIA and restart, or switch before enabling NR.");
+			providerStatus_ = "NVIDIA switch needs a restart (NGX started first); current presenter retained";
+			logger::warn("[FrameGeneration] NGX started before Streamline. Save NVIDIA and restart to switch.");
 			RequestProvider(provider_); return false;
 		}
 		if (request == FrameGenerationProvider::ANR && !anr_.PreflightSwitch(providerStatus_)) {
@@ -2345,7 +2349,12 @@ namespace TheosRenderPipeline::SourceDLSSG
 	}
 	HRESULT Backend::ReleasePresenter(SwapChain& wrapper)
 	{
-		Reflex2::PostFgPresentHook::Get().Detach();
+		if (!Reflex2::PostFgPresentHook::Get().Detach()) {
+			Check(E_FAIL, "retire Frame Warp before presenter release");
+			return fault_;
+		}
+		reflex2Chain_ = nullptr;
+		reflex2Queue_.Reset();
 		if (const auto detached = anr_.Detach(); FAILED(detached)) {
 			return Check(detached, "detach the ANR presenting thread"), fault_;
 		}
@@ -2410,6 +2419,19 @@ namespace TheosRenderPipeline::SourceDLSSG
 			if (!providerSwitchPending_) {
 				return nativePresenterFallback_ || provider_ != FrameGenerationProvider::XeFG || CheckXeFG(xefg_.BeginFrame());
 			}
+			// A final asynchronous flip may have initialized NGX after preflight.
+			// Check again with the hook disarmed, before releasing the current owner.
+			if (RequestedProvider() == FrameGenerationProvider::NVIDIA && !nvidiaInitialized_ && !PascalSwitchSupport()) {
+				if (!Reflex2::PostFgPresentHook::Get().Drain()) {
+					return Check(E_FAIL, "retire Frame Warp before Streamline startup");
+				}
+				if (NvidiaSwitchBlocked()) {
+					providerSwitchPending_ = false;
+					RequestProvider(provider_);
+					providerStatus_ = "NVIDIA switch needs a restart (NGX started first); current presenter retained";
+					return nativePresenterFallback_ || provider_ != FrameGenerationProvider::XeFG || CheckXeFG(xefg_.BeginFrame());
+				}
+			}
 			replacementProvider_ = RequestedProvider();
 			replacementFrame_ = FrameIndex();
 			logger::info("[FrameGeneration] replacing presenter current={} requested={} depth={}->{} mfgRecreate={} tensorRecreate={}",
@@ -2459,7 +2481,8 @@ namespace TheosRenderPipeline::SourceDLSSG
 					capturedRealQueue = queue_;
 				}
 			} else {
-				Reflex2::NativeSwapChainCaptureScope capture(nativeFactory_.Get());
+				const bool streamline = !native && replacementProvider_ == FrameGenerationProvider::NVIDIA && !PascalSwitchSupport();
+				Reflex2::NativeSwapChainCaptureScope capture(streamline ? nativeFactory_.Get() : nullptr);
 				auto nativeDesc = presenterDesc_;
 				nativeDesc.BufferCount = 2;
 				nativeDesc.Flags &= ~UINT(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
@@ -2476,25 +2499,18 @@ namespace TheosRenderPipeline::SourceDLSSG
 			}
 			if (SUCCEEDED(created)) {
 				const bool pascalReplacement = !native && PascalSwitchSupport() && replacementProvider_ == FrameGenerationProvider::NVIDIA;
-				const bool proxyPresenter = !native && replacementProvider_ != FrameGenerationProvider::ANR && !pascalReplacement;
-				if ((!capturedRealChain || !capturedRealQueue) && !native && replacementProvider_ == FrameGenerationProvider::XeFG) {
-					// Same-provider XeFG rebuilds reuse replacementNative_ via ResizeBuffers1
-					// without calling IDXGIFactory2::CreateSwapChainForHwnd.
-					if (!capturedRealChain) { capturedRealChain = xefg_.NativeSwapChain(); }
-					if (!capturedRealQueue) { capturedRealQueue = xefg_.NativeQueue(); }
-				}
-				if (capturedRealChain && capturedRealQueue) {
-					AttachReflex2PostFgHook(capturedRealChain, capturedRealQueue.Get());
-				} else if (!proxyPresenter) {
-					ID3D12CommandQueue* directQueue = (!native && replacementProvider_ == FrameGenerationProvider::ANR) ? anr_.Queue() : queue_.Get();
+				if (!native && replacementProvider_ == FrameGenerationProvider::XeFG) {
+					reflex2Chain_ = xefg_.NativeSwapChain();
+					reflex2Queue_ = xefg_.NativeQueue();
+				} else if (native || replacementProvider_ == FrameGenerationProvider::ANR || pascalReplacement) {
+					reflex2Chain_ = replacement.Get();
+					reflex2Queue_ = !native && replacementProvider_ == FrameGenerationProvider::ANR ? anr_.Queue() : queue_.Get();
 #if defined(TRP_DLSSG_PASCAL)
-					if (pascalReplacement) { directQueue = nativePascalPresentQueue_.Get(); }
+					if (pascalReplacement) { reflex2Queue_ = nativePascalPresentQueue_; }
 #endif
-					AttachReflex2PostFgHook(replacement.Get(), directQueue);
 				} else {
-					logger::warn("[Reflex2] real DXGI swapchain capture missed for {} replacement presenter; post-FG hook disabled",
-						ProviderName(replacementProvider_));
-					Reflex2::PostFgPresentHook::Get().Detach();
+					reflex2Chain_ = capturedRealChain;
+					reflex2Queue_ = capturedRealQueue;
 				}
 				DXGI_SWAP_CHAIN_DESC attached{};
 				if (SUCCEEDED(replacement->GetDesc(&attached))) { presenterDesc_ = attached; }
@@ -2693,11 +2709,11 @@ namespace TheosRenderPipeline::SourceDLSSG
 	bool Backend::NvidiaSwitchBlocked() const
 	{
         if (PascalSwitchSupport()) return false; // Direct NGX owner never enters Streamline.
+		bool nrInitialized = false;
 #if !defined(TRP_NO_NEURAL_RENDERING)
-		return NvidiaSwitchNeedsRestart(nvidiaInitialized_, NeuralRendering::PublicNGXInitializedInProcess());
-#else
-		return false;
+		nrInitialized = NeuralRendering::PublicNGXInitializedInProcess();
 #endif
+		return NvidiaSwitchNeedsRestart(nvidiaInitialized_, nrInitialized, Reflex2::LatewarpPass::PublicNgxInitialized());
 	}
 
 	void Backend::ConfigureReflex2(const Reflex2::Settings& a_settings)
@@ -2727,8 +2743,15 @@ namespace TheosRenderPipeline::SourceDLSSG
 		return reflex2Settings_;
 	}
 
-	Reflex2::Telemetry Backend::Reflex2State() const
+	Reflex2::Telemetry Backend::Reflex2State()
 	{
+		// Discover an optional DLL on the first menu query or active frame.
+		bool needProbe;
+		{
+			std::scoped_lock lock(reflex2Mutex_);
+			needProbe = !reflex2ProbeDone_;
+		}
+		if (needProbe) { RefreshReflex2Probe(); }
 		const auto postFg = Reflex2::PostFgPresentHook::Get().Telemetry();
 		const auto rawCounts = Reflex2::RawMouseInput::Get().Snapshot();
 		std::scoped_lock lock(reflex2Mutex_);
@@ -2796,25 +2819,6 @@ namespace TheosRenderPipeline::SourceDLSSG
 		Reflex2::PostFgPresentHook::Get().ConfigureRuntime(probe, logDir);
 		logger::info("[Reflex2] runtime probe available={} summary={}",
 			probe.Available(), probe.Available() ? probe.summary : probe.rejectionReason);
-	}
-
-	void Backend::AttachReflex2PostFgHook(IDXGISwapChain* realChain, ID3D12CommandQueue* realQueue)
-	{
-		if (!device12_ || !realChain || !realQueue) { return; }
-		Reflex2::RuntimeProbeResult probeCopy;
-		bool needProbe = false;
-		{
-			std::scoped_lock lock(reflex2Mutex_);
-			needProbe = !reflex2ProbeDone_;
-			probeCopy = reflex2Probe_;
-		}
-		if (needProbe) {
-			RefreshReflex2Probe();
-			std::scoped_lock lock(reflex2Mutex_);
-			probeCopy = reflex2Probe_;
-		}
-		const auto logDir = PluginPaths::Directory() / L"TheosRenderPipeline" / L"Logs";
-		Reflex2::PostFgPresentHook::Get().Attach(device12_.Get(), realChain, realQueue, probeCopy, logDir);
 	}
 
 	void Backend::RecordReflex2Warp(ID3D12GraphicsCommandList* list, ID3D12Resource* destination,
@@ -2930,7 +2934,10 @@ namespace TheosRenderPipeline::SourceDLSSG
 				recordSkip("Paused while frame generation is active (AllowWithFrameGen=false)");
 				return;
 			}
-			if (!postFg.Attached()) {
+			if (!postFg.Attached() && (!reflex2Chain_ || !reflex2Queue_ ||
+				!postFg.SetEnabled(true, device12_.Get(), reflex2Chain_, reflex2Queue_.Get()))) {
+				// A failed attachment must leave the original presenter usable.
+				reflex2Chain_ = nullptr;
 				recordSkip("Post-FG hook unavailable on this presenter");
 				return;
 			}
@@ -2974,7 +2981,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 			fgParams.ui = warpUI;
 			fgParams.clean = (hdr10Layers || reflex2HudlessCurrent_) ? warpHudless : nullptr;
 			fgParams.objects = ((inFirstPerson || settings.allowThirdPerson) && reflex2ObjectsCurrent_)
-				? objectMask_.texture12.Get() : nullptr;
+				? warpObjectMask_.texture12.Get() : nullptr;
 
 			outPostFgSnapshotSlot = postFg.RecordFrameSnapshot(device12_.Get(), list, fgParams);
 			if (outPostFgSnapshotSlot < 0) {
@@ -3097,7 +3104,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		inputs.hudless = warpHudless;
 		inputs.depth = warpDepth;
 		inputs.objects = ((inFirstPerson || settings.allowThirdPerson) && reflex2ObjectsCurrent_)
-			? objectMask_.texture12.Get() : nullptr;
+			? warpObjectMask_.texture12.Get() : nullptr;
 		inputs.objectMaskGroup = inFirstPerson ? 1u : 2u;
 		inputs.ui = warpUI;
 		inputs.destination = destination;
