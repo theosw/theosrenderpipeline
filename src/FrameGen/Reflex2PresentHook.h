@@ -367,6 +367,9 @@ namespace TheosRenderPipeline::Reflex2
 
         void PublishFrameSnapshot(int snapshotSlot, ID3D12Fence* readyFence, UINT64 readyFenceValue);
 
+        // Render thread only, alongside snapshot allocation and retirement.
+        std::size_t AllocatedHudSnapshots() const noexcept;
+
         void Pause() noexcept
         {
             warpArmed_.store(false, std::memory_order_release);
@@ -433,6 +436,15 @@ namespace TheosRenderPipeline::Reflex2
             std::atomic<UINT64> lastReadFenceValue{ 0 };
             std::uint64_t seq{};
             bool valid{};
+
+            void ReleaseTextures()
+            {
+                depth.Reset();
+                ui.Reset();
+                clean.Reset();
+                objects.Reset();
+                hasUI = hasClean = hasObjects = false;
+            }
         };
 
         std::atomic<IDXGISwapChain*> activeChain_{ nullptr };

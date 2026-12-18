@@ -1427,7 +1427,8 @@ namespace
             D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&depth))));
         ComPtr<ID3D12Fence> ready;
         CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&ready))));
-        auto publish = [&](unsigned id, UINT64 target, ID3D12Resource* ui = nullptr, bool openDialogue = false) {
+        auto publish = [&](unsigned id, UINT64 target, ID3D12Resource* ui = nullptr, bool openDialogue = false,
+                           ID3D12Resource* clean = nullptr, bool tagged = true) {
             ComPtr<ID3D12CommandAllocator> alloc;
             ComPtr<ID3D12GraphicsCommandList> list;
             CHECK(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))));
@@ -1435,9 +1436,13 @@ namespace
                 nullptr, IID_PPV_ARGS(&list))));
             PostFgFrameParams params{};
             params.source = id;
-            params.tagged = true;
+            params.tagged = tagged;
+            params.allowBurstMode = false;
+            params.expectedMultiplier = clean ? 4 : 1;
             params.depth = depth.Get();
             params.ui = ui;
+            params.clean = clean;
+            params.compositedUI = clean != nullptr;
             params.curCamera = MakeTestCamera();
             params.settings.testYawDegrees = 1.0f;
             const int slot = hook.RecordFrameSnapshot(device.Get(), list.Get(), params);
@@ -1452,6 +1457,7 @@ namespace
             if (openDialogue) { hook.PauseForDialogue(); }
             // Control availability independently of actual copy retirement.
             hook.PublishFrameSnapshot(slot, ready.Get(), target);
+            return slot;
         };
         auto flip = [&](unsigned source) {
             ScopedOutput tag({ source, 0, 1, false });
@@ -1484,15 +1490,69 @@ namespace
         CHECK(enable(false));
         CHECK(vt[8] == present && vt[22] == present1);
 
+        // Feed untagged x4 batches through the actual swapchain hook. In steady
+        // state only the current and previous real frames and a writer are needed.
+        CHECK(enable(true));
+        ComPtr<ID3D12Resource> composed, clean;
+        td.Format = sc.Format;
+        for (auto* target : { composed.GetAddressOf(), clean.GetAddressOf() }) {
+            CHECK(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &td,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(target))));
+        }
+        ComPtr<ID3D12Fence> retired;
+        CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&retired))));
+        auto publishCS = [&](unsigned id, UINT64 target, bool tagged = false) {
+            return publish(id, target, composed.Get(), false, clean.Get(), tagged);
+        };
+        const auto start = hook.Telemetry();
+        for (unsigned frame = 1; frame <= 12; ++frame) {
+            publishCS(frame, 1);
+            for (int i = 0; i < 4; ++i) { chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT); }
+            CHECK(SUCCEEDED(queue->Signal(retired.Get(), frame)));
+            CHECK(SUCCEEDED(retired->SetEventOnCompletion(frame, nullptr)));
+        }
+        CHECK(hook.Telemetry().warpedPresents == start.warpedPresents + 48);
+        std::printf("CS untagged x4: %zu HUD copies after 12 retired batches\n", hook.AllocatedHudSnapshots());
+        CHECK(hook.AllocatedHudSnapshots() == 3);
+        CHECK(hook.Drain());
+
+        // Simulate a backed-up producer. Even snapshots dropped from the FIFO
+        // may still be in flight. The entire eight-slot capacity must remain.
+        unsigned occupied = 0;
+        for (unsigned i = 0; i < 8; ++i) {
+            const int slot = publishCS(20 + i, i == 7 ? 3 : 2);
+            if (slot >= 0 && slot < 8) { occupied |= 1u << slot; }
+        }
+        CHECK(occupied == 0xff && hook.AllocatedHudSnapshots() == 8);
+        CHECK(SUCCEEDED(ready->Signal(2)));
+        // A menu invalidates the FIFO. The last copy's outstanding producer
+        // fence must still prevent both trimming and reuse until signalled.
+        hook.Pause();
+        for (unsigned i = 0; i < 320; ++i) { publishCS(30 + i, 2); }
+        CHECK(hook.AllocatedHudSnapshots() == 4);
+        CHECK(SUCCEEDED(ready->Signal(3)));
+        for (unsigned i = 0; i < 8; ++i) { publishCS(350 + i, 3); }
+        CHECK(hook.AllocatedHudSnapshots() == 3);
+        std::printf("CS backlog: 8 slots available, %zu retained after retirement\n", hook.AllocatedHudSnapshots());
+        CHECK(enable(false));
+        CHECK(hook.AllocatedHudSnapshots() == 0);
+
+        // Tagged providers can request a source that fell out of the FIFO.
+        CHECK(enable(true));
+        for (unsigned i = 0; i < 8; ++i) { publishCS(400 + i, 3, true); }
+        const auto taggedStart = hook.Telemetry();
+        CHECK(flip(400).warpedPresents == taggedStart.warpedPresents + 1);
+        CHECK(enable(false));
+
         CHECK(enable(true));
         // Opening dialogue after recording must suppress the pending warp
         // but retain the producer fence even for a discarded snapshot.
-        publish(14, 2, nullptr, true);
+        publish(14, 4, nullptr, true);
         CHECK(flip(14).skipNoSnapshot == skipped.skipNoSnapshot);
         CHECK(!hook.Drain());
         CHECK(!hook.Detach());
         CHECK(hook.Telemetry().retirementFault && hook.Attached());
-        CHECK(SUCCEEDED(ready->Signal(2)));
+        CHECK(SUCCEEDED(ready->Signal(4)));
         CHECK(!enable(true));
         CHECK(!enable(false));
         std::puts("Exercised native Present, tagged guides, disable and retirement failure");

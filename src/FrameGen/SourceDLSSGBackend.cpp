@@ -2910,12 +2910,12 @@ namespace TheosRenderPipeline::SourceDLSSG
 				const auto st = Reflex2State();
 				const auto pf = postFg.Telemetry();
 				logger::info("[Reflex2] stats warped={} fgWarped={} fgSkip={}(lock={} noSnap={} busy={} fail={}) skipped={} rawPkts={} polls={} "
-					"calX={:.4f}(r2={:.2f},lag={},n={}) calY={:.4f}(r2={:.2f},lag={},n={}) last=({:+.2f},{:+.2f}) status={}",
+					"calX={:.4f}(r2={:.2f},lag={},n={}) calY={:.4f}(r2={:.2f},lag={},n={}) last=({:+.2f},{:+.2f}) hudCopies={} status={}",
 					st.warpedFrames, st.fgWarpedFrames, pf.skippedPresents, pf.skipLock, pf.skipNoSnapshot, pf.skipSlotBusy, pf.skipPassFailed,
 					st.skippedFrames, st.rawPackets, st.gamePolls,
 					st.degPerCountX, st.r2X, st.lagX, st.samplesX,
 					st.degPerCountY, st.r2Y, st.lagY, st.samplesY,
-					st.lastYawDegrees, st.lastPitchDegrees, st.status);
+					st.lastYawDegrees, st.lastPitchDegrees, postFg.AllocatedHudSnapshots(), st.status);
 			}
 		};
 

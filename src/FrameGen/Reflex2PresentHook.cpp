@@ -746,6 +746,11 @@ void main(uint3 id : SV_DispatchThreadID)
         return false;
     }
 
+    std::size_t PostFgPresentHook::AllocatedHudSnapshots() const noexcept
+    {
+        return std::count_if(snapshots_.begin(), snapshots_.end(), [](const auto& s) { return s.ui != nullptr; });
+    }
+
     int PostFgPresentHook::RecordFrameSnapshot(ID3D12Device* device, ID3D12GraphicsCommandList* list,
         const PostFgFrameParams& params)
     {
@@ -756,6 +761,7 @@ void main(uint3 id : SV_DispatchThreadID)
         }
 
         int chosen = -1;
+        SnapshotSlot* idle = nullptr;
         {
             std::scoped_lock flock(fifoMutex_);
             if (!activeChain_.load(std::memory_order_acquire)) { return -1; }
@@ -775,6 +781,9 @@ void main(uint3 id : SV_DispatchThreadID)
 
             const int pinnedRead = readingSlot_.load(std::memory_order_acquire);
             const int pinnedPrev = readingPrevSlot_.load(std::memory_order_acquire);
+            // A failed queue signal publishes the fault before dropping the
+            // read pins. Never recycle those textures without a retirement fence.
+            if (retirementFault_.load(std::memory_order_acquire)) { return -1; }
             auto slotInUse = [&](int idx) {
                 if (idx == activeBatchSlot_ || idx == lastCompletedSlot_ || idx == prevRealSlot_ ||
                     idx == pinnedRead || idx == pinnedPrev) { return true; }
@@ -785,25 +794,50 @@ void main(uint3 id : SV_DispatchThreadID)
             };
 
             const UINT64 presentCompleted = fence_ ? fence_->GetCompletedValue() : UINT64_MAX;
-            for (std::size_t attempt = 0; attempt < kSnapshotSlots; ++attempt) {
-                const std::size_t candidate = (recordCursor_ + attempt) % kSnapshotSlots;
-                if (slotInUse(static_cast<int>(candidate))) { continue; }
+            auto reusable = [&](std::size_t candidate) {
+                if (slotInUse(static_cast<int>(candidate))) { return false; }
                 const auto& s = snapshots_[candidate];
                 const UINT64 readVal = s.lastReadFenceValue.load(std::memory_order_acquire);
                 if (readVal != 0 && (presentCompleted == UINT64_MAX || presentCompleted < readVal)) {
-                    continue;
+                    return false;
                 }
                 if (s.readyFence) {
                     const UINT64 readyDone = s.readyFence->GetCompletedValue();
-                    if (readyDone == UINT64_MAX || readyDone < s.readyFenceValue) { continue; }
+                    if (readyDone == UINT64_MAX || readyDone < s.readyFenceValue) { return false; }
                 }
+                return true;
+            };
+            // Untagged flips only use the FIFO and pinned history. Fill from the
+            // front so a steady stream reuses its textures before growing the pool.
+            // Tagged flips can still look up older sources outside the FIFO.
+            const bool compact = params.compositedUI && !params.tagged;
+            const auto first = compact ? 0 : recordCursor_;
+            for (std::size_t attempt = 0; attempt < kSnapshotSlots; ++attempt) {
+                const std::size_t candidate = (first + attempt) % kSnapshotSlots;
+                if (!reusable(candidate)) { continue; }
                 chosen = static_cast<int>(candidate);
                 recordCursor_ = (candidate + 1) % kSnapshotSlots;
                 snapshots_[candidate].valid = false;
                 break;
             }
+
+            // A brief backlog needn't keep extra full-resolution pairs resident
+            // all session. Check one slot per publication and give it 300 real
+            // frames of disuse before releasing it, under the same fence rules.
+            if (compact && chosen >= 0) {
+                const auto idx = nextSnapshotSeq_ % kSnapshotSlots;
+                auto& s = snapshots_[idx];
+                if (idx != static_cast<std::size_t>(chosen) && s.depth && s.params.compositedUI &&
+                    !s.params.tagged && nextSnapshotSeq_ - s.seq >= 300 && reusable(idx)) {
+                    s.valid = false;
+                    idle = &s;
+                }
+            }
         }
         if (chosen < 0) { return -1; }
+        // The invalidated slot is no longer selectable. Keep driver calls out
+        // of the critical section shared with the present thread.
+        if (idle) { idle->ReleaseTextures(); }
 
         if (FAILED(EnsureSnapshotTextures(device, static_cast<std::size_t>(chosen),
                 params.depth, params.ui, params.clean, params.objects))) {
@@ -935,15 +969,9 @@ void main(uint3 id : SV_DispatchThreadID)
             prevRealSlot_ = -1;
             flipInBatch_ = 0;
             for (auto& s : snapshots_) {
-                s.depth.Reset();
-                s.ui.Reset();
-                s.clean.Reset();
-                s.objects.Reset();
+                s.ReleaseTextures();
                 s.readyFence.Reset();
                 s.readyFenceValue = 0;
-                s.hasUI = false;
-                s.hasClean = false;
-                s.hasObjects = false;
                 s.valid = false;
                 s.seq = 0;
                 s.lastReadFenceValue.store(0, std::memory_order_release);
