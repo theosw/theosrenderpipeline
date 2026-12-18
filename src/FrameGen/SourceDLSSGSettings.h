@@ -1,6 +1,7 @@
 #pragma once
 #include "NeuralBackend.h"
 
+#include <algorithm>
 #include <string>
 #include <string_view>
 
@@ -40,6 +41,19 @@ namespace TheosRenderPipeline::SourceDLSSG
 		bool xefgFrameTime{ true };
 		// Optional private Universal backend; runtime selection needs a restart.
 		bool xefgTensorCores{ false };
+		// Experimental: run the XeFG presenter slot on AMD FSR frame generation
+		// (FidelityFX SDK 2.4 frame-generation swapchain) instead of Intel XeFG. Restart.
+		bool xefgUseAMD{ false };
+		// AMD frame generation tuning (XeFGUseAMD only). Restart to apply.
+		// Async: generation on AMD's async compute queue. Pacing: FfxApiSwapchainFramePacingTuning.
+		// Defaults are the values measured best on RDNA4 under Proton.
+		bool xefgAMDAsync{ true };
+		bool xefgAMDHybridSpin{ true };
+		bool xefgAMDWaitOnFence{ true };
+		float xefgAMDSafetyMarginMs{ 0.5f };
+		float xefgAMDVarianceFactor{ 0.1f };
+		// Detailed [FSRFG] log: hitch dumps and a summary every 600 presents.
+		bool xefgAMDDiagnostics{ false };
 		// XeFG x3/x4 with VSync: space generated frames evenly in software when
 		// NVIDIA flip metering is unavailable. Costs base FPS; recreates XeFG.
 		bool xefgEvenPacing{ false };
@@ -123,6 +137,13 @@ namespace TheosRenderPipeline::SourceDLSSG
 		}
 		value.xefgFrameTime = ini.GetBoolValue("FrameGeneration", "XeFGFrameTime", true);
 		value.xefgTensorCores = ini.GetBoolValue("FrameGeneration", "XeFGTensorCores", false);
+		value.xefgUseAMD = ini.GetBoolValue("FrameGeneration", "XeFGUseAMD", false);
+		value.xefgAMDAsync = ini.GetBoolValue("FrameGeneration", "XeFGAMDAsync", true);
+		value.xefgAMDHybridSpin = ini.GetBoolValue("FrameGeneration", "XeFGAMDHybridSpin", true);
+		value.xefgAMDWaitOnFence = ini.GetBoolValue("FrameGeneration", "XeFGAMDWaitOnFence", true);
+		value.xefgAMDSafetyMarginMs = std::clamp(static_cast<float>(ini.GetDoubleValue("FrameGeneration", "XeFGAMDSafetyMarginMs", 0.5)), 0.0f, 5.0f);
+		value.xefgAMDVarianceFactor = std::clamp(static_cast<float>(ini.GetDoubleValue("FrameGeneration", "XeFGAMDVarianceFactor", 0.1)), 0.0f, 1.0f);
+		value.xefgAMDDiagnostics = ini.GetBoolValue("FrameGeneration", "XeFGAMDDiagnostics", false);
 		value.xefgEvenPacing = ini.GetBoolValue("FrameGeneration", "XeFGEvenPacing", false);
 		value.fsrWatermark = ini.GetBoolValue("Upscaling", "FSRWatermark", false);
 		value.communityLens = SanitizeCommunityLens(ini.GetLongValue("CommunityShaders", "LensEffects",
@@ -228,6 +249,13 @@ namespace TheosRenderPipeline::SourceDLSSG
 		ini.SetLongValue("FrameGeneration", "OutputFPSLimit", value.outputFPSLimit);
 		ini.SetBoolValue("FrameGeneration", "XeFGFrameTime", value.xefgFrameTime);
 		ini.SetBoolValue("FrameGeneration", "XeFGTensorCores", value.xefgTensorCores);
+		ini.SetBoolValue("FrameGeneration", "XeFGUseAMD", value.xefgUseAMD);
+		ini.SetBoolValue("FrameGeneration", "XeFGAMDAsync", value.xefgAMDAsync);
+		ini.SetBoolValue("FrameGeneration", "XeFGAMDHybridSpin", value.xefgAMDHybridSpin);
+		ini.SetBoolValue("FrameGeneration", "XeFGAMDWaitOnFence", value.xefgAMDWaitOnFence);
+		ini.SetDoubleValue("FrameGeneration", "XeFGAMDSafetyMarginMs", value.xefgAMDSafetyMarginMs);
+		ini.SetDoubleValue("FrameGeneration", "XeFGAMDVarianceFactor", value.xefgAMDVarianceFactor);
+		ini.SetBoolValue("FrameGeneration", "XeFGAMDDiagnostics", value.xefgAMDDiagnostics);
 		ini.SetBoolValue("FrameGeneration", "XeFGEvenPacing", value.xefgEvenPacing);
 		ini.SetBoolValue("Upscaling", "FSRWatermark", value.fsrWatermark);
 		ini.SetLongValue("CommunityShaders", "LensEffects", static_cast<long>(value.communityLens));

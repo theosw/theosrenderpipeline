@@ -156,6 +156,9 @@ namespace TheosRenderPipeline
     }
     HRESULT XeFGPresenter::Probe(ID3D12Device* device, const std::filesystem::path& directory, bool tensorRequested)
     {
+        // The backend is chosen while nothing is live and kept for the process.
+        if (!initialized_ && !fg_ && !ll_ && !ffxSwap_ && !llModule_) { amd_ = AMDBackendRequested(); }
+        if (amd_) { probedTensorRequest_ = snapshot_.tensorRequested = tensorRequested; return AmdProbe(device); }
         probedTensorRequest_ = snapshot_.tensorRequested = tensorRequested;
         // The helper is selected once, before the tensor SDK copy first loads.
         if (tensorRequested && !tensorChoiceMade_) {
@@ -205,6 +208,7 @@ namespace TheosRenderPipeline
         const DXGI_SWAP_CHAIN_DESC& desc, bool inverted, IDXGISwapChain** swapchain, std::uint32_t lastApplicationFrame, XeFGOptions options,
         ID3D12PipelineLibrary* pipelines, IDXGISwapChain* existingNative, bool vsyncCadence)
     {
+        if (amd_) { return AmdCreate(device, queue, factory, desc, inverted, swapchain, lastApplicationFrame, existingNative); }
         if (!swapchain) { return E_POINTER; }
         *swapchain = nullptr;
         if (!apiReady_ || initialized_ || fg_ || ll_ || !device || !queue || !factory || !SupportsFormat(desc.BufferDesc.Format)) { return E_INVALIDARG; }
@@ -336,6 +340,7 @@ namespace TheosRenderPipeline
         frameIntervalMs_ = lastFrameBegin_ == std::chrono::steady_clock::time_point{} ? 0.0f :
             std::chrono::duration<float, std::milli>(now - lastFrameBegin_).count();
         lastFrameBegin_ = now;
+        if (amd_) { snapshot_.sleepMs = 0; frameBegun_ = true; return S_OK; }
         auto hr = LL(xellSleep_(ll_, snapshot_.frameId), "sleep");
         snapshot_.sleepMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - now).count();
         if (FAILED(hr) || FAILED(hr = LL(xellAddMarkerData_(ll_, snapshot_.frameId, XELL_SIMULATION_START), "simulation start"))) { return hr; }
@@ -344,6 +349,11 @@ namespace TheosRenderPipeline
     HRESULT XeFGPresenter::SetDebugView(bool onlyGenerated, bool tagGenerated)
     {
         if (!initialized_) { return S_OK; }
+        if (amd_) { // Applied by the next configure.
+            debugOnlyGenerated_ = snapshot_.onlyGenerated = onlyGenerated;
+            debugTagGenerated_ = snapshot_.tagGenerated = tagGenerated;
+            return S_OK;
+        }
         HRESULT hr = S_OK;
         if (onlyGenerated != debugOnlyGenerated_) {
             if (FAILED(hr = FG(xefgSwapChainEnableDebugFeature_(fg_, XEFG_SWAPCHAIN_DEBUG_FEATURE_SHOW_ONLY_INTERPOLATION,
@@ -359,7 +369,7 @@ namespace TheosRenderPipeline
     }
     void XeFGPresenter::SetSceneChangeThreshold(float threshold)
     {
-        if (!initialized_ || sceneChangeThreshold_ == threshold) { return; }
+        if (!initialized_ || amd_ || sceneChangeThreshold_ == threshold) { return; }
         // Recorded before the call so a refused value is reported once, not every frame.
         sceneChangeThreshold_ = threshold;
         if (!xefgSwapChainSetSceneChangeThreshold_) {
@@ -384,6 +394,7 @@ namespace TheosRenderPipeline
     HRESULT XeFGPresenter::Prepare(const sl::Constants& c, bool frameTime)
     {
         if (!frameBegun_ || snapshot_.prepared) { return E_UNEXPECTED; }
+        if (amd_) { ffxCamera_ = c; }
         // CameraHistory already validates these bases and rebuilds an absolute
         // view from the camera position. Reproduce that same row-major view;
         // do not advance a second camera history for the other provider.
@@ -411,6 +422,7 @@ namespace TheosRenderPipeline
     HRESULT XeFGPresenter::BeforePresent(ID3D12GraphicsCommandList* list, ID3D12Resource* motion,
         ID3D12Resource* depth, ID3D12Resource* hudless, ID3D12Resource* ui, bool enabled, bool uiComposition, std::uint32_t outputIntervalUs, std::uint32_t generatedFrames)
     {
+        if (amd_) { (void)ui; (void)uiComposition; (void)outputIntervalUs; (void)generatedFrames; return AmdBeforePresent(list, motion, depth, hudless, enabled); }
         if (!frameBegun_ || presentPending_) { return E_UNEXPECTED; }
         const bool generate = enabled && snapshot_.prepared && motion && depth && hudless;
         if (ui && hudless) {
@@ -462,6 +474,7 @@ namespace TheosRenderPipeline
     HRESULT XeFGPresenter::FinalizePresent()
     {
         if (!frameBegun_ || presentPending_) { return E_UNEXPECTED; }
+        if (amd_) { presentPending_ = true; return S_OK; }
         auto hr = LL(xellAddMarkerData_(ll_, snapshot_.frameId, XELL_RENDERSUBMIT_END), "render end");
         if (FAILED(hr) ||
             FAILED(hr = FG(xefgSwapChainSetPresentId_(fg_, snapshot_.frameId), "present identity")) ||
@@ -470,6 +483,7 @@ namespace TheosRenderPipeline
     }
     HRESULT XeFGPresenter::AfterPresent(HRESULT result)
     {
+        if (amd_) { return AmdAfterPresent(result); }
         if (FAILED(result)) { return result; }
         if (!presentPending_) { return E_UNEXPECTED; }
         auto hr = LL(xellAddMarkerData_(ll_, snapshot_.frameId, XELL_PRESENT_END), "present end");
@@ -511,12 +525,18 @@ namespace TheosRenderPipeline
     HRESULT XeFGPresenter::Disable()
     {
         if (!initialized_) { return S_OK; }
+        if (amd_) {
+            const auto disabled = ffxConfigured_ ? AmdConfigure(false, nullptr) : S_OK;
+            if (SUCCEEDED(disabled)) { snapshot_.enabled = ffxGenerating_ = false; }
+            return disabled;
+        }
         auto hr = FG(xefgSwapChainSetEnabled_(fg_, 0), "disable before retirement");
         if (SUCCEEDED(hr)) { snapshot_.enabled = false; ResetPacing(); }
         return hr;
     }
     HRESULT XeFGPresenter::Destroy()
     {
+        if (amd_) { return AmdDestroy(); }
         if (factoryCapture_) { factoryCapture_->ReleaseNative(); }
         if (fg_) {
             const auto hr = FG(xefgSwapChainDestroy_(fg_), "destroy presenter and internal work");

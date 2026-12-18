@@ -79,8 +79,13 @@ namespace TheosRenderPipeline
         }
         directory_ = PluginPaths::Normalize(directory);
         for (const auto* name : {L"amd_fidelityfx_loader_dx12.dll", L"amd_fidelityfx_upscaler_dx12.dll", L"amd_fidelityfx_dx12.dll"}) {
-            if (GetModuleHandleW(name)) { status_ = "another owner loaded " + PluginPaths::ToUtf8(name); return E_UNEXPECTED; }
+            const auto loaded = GetModuleHandleW(name);
+            if (!loaded) { continue; }
+            // TRP's own FSR frame generation may have opened this same runtime first.
+            const bool ours = !forceFSR4 && PluginPaths::EqualPath(PluginPaths::ModulePath(loaded).parent_path(), directory_);
+            if (!ours) { status_ = "another owner loaded " + PluginPaths::ToUtf8(name); return E_UNEXPECTED; }
         }
+        if (!forceFSR4) { module_ = GetModuleHandleW(L"amd_fidelityfx_loader_dx12.dll"); }
 #if defined(TRP_FSR4_FORCE_UNIVERSAL)
         if (forceFSR4) {
             // Exact-hash runtime, patched in memory before AMD's first query.

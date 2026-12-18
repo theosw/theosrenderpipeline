@@ -16,6 +16,8 @@
 #include "XeFGOptions.h"
 #include "XeFGTensorRuntime.h"
 #include "PresenterFactory.h"
+#include "../../extern/fidelityfx-api/Kits/FidelityFX/framegeneration/include/ffx_framegeneration.h"
+#include "../../extern/fidelityfx-api/Kits/FidelityFX/framegeneration/include/dx12/ffx_api_framegeneration_dx12.h"
 
 namespace TheosRenderPipeline
 {
@@ -41,9 +43,25 @@ namespace TheosRenderPipeline
     // ONLY_NOW tags copy inputs on the caller's command list; the host retires
     // that submission before reusing shared producer textures. Destroy retires
     // the SDK's private work; a host fence alone does not prove that retirement.
+    // Experimental AMD backend (XeFGUseAMD=true): the same presenter slot and
+    // host contract, driven by AMD's FidelityFX SDK 2.4 frame-generation
+    // swapchain instead of Intel XeFG/XeLL. Chosen at Probe; restart to change.
     class XeFGPresenter final
     {
     public:
+        static void RequestAMDBackend(bool requested);
+        static bool AMDBackendRequested();
+        struct AMDTuning
+        {
+            bool async{true};
+            bool hybridSpin{true};
+            bool waitOnFence{true};
+            float safetyMarginMs{0.5f};
+            float varianceFactor{0.1f};
+            bool diagnostics{}; // per-frame timings, hitch dumps, 10 s summaries
+        };
+        static void RequestAMDTuning(const AMDTuning& tuning);
+        bool UsingAMD() const { return amd_; }
         HRESULT Probe(ID3D12Device* device, const std::filesystem::path& directory, bool tensorRequested = false);
         void SetLogger(void (*callback)(const char*)) { log_ = callback; }
         HRESULT Create(ID3D12Device* device, ID3D12CommandQueue* queue, IDXGIFactory* factory,
@@ -52,7 +70,7 @@ namespace TheosRenderPipeline
             IDXGISwapChain* existingNative = nullptr, bool vsyncCadence = false);
         HRESULT BeginFrame();
         IDXGISwapChain* NativeSwapChain() const { return factoryCapture_ ? factoryCapture_->Native() : nullptr; }
-        bool HasContext() const { return fg_ != nullptr; }
+        bool HasContext() const { return fg_ != nullptr || ffxSwap_ != nullptr; }
         bool HasLatencyContext() const { return ll_ != nullptr; }
         // frameTime sends the measured interval between application frames as
         // frameRenderTime; otherwise Intel uses its own estimate.
@@ -78,8 +96,8 @@ namespace TheosRenderPipeline
         bool Initialized() const { return initialized_; }
         // The SDK copy the next Create uses, which Probe chose: Intel's own folder
         // or the tensor bundle. Both stay loaded once used and share one XeLL.
-        HMODULE RuntimeModule() const { const auto wanted = LoadedRuntime(wanted_); return wanted ? wanted : fgModule_; }
-        const char* PipelineCacheName() const { return wantTensor_ ? "xefg-tensor-v1" : "xefg"; }
+        HMODULE RuntimeModule() const { if (amd_) { return ffxModule_; } const auto wanted = LoadedRuntime(wanted_); return wanted ? wanted : fgModule_; }
+        const char* PipelineCacheName() const { return amd_ ? "fsrfg" : wantTensor_ ? "xefg-tensor-v1" : "xefg"; }
         bool TensorWanted() const { return wantTensor_; }
         bool TensorInUse() const { return usingTensor_; }
         // The tensor request the last Probe saw; a different request needs a new presenter.
@@ -97,6 +115,42 @@ namespace TheosRenderPipeline
         void SetFlipMetering(bool enabled) { tensor_.SetFlipMetering(enabled); }
         static bool SupportsFormat(DXGI_FORMAT format);
     private:
+        // AMD backend.
+        HRESULT FX(ffxReturnCode_t result, const char* operation);
+        HRESULT AmdProbe(ID3D12Device* device);
+        HRESULT AmdCreate(ID3D12Device* device, ID3D12CommandQueue* queue, IDXGIFactory* factory,
+            const DXGI_SWAP_CHAIN_DESC& desc, bool inverted, IDXGISwapChain** swapchain, std::uint32_t lastApplicationFrame,
+            IDXGISwapChain* existingNative);
+        HRESULT AmdFrameGeneration(ID3D12Resource* depth, ID3D12Resource* motion, DXGI_FORMAT hudlessFormat);
+        HRESULT AmdCopy(ID3D12GraphicsCommandList* list, ID3D12Resource* source, Microsoft::WRL::ComPtr<ID3D12Resource>& target);
+        HRESULT AmdConfigure(bool generate, ID3D12Resource* hudless);
+        HRESULT AmdBeforePresent(ID3D12GraphicsCommandList* list, ID3D12Resource* motion, ID3D12Resource* depth,
+            ID3D12Resource* hudless, bool enabled);
+        HRESULT AmdAfterPresent(HRESULT result);
+        HRESULT AmdDestroy();
+        bool amd_{};
+        HMODULE ffxModule_{};
+        PfnFfxCreateContext ffxCreate_{};
+        PfnFfxDestroyContext ffxDestroy_{};
+        PfnFfxConfigure ffxConfigure_{};
+        PfnFfxDispatch ffxDispatch_{};
+        PfnFfxQuery ffxQuery_{};
+        ffxContext ffxSwap_{}, ffxFg_{};
+        IDXGISwapChain4* ffxProxy_{}; // One reference, released after the swapchain context.
+        ID3D12Device* ffxDevice_{};
+        // AMD keeps descriptor pointers until destruction.
+        ffxCreateContextDescFrameGeneration ffxFgDesc_{};
+        ffxCreateBackendDX12Desc ffxBackend_{};
+        ffxCreateContextDescFrameGenerationVersion ffxFgVersion_{};
+        ffxCreateContextDescFrameGenerationHudless ffxHudlessDesc_{};
+        DXGI_FORMAT ffxFormat_{}, ffxHudlessFormat_{};
+        UINT ffxWidth_{}, ffxHeight_{};
+        bool ffxInverted_{}, ffxDisplayMotion_{}, ffxFgFailed_{}, ffxGenerating_{}, ffxConfigured_{};
+        // Indexed by frameId % kFfxHudlessRing; the size and the modulus must agree.
+        static constexpr unsigned kFfxHudlessRing = 3;
+        Microsoft::WRL::ComPtr<ID3D12Resource> ffxHudless_[kFfxHudlessRing];
+        sl::Constants ffxCamera_{};
+        std::uint64_t ffxPrepares_{}, ffxPrepareFailures_{};
         HRESULT FG(xefg_swapchain_result_t result, const char* operation);
         HRESULT LL(xell_result_t result, const char* operation);
         // Loads a folder's libxess_fg beside any already loaded; never switches.
