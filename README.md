@@ -2,13 +2,12 @@
 
 Rendering integration for Skyrim: NVIDIA DLSS/DLAA and frame generation,
 experimental Intel XeSS upscaling and XeFG frame generation, optional Neural
-Rendering (NR), and native-resolution menus and HUD. Current version:
-**0.7.9**, fixing invisible third-party D3D11/ImGui overlays that query
-`IDXGISwapChain::GetDevice()` under ENB (such as Resonance Hub v2.1.1) by
-routing `IID_ID3D11Device` to the registered game-facing device whose immediate
-context carries TRP's native UI hooks, on top of 0.7.8's `WorldAttachedUI`
-floating quest marker reprojection and alt-tab/focus-loss/occlusion frame
-generation suspension.
+Rendering (NR), and native-resolution menus and HUD.
+
+**0.8.0 — Frame Warp** adds an experimental way to reduce mouse lag, with
+frame generation on or off. Open **Frame generation** to try the built-in TRP
+shader or NVIDIA Reflex 2. Frame Warp is off by default.
+
 See [CHANGELOG.md](CHANGELOG.md) for release changes.
 
 Universal adds experimental Neural Rendering on GTX 10 (Pascal, sm_61), using

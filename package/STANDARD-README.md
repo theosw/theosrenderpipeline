@@ -1,4 +1,9 @@
-# Theo's Render Pipeline — Standard, 0.7.9
+# Theo's Render Pipeline — Standard, 0.8.0
+
+Version 0.8.0 adds experimental Frame Warp. It works with frame generation
+on or off and starts disabled. In **Frame generation**, choose **TRP** for
+the built-in shader or **NVIDIA Reflex 2** if you have a compatible runtime.
+Neither edition includes `nvngx_latewarp.dll`.
 
 Version 0.7.9 fixes invisible third-party D3D11/ImGui overlays (such as
 Resonance Hub v2.1.1) that obtain their device via `IDXGISwapChain::GetDevice()`
@@ -369,7 +374,7 @@ an RTX 4080 SUPER: ordinary 6.8.0.2158 and full add-on 6.8.0.2155, with
 early NR and x4. Sky Reflection Fix's ReShade registration was excluded;
 Rumble passed a separate initial test. Combined third-party add-ons,
 Standard gameplay and CS with ReShade remain unverified. These were earlier
-development builds; the exact 0.7.9 package has not been tested with ReShade.
+development builds; the exact 0.8.0 package has not been tested with ReShade.
 
 MartysMods ReGrade+ (ReShade 6.6 or newer) used to crash the game while TRP
 started ReShade: it prepares itself only in a device event that ReShade does not
@@ -431,7 +436,7 @@ rendering dimensions.
 ## With the Universal edition
 
 For the RTX 40 MFG unlock or experimental RTX 20/30 support, install the matching
-0.7.9 Universal ZIP after Standard in MO2's left pane. Let Universal win file conflicts. Universal uses
+0.8.0 Universal ZIP after Standard in MO2's left pane. Let Universal win file conflicts. Universal uses
 the NVIDIA runtimes included here, including NR.
 
 Both editions contain settings files; the later mod's files win. Switching

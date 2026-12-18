@@ -1,5 +1,12 @@
-# Unreleased
+# 0.8.0 — Frame Warp
 
+- Added experimental Frame Warp to Standard and Universal. It uses your latest
+  mouse movement to adjust the view just before display, with frame generation
+  on or off. Frame Warp is disabled by default. Choose **TRP** for the built-in
+  shader or **NVIDIA Reflex 2** with a compatible NVIDIA runtime you supply.
+- Reworked the Frame generation tab. You can adjust mouse lead, limit the
+  angle of each correction and enable third-person support. Click **Dynamic**
+  again to edit the target FPS.
 - Universal adds experimental DLSS-G x2, x3 and x4 for GTX 10. XeFG remains
   the default. Select **DLSS-G (GTX 10, experimental)** under **Frame generation**
   and apply. Requires 8-bit SDR at 1920×1080 or 2560×1440, HAGS, NVIDIA R580
