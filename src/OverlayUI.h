@@ -61,6 +61,7 @@ private:
     int CountStagedChanges() const;
     void ApplySettingsDraft(bool a_saveAsDefault);
     void RequestFrameGeneration(bool enabled);
+    void ConfigureBottledMotionLive(bool enabled);
     void ConfigureReflex2Live(const TheosRenderPipeline::Reflex2::Settings& settings);
     void ResetReflex2Calibration();
     void RefreshReflex2Probe();

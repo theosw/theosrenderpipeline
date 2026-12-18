@@ -214,6 +214,7 @@ RendererSettingsResult RendererSettingsController::Apply(const RendererSettingsD
         // A running XeFG presenter is recreated with or without even pacing.
         source.ConfigureXeFGVSyncCadence(frameGen_.settings.sourceDLSSG.xefgEvenPacing);
         source.ConfigureCommunityLens(frameGen_.settings.sourceDLSSG.communityLens);
+        host_.CommunityFrame().RequestBottledMotion(frameGen_.settings.sourceDLSSG.bottledMotionVectors);
         source.ConfigureOutputFPSLimit(frameGen_.settings.sourceDLSSG.outputFPSLimit);
         source.ConfigureFrameLimit(frameGen_.settings.sourceDLSSG.frameLimit);
         source.ConfigureGeneration(frameGen_.settings.sourceDLSSG.generation);

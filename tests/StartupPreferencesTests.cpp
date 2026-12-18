@@ -1,11 +1,13 @@
 #include "FrameGen/SourceFrameGeneration.h"
 #include "FrameGen/SourceDLSSGMFG.h"
+#include "UserSettings.h"
 #include <SimpleIni.h>
 #include "OverlayHotkeys.h"
 #include "NvidiaBaselinePolicy.h"
 #include "FrameGen/NRRenderSize.h"
 #include <cmath>
 #include <iostream>
+#include <process.h>
 #include <stdexcept>
 
 namespace {
@@ -98,6 +100,25 @@ int main(int argc, char** argv)
         auto& owner = *SourceFrameGeneration::GetSingleton();
         CSimpleIniA packaged;
         Require(packaged.LoadFile(argv[1]) >= 0, "packaged INI must load");
+        {
+            using namespace TheosRenderPipeline;
+            const UserSettings::Paths paths{argv[1], std::filesystem::temp_directory_path() /
+                ("TRPStartupMotion-" + std::to_string(_getpid()) + ".User.ini")};
+            owner.LoadStartupPreferences(packaged);
+            Require(!owner.settings.sourceDLSSG.bottledMotionVectors, "packaged Bottled motion starts off");
+            for (const bool enabled : {true, false}) {
+                auto preferences = owner.settings.sourceDLSSG;
+                preferences.bottledMotionVectors = enabled;
+                CSimpleIniA edits;
+                SourceDLSSG::StorePreferences(edits, preferences);
+                Require(UserSettings::Save(edits, paths), "save Bottled motion to a user override");
+                CSimpleIniA restart;
+                Require(UserSettings::Load(restart, paths) >= 0, "reload packaged and user settings");
+                owner.LoadStartupPreferences(restart);
+                Require(owner.settings.sourceDLSSG.bottledMotionVectors == enabled, "Bottled motion survives restart");
+            }
+            std::filesystem::remove(paths.user);
+        }
         using TheosRenderPipeline::Overlay::LoadNRHotkeysEnabled;
         Require(!LoadNRHotkeysEnabled(packaged), "packaged NR shortcuts default off");
         CSimpleIniA hotkeys;

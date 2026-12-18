@@ -308,6 +308,12 @@ whether it did, and `CommunityShaders.dll` on disk is untouched. **Lab > Bottled
 effects** (`[CommunityShaders] LensEffects`) puts them back on the scene. With CS HDR
 Display the lens overlay goes onto CS's own interface surface with the HUD, while its
 light effects (sun and moon glare, embers) stay on the scene.
+
+With **Advanced > Lab mode** on, **Frame generation > Bottled motion vectors**
+lets TRP use Bottled's DLSS motion vectors when available. It defaults to off.
+**Save as default** keeps your choice across restarts, even when Lab mode is
+hidden. Frames without matching Bottled vectors use the game's motion vectors.
+
 Keep SSE ReShade Helper disabled when using TRP's ReShade integration. Use one shading
 setup per profile and disable competing upscaler/frame-generation injectors.
 

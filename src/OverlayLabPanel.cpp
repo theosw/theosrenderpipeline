@@ -130,15 +130,14 @@ void OverlayUI::DrawLabGenerationControls(const FrameView& view)
     }
     if (view.communityShaders)
     {
-        auto& frame = NvidiaHost::GetSingleton()->CommunityFrame();
-        bool useBottled = frame.BottledMotionRequested();
+        auto& useBottled = settingsDraft.sourceDLSSG.bottledMotionVectors;
         if (ImGui::Checkbox(TR("Bottled motion vectors (Lab)"), &useBottled))
-            frame.RequestBottledMotion(useBottled);
-        DrawSettingsHelp(TR("Use Bottled's DLSS motion vectors for frame generation. Resets on restart."));
+            ConfigureBottledMotionLive(useBottled);
+        DrawSettingsHelp(TR("Use Bottled's DLSS motion vectors for frame generation when available."));
         if (useBottled)
         {
             using Source = TheosRenderPipeline::CommunityShaderAdapter::MotionSource;
-            const auto source = frame.LastMotionSource();
+            const auto source = NvidiaHost::GetSingleton()->CommunityFrame().LastMotionSource();
             ImGui::SameLine();
             ImGui::TextDisabled("%s", source == Source::Bottled ? TR("Using Bottled") :
                 source == Source::Game ? TR("Using game vectors") : TR("Waiting for frame generation"));

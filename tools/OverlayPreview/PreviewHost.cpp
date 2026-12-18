@@ -127,6 +127,7 @@ void OverlayUI::ApplySettingsDraft(bool saveAsDefault)
 }
 
 void OverlayUI::RequestFrameGeneration(bool) {}
+void OverlayUI::ConfigureBottledMotionLive(bool) {}
 void OverlayUI::ConfigureReflex2Live(const TheosRenderPipeline::Reflex2::Settings& settings)
 {
     namespace R2 = TheosRenderPipeline::Reflex2;

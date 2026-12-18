@@ -43,7 +43,7 @@ namespace TheosRenderPipeline
         ID3D11RenderTargetView* LensTarget(ID3D11RenderTargetView* scene, ID3D11RenderTargetView* framebuffer, bool beforeMenus);
         // What happened to the lens overlay last, for the menu.
         const char* LensRoute() const { return lensRoute_; }
-        // Lab comparison, live for this process only.
+        // The saved Lab preference can be previewed live. The actual source can vary per frame.
         enum class MotionSource { Idle, Game, Bottled };
         bool BottledMotionRequested() const { return bottledMotionRequested_.load(); }
         void RequestBottledMotion(bool value) { bottledMotionRequested_.store(value); }
