@@ -5,8 +5,8 @@ experimental Intel XeSS upscaling and XeFG frame generation, optional Neural
 Rendering (NR), and native-resolution menus and HUD.
 
 **0.8.0** adds Frame Warp, an experimental way to reduce mouse lag with or
-without frame generation. Open **Frame generation** to try the built-in TRP
-shader or NVIDIA Reflex 2. Frame Warp is off by default.
+without frame generation. Open **Frame generation > Reflex 2** to try the
+built-in TRP shader or NVIDIA Reflex 2. Frame Warp is off by default.
 
 See [CHANGELOG.md](CHANGELOG.md) for release changes.
 
@@ -236,13 +236,13 @@ are untested.
 
 ## Frame Warp (experimental)
 
-Open **End > Frame generation > Frame Warp (Experimental)**. Frame Warp adjusts
-the displayed view using the latest mouse input. It works with frame generation
-on or off and has its own setting separate from Reflex low latency.
+Open **End > Frame generation > Reflex 2**. Frame Warp adjusts the displayed
+view using the latest mouse input. It works with frame generation on or off,
+pauses during dialogue and has its own setting separate from Reflex low latency.
 
 - **Off** is the default in Standard and Universal.
 - **TRP** uses the built-in D3D12 shader. No extra runtime is needed.
-- **NVIDIA Reflex 2** uses a compatible NVIDIA runtime you supply. Neither
+- **NVIDIA** uses a compatible Reflex 2 runtime you supply. Neither
   edition includes `nvngx_latewarp.dll`. Place your authorized copy in
   `Data/SKSE/Plugins/TheosRenderPipeline/Reflex2/` before starting Skyrim.
   TRP checks its own folders or an explicit `[Reflex2] RuntimePath` in the

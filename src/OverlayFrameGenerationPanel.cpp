@@ -107,8 +107,8 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                                                                                   : TR("Waiting for HUD-less and UI layers"));
         if (view.reflex2.enabled || settingsDraft.sourceDLSSG.reflex2.enabled)
         {
-            DrawSettingsValue(TR("Frame Warp"), view.reflex2.activeLastFrame
-                ? TheosRenderPipeline::Reflex2::BackendModeName(view.reflex2.activeBackend)
+            DrawSettingsValue(TR("Reflex 2"), view.reflex2.activeLastFrame
+                ? (view.reflex2.activeBackend == TheosRenderPipeline::Reflex2::BackendMode::NvidiaLatewarp ? "NVIDIA" : "TRP")
                 : TR(view.reflex2.status.c_str()));
         }
         if (anr)
@@ -178,7 +178,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
         bool r2LiveChanged = false;
         if (showDeveloperControls && ImGui::CollapsingHeader(TRID("Runtime details").c_str()))
             DrawLabGenerationDetails(view);
-        if (showDeveloperControls && ImGui::CollapsingHeader(TRID("Frame Warp (Lab)").c_str()))
+        if (showDeveloperControls && ImGui::CollapsingHeader(TRID("Reflex 2 (Lab)").c_str()))
         {
             namespace R2 = TheosRenderPipeline::Reflex2;
             auto& r2 = settingsDraft.sourceDLSSG.reflex2;
@@ -593,7 +593,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
         }
 
         // Keep the original Reflex2 settings keys for existing profiles.
-        DrawSettingsHeading(TR("Frame Warp (Experimental)"));
+        DrawSettingsHeading(TR("Reflex 2"));
         {
             namespace R2 = TheosRenderPipeline::Reflex2;
             auto& r2 = draft.reflex2;
@@ -615,9 +615,9 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                     }
                     SegmentedLayout modeLayout;
                     const bool selected = Segmented("r2Mode", modeIdx, {
-                        Segment{TR("Off"), true, TR("Turns off Frame Warp only.")},
-                        Segment{TR("NVIDIA Reflex 2"), nvAvailable, nvHelp},
-                        Segment{"TRP", true, TR("Uses your latest mouse movement to adjust the view.")},
+                        Segment{TR("Off"), true, TR("Turns off Reflex 2 only.")},
+                        Segment{"NVIDIA", nvAvailable, nvHelp},
+                        Segment{"TRP", true, TR("Uses the built-in shader to reduce mouse lag.")},
                     }, &modeLayout);
                     // An explicit click also pins the highlighted mode on legacy Auto profiles.
                     const bool changed = selected || (modeLayout.clicked > 0 &&
@@ -638,7 +638,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                     r2LiveChanged |= changed;
                     return changed;
                 });
-                const char* warpOff = r2.enabled ? nullptr : TR("Turn on Frame Warp to adjust this setting.");
+                const char* warpOff = r2.enabled ? nullptr : TR("Turn on Reflex 2 to adjust this setting.");
                 SettingRow(TR("Limits"), nullptr, false, !r2.enabled, [&] {
                     const bool withFg = view.frameGenerationRequested;
                     float& angle = withFg ? r2.fgMaxWarpDegrees : r2.maxWarpDegrees;
@@ -693,7 +693,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                 });
                 SettingRow(TR("3rd person"), nullptr, false, !r2.enabled, [&] {
                     bool changed = ImGui::Checkbox("##r2ThirdPerson", &r2.allowThirdPerson);
-                    DrawSettingsHelp(warpOff ? warpOff : TR("Use Frame Warp in third person. Your character may shift as you turn."));
+                    DrawSettingsHelp(warpOff ? warpOff : TR("Your character may shift as you turn."));
                     ImGui::SameLine();
                     const bool atDefault = r2.thirdPersonLeadMs == 10;
                     const bool showUndo = r2.enabled && r2.allowThirdPerson && !atDefault;
@@ -725,7 +725,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
             if (r2.enabled && r2.backend == R2::BackendMode::NvidiaLatewarp && !nvAvailable)
             {
                 ImGui::PushStyleColor(ImGuiCol_Text, kOchre);
-                ImGui::TextWrapped("%s", TR("NVIDIA Reflex 2 is unavailable. Select TRP to use Frame Warp."));
+                ImGui::TextWrapped("%s", TR("NVIDIA Reflex 2 is unavailable. Select TRP instead."));
                 ImGui::PopStyleColor();
             }
 

@@ -2,8 +2,9 @@
 
 - Added experimental Frame Warp to Standard and Universal. It uses your latest
   mouse movement to adjust the view just before display, with frame generation
-  on or off. Frame Warp is disabled by default. Choose **TRP** for the built-in
-  shader or **NVIDIA Reflex 2** with a compatible NVIDIA runtime you supply.
+  on or off. It starts disabled and pauses during dialogue. Under **Reflex 2**,
+  choose **TRP** for the built-in shader or **NVIDIA** for a compatible
+  Reflex 2 runtime you supply.
 - Reworked the Frame generation tab. You can adjust mouse lead, limit the
   angle of each correction and enable third-person support. Click **Dynamic**
   again to edit the target FPS.

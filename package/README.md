@@ -1,8 +1,8 @@
 # Theo's Render Pipeline — Universal, 0.8.0
 
 Version 0.8.0 adds experimental Frame Warp. It works with frame generation
-on or off and starts disabled. In **Frame generation**, choose **TRP** for
-the built-in shader or **NVIDIA Reflex 2** if you have a compatible runtime.
+on or off and starts disabled. In **Frame generation > Reflex 2**, choose
+**TRP** for the built-in shader or **NVIDIA** if you have a compatible runtime.
 Neither edition includes `nvngx_latewarp.dll`.
 
 Version 0.7.9 fixes invisible third-party D3D11/ImGui overlays (such as
@@ -661,14 +661,14 @@ before starting Skyrim again, and include your GPU and driver version.
 
 ## Frame Warp (experimental)
 
-Open **End > Frame generation > Frame Warp (Experimental)**. This adjusts
-the view using recent mouse input and works with frame generation on or off.
+Open **End > Frame generation > Reflex 2**. Frame Warp adjusts the view using
+recent mouse input. It works with frame generation on or off and pauses during dialogue.
 It defaults to **Off**. Choose **TRP** for the built-in shader, then move
 the mouse briefly in gameplay to calibrate. If quick turns reveal the edges
 of the image, lower the lead time or angle under **Limits**. Third-person
 support is opt-in. Use **Save as default** to keep your settings.
 
-**NVIDIA Reflex 2** requires a compatible NVIDIA runtime you supply. Place
+**NVIDIA** requires a compatible Reflex 2 runtime you supply. Place
 your authorized copy of `nvngx_latewarp.dll` in
 `Data/SKSE/Plugins/TheosRenderPipeline/Reflex2/` before starting Skyrim.
 Neither edition includes this DLL or searches other games for it.
