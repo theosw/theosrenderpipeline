@@ -1487,7 +1487,8 @@ namespace TheosRenderPipeline::SourceDLSSG
 		if (!Check(outputResult, "record native output copy/conversion")) { return fault_; }
 		Reflex2MatrixUpdate reflex2MatrixUpdate{};
 		int reflex2PostFgSnapshotSlot = -1;
-		RecordReflex2Warp(list, a_destination, prepared, generationAllowed, transitionBlocked,
+		RecordReflex2Warp(list, a_destination, rendererHDR || hdrEncoded ? nullptr : realSource,
+			prepared, generationAllowed, transitionBlocked,
 			windowFocused, rendererHDR, hdrLayersComposed, reflex2MatrixUpdate, reflex2PostFgSnapshotSlot);
 		if (UsesANR() && anr_.Active()) {
 			const bool hdr10Layers = hdrOutputPass_ != nullptr && hdrLayersComposed;
@@ -2852,7 +2853,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 			probe.Available(), probe.Available() ? probe.summary : probe.rejectionReason);
 	}
 
-	void Backend::RecordReflex2Warp(ID3D12GraphicsCommandList* list, ID3D12Resource* destination,
+	void Backend::RecordReflex2Warp(ID3D12GraphicsCommandList* list, ID3D12Resource* destination, ID3D12Resource* composed,
 		bool prepared, bool generationAllowed, bool transitionBlocked, bool windowFocused,
 		bool rendererHDR, bool hdrLayersComposed, Reflex2MatrixUpdate& outMatrixUpdate,
 		int& outPostFgSnapshotSlot)
@@ -2962,6 +2963,16 @@ namespace TheosRenderPipeline::SourceDLSSG
 		ID3D12Resource* warpUI = (uiSource_ != nullptr) ?
 			(hdr10Layers ? hdrOutputPass_->UITarget() : ui_.texture12.Get()) : nullptr;
 		ID3D12Resource* warpDepth = depth_.texture12.Get();
+		// CS supplies the finished frame and a matching scene without menus, not a
+		// separate HUD. Keep the pair local to Frame Warp, out of provider UI tags.
+		const bool compositedUI = !warpUI && CommunityShaders::Active();
+		if (compositedUI) {
+			if (!reflex2HudlessCurrent_ || !Reflex2::LatewarpPass::CanCompareUI(composed, warpHudless, destination)) {
+				recordSkip("Waiting for matching Community Shaders HUD and scene");
+				return;
+			}
+			warpUI = composed;
+		}
 
 		// When frame generation is active, never warp BeforePresent's input (that would corrupt
 		// DLSS-G/XeFG/ANR optical flow). Instead stage private snapshot copies for the post-FG
@@ -3016,6 +3027,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 			fgParams.depthInverted = frameConstants_.depthInverted == sl::eTrue;
 			fgParams.depth = warpDepth;
 			fgParams.ui = warpUI;
+			fgParams.compositedUI = compositedUI;
 			fgParams.clean = (hdr10Layers || reflex2HudlessCurrent_) ? warpHudless : nullptr;
 			fgParams.objects = ((inFirstPerson || settings.allowThirdPerson) && reflex2ObjectsCurrent_)
 				? warpObjectMask_.texture12.Get() : nullptr;
@@ -3144,6 +3156,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 			? warpObjectMask_.texture12.Get() : nullptr;
 		inputs.objectMaskGroup = inFirstPerson ? 1u : 2u;
 		inputs.ui = warpUI;
+		inputs.uiReference = compositedUI ? warpHudless : nullptr;
 		inputs.destination = destination;
 		inputs.depthInverted = renderedCam.depthInverted;
 		inputs.premultipliedUI = true;
@@ -3180,11 +3193,11 @@ namespace TheosRenderPipeline::SourceDLSSG
 			}
 			if (!reflex2LoggedActive_) {
 				reflex2LoggedActive_ = true;
-				logger::info("[Reflex2] Frame Warp active: backend={} {}x{} depth={}x{} ui={} depthInverted={} matrixBuffer={} maskDist={:.0f}",
+				logger::info("[Reflex2] Frame Warp active: backend={} {}x{} depth={}x{} ui={} compositedUI={} depthInverted={} matrixBuffer={} maskDist={:.0f}",
 					Reflex2::BackendModeName(usedBackend),
 					static_cast<UINT>(dstDesc.Width), dstDesc.Height,
 					static_cast<UINT>(warpDepth->GetDesc().Width), warpDepth->GetDesc().Height,
-					warpUI != nullptr, renderedCam.depthInverted, settings.useMatrixBuffer, inputs.noWarpDistance);
+					warpUI != nullptr, compositedUI, renderedCam.depthInverted, settings.useMatrixBuffer, inputs.noWarpDistance);
 			}
 			const std::string statusStr = passStatus.empty() ? "Active" : passStatus;
 			{

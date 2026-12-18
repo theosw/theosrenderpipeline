@@ -599,7 +599,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 			DirectX::XMFLOAT4X4 renderedWorldToView{};
 			DirectX::XMFLOAT4X4 renderedViewToClip{};
 		};
-		void RecordReflex2Warp(ID3D12GraphicsCommandList* list, ID3D12Resource* destination,
+		void RecordReflex2Warp(ID3D12GraphicsCommandList* list, ID3D12Resource* destination, ID3D12Resource* composed,
 			bool prepared, bool generationAllowed, bool transitionBlocked, bool windowFocused,
 			bool rendererHDR, bool hdrLayersComposed, Reflex2MatrixUpdate& outMatrixUpdate,
 			int& outPostFgSnapshotSlot);

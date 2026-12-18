@@ -29,7 +29,7 @@ namespace TheosRenderPipeline::Reflex2
             std::uint32_t width{};
             std::uint32_t height{};
             std::uint32_t hasCleanScene{};
-            std::uint32_t pad1{};
+            std::uint32_t compositedUI{};
         };
         constexpr UINT kCleanCBAlignedSize = (sizeof(CleanHudlessCB) + 255u) & ~255u;
 
@@ -43,7 +43,7 @@ cbuffer CleanConstants : register(b0)
     uint Width;
     uint Height;
     uint HasCleanScene;
-    uint Pad1;
+    uint CompositedUI;
 };
 
 Texture2D<float4> BackbufferTex : register(t0);
@@ -58,6 +58,13 @@ void main(uint3 id : SV_DispatchThreadID)
 
     const float4 bb = BackbufferTex.Load(int3(id.xy, 0));
     const float4 ui = UITex.Load(int3(id.xy, 0));
+    if (CompositedUI != 0) {
+        // Compare the two real images, never the generated flip against the
+        // real scene. Only replace the pixels that CompositeUI will restore.
+        const float4 clean = CleanSceneTex.Load(int3(id.xy, 0));
+        CleanOut[id.xy] = any(abs(ui.rgb - clean.rgb) > 0.001) ? clean : bb;
+        return;
+    }
     const float a = saturate(ui.a);
 
     if (a <= 0.005) {
@@ -620,9 +627,12 @@ void main(uint3 id : SV_DispatchThreadID)
 
     HRESULT PostFgPresentHook::RecordCleanHudless(ID3D12Device* device, ID3D12GraphicsCommandList* list,
         std::size_t slot, ID3D12Resource* backbufferCopy, ID3D12Resource* uiTex,
-        ID3D12Resource* cleanSceneTex, UINT width, UINT height)
+        ID3D12Resource* cleanSceneTex, bool compositedUI, UINT width, UINT height)
     {
         if (!backbufferCopy || !uiTex || !cleanHudless_) { return E_INVALIDARG; }
+        if (compositedUI && !LatewarpPass::CanCompareUI(uiTex, cleanSceneTex, backbufferCopy)) {
+            return DXGI_ERROR_UNSUPPORTED;
+        }
         const DXGI_FORMAT uiFmt = TypedColorFormat(uiTex->GetDesc().Format);
         if (uiFmt == DXGI_FORMAT_UNKNOWN) { return DXGI_ERROR_UNSUPPORTED; }
         ID3D12Resource* validClean = nullptr;
@@ -641,6 +651,7 @@ void main(uint3 id : SV_DispatchThreadID)
         cb.width = width;
         cb.height = height;
         cb.hasCleanScene = validClean ? 1u : 0u;
+        cb.compositedUI = compositedUI ? 1u : 0u;
         std::memcpy(cleanCBMapped_[slot], &cb, sizeof(cb));
 
         const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -739,6 +750,7 @@ void main(uint3 id : SV_DispatchThreadID)
         const PostFgFrameParams& params)
     {
         if (!device || !list || !params.depth || !Attached() ||
+            (params.compositedUI && (!params.ui || !params.clean)) ||
             retirementFault_.load(std::memory_order_acquire)) {
             return -1;
         }
@@ -1403,7 +1415,7 @@ void main(uint3 id : SV_DispatchThreadID)
             const auto uiDesc = uiTex->GetDesc();
             if (uiDesc.Width != width || uiDesc.Height != height ||
                 RecordCleanHudless(device_.Get(), list_.Get(), slot,
-                    backbufferCopy_.Get(), uiTex, cleanSceneTex, width, height) != S_OK) {
+                    backbufferCopy_.Get(), uiTex, cleanSceneTex, snap.params.compositedUI, width, height) != S_OK) {
                 // Never warp a baked-in HUD and composite it a second time.
                 list_->Close();
                 telSkipped_.fetch_add(1, std::memory_order_relaxed);
@@ -1415,9 +1427,9 @@ void main(uint3 id : SV_DispatchThreadID)
         }
 
         WarpInputs inputs{};
-        inputs.backbuffer = nullptr;
         inputs.hudless = hudlessForWarp;
         inputs.ui = uiTex;
+        inputs.uiReference = snap.params.compositedUI ? cleanSceneTex : nullptr;
         inputs.depth = snap.depth.Get();
         inputs.objects = (snap.hasObjects && snap.objects) ? snap.objects.Get() : nullptr;
         inputs.objectMaskGroup = snap.params.inFirstPerson ? 1u : 2u;
@@ -1554,8 +1566,8 @@ void main(uint3 id : SV_DispatchThreadID)
 
         if (!loggedFirstActive_) {
             loggedFirstActive_ = true;
-            logger::info("[Reflex2] post-FG Frame Warp active: backend={} {}x{} ui={} cleanHudless={} mult=x{} fgCap={:.2f}deg maskDist={:.0f}",
-                BackendModeName(usedBackend), width, height, uiTex != nullptr,
+            logger::info("[Reflex2] post-FG Frame Warp active: backend={} {}x{} ui={} compositedUI={} cleanHudless={} mult=x{} fgCap={:.2f}deg maskDist={:.0f}",
+                BackendModeName(usedBackend), width, height, uiTex != nullptr, snap.params.compositedUI,
                 hudlessForWarp == cleanHudless_.Get(), mult,
                 settings.fgMaxWarpDegrees, inputs.noWarpDistance);
         }
