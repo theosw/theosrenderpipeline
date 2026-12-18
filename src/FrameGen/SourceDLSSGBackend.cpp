@@ -772,7 +772,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 	}
 	bool Backend::Prepare(const sl::Constants& a_constants, ID3D11Texture2D* a_motion, ID3D11Texture2D* a_depth,
 		ID3D11Texture2D* a_ui, ID3D11Texture2D* a_hudless, FrameExtent a_renderExtent,
-		UINT a_width, UINT a_height, bool a_neuralEligible)
+		UINT a_width, UINT a_height, bool a_neuralEligible, ID3D11Texture2D* a_fgMotion)
 	{
 		if (startupTransport_) { return Ready(); } // Plain output only; no vendor frame inputs are consumed.
 		// A refused guide copy leaves frames unprepared: they present as menus
@@ -787,7 +787,12 @@ namespace TheosRenderPipeline::SourceDLSSG
 				depth_.desc.Width != a_renderExtent.width || depth_.desc.Height != a_renderExtent.height) { return false; }
 		} else if (!EnsureGuide(a_motion, motion_, DXGI_FORMAT_UNKNOWN, a_renderExtent) ||
 			!EnsureGuide(a_depth, depth_, DXGI_FORMAT_R32_FLOAT, a_renderExtent) ||
-			!CopyDepth(a_depth) || !CopyGuide(a_motion, motion_, a_renderExtent, "motion copy")) { return false; }
+			!CopyDepth(a_depth)) { return false; }
+		// CS world NR already read the raw vectors. Its D3D11 queue wait
+		// precedes this write. Keep the frozen depth and replace only motion.
+		if (a_fgMotion || !neuralEvaluatedEarly_) {
+			if (!CopyGuide(a_fgMotion ? a_fgMotion : a_motion, motion_, a_renderExtent, "motion copy")) { return false; }
+		}
 		if (a_hudless && (!EnsureGuide(a_hudless, hudless_) || !GuideCopied(interop_.CopyInput(a_hudless, hudless_), "HUD-less copy", false,
 			a_hudless, hudless_.texture11.Get(), {hudless_.desc.Width, hudless_.desc.Height}, nullptr))) { return false; }
 		if (a_ui && !EnsureGuide(a_ui, ui_)) { return false; }

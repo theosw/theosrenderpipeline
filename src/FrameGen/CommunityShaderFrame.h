@@ -22,10 +22,11 @@ namespace TheosRenderPipeline
 
         HRESULT CaptureGuides(ID3D11DeviceContext* context, std::uint64_t frame,
             ID3D11Texture2D* motion, ID3D11Texture2D* depth, FrameExtent renderExtent,
-            FrameExtent outputExtent)
+            FrameExtent outputExtent, bool watchBottledMotion = false)
         {
             if (frame == frame_) { return S_FALSE; }
             frame_ = frame;
+            bottled_ = {};
             guidesReady_ = sceneReady_ = sceneFinal_ = encodedReady_ = consumed_ = false;
             sceneSource_.Reset(); encodedSource_.Reset(); uiSource_.Reset();
             render_ = renderExtent; output_ = outputExtent;
@@ -58,8 +59,58 @@ namespace TheosRenderPipeline
                 return refuse(result, "depth copy", D3D11FrameCopy::Depth::Name(depthCopy_.Refused()), depth, depth_.Get());
             }
             guidesReady_ = true;
+            if (watchBottledMotion) {
+                bottled_.motion = motion;
+                bottled_.depth = depth;
+            }
             return result;
         }
+
+        // Bottled's DLSS EncodeTextures dispatch reads the engine motion/depth
+        // at t2/t3 and writes two R8 masks and filtered motion at u0/u1/u2.
+        // The observer runs BEFORE Dispatch. Only retain the output here. The
+        // producer writes it once, then reads it for DLSS on the same context.
+        void ObserveBottledMotion(ID3D11DeviceContext* context, UINT x, UINT y, UINT z)
+        {
+            using Microsoft::WRL::ComPtr;
+            if (!bottled_.motion || bottled_.ambiguous || z != 1 ||
+                x != (render_.width + 7) / 8 || y != (render_.height + 7) / 8 ||
+                !isolation_.Accepts(context, producerContext_)) { return; }
+            ID3D11ShaderResourceView* inputs[2]{};
+            context->CSGetShaderResources(2, 2, inputs);
+            ComPtr<ID3D11ShaderResourceView> motion, depth;
+            motion.Attach(inputs[0]); depth.Attach(inputs[1]);
+            if (!References(motion.Get(), bottled_.motion.Get()) || !References(depth.Get(), bottled_.depth.Get())) { return; }
+
+            ID3D11UnorderedAccessView* outputs[3]{};
+            context->CSGetUnorderedAccessViews(0, 3, outputs);
+            ComPtr<ID3D11UnorderedAccessView> mask, transparency, vectors;
+            mask.Attach(outputs[0]); transparency.Attach(outputs[1]); vectors.Attach(outputs[2]);
+            const auto matches = [](ID3D11UnorderedAccessView* view, DXGI_FORMAT format) {
+                if (!view) { return false; }
+                D3D11_UNORDERED_ACCESS_VIEW_DESC desc{};
+                view->GetDesc(&desc);
+                return desc.ViewDimension == D3D11_UAV_DIMENSION_TEXTURE2D && !desc.Texture2D.MipSlice && desc.Format == format;
+            };
+            D3D11_TEXTURE2D_DESC source{}, target{};
+            bottled_.motion->GetDesc(&source);
+            if ((source.Format != DXGI_FORMAT_R16G16_FLOAT && source.Format != DXGI_FORMAT_R32G32_FLOAT) ||
+                !matches(mask.Get(), DXGI_FORMAT_R8_UNORM) || !matches(transparency.Get(), DXGI_FORMAT_R8_UNORM) ||
+                !matches(vectors.Get(), source.Format)) { return; }
+            auto output = Texture(vectors.Get());
+            if (!D3D11FrameCopy::ValidResources(context, output.Get(), bottled_.motion.Get())) { return; }
+            output->GetDesc(&target);
+            if (!render_.Fits(target) || target.Width != source.Width || target.Height != source.Height ||
+                target.Format != source.Format) { return; }
+            ComPtr<ID3D11ComputeShader> shader;
+            context->CSGetShader(&shader, nullptr, nullptr);
+            if (!shader) { return; }
+            // Two matching dispatches leave the producer's choice uncertain.
+            if (bottled_.output) { bottled_.ambiguous = true; bottled_.output.Reset(); return; }
+            bottled_.output = std::move(output);
+        }
+
+        ID3D11Texture2D* BottledMotion() const { return bottled_.output.Get(); }
         // The last CaptureGuides failure; empty until one happens.
         const std::string& GuideRefusal() const { return guideRefusal_; }
 
@@ -215,7 +266,7 @@ namespace TheosRenderPipeline
         }
 
         bool Ready() const { return guidesReady_ && sceneReady_ && !consumed_; }
-        void Consume() { consumed_ = true; }
+        void Consume() { consumed_ = true; bottled_ = {}; }
         ID3D11Texture2D* Motion() const { return guidesReady_ ? motion_.Get() : nullptr; }
         ID3D11Texture2D* Depth() const { return guidesReady_ ? depth_.Get() : nullptr; }
         FrameExtent RenderExtent() const { return render_; }
@@ -225,6 +276,7 @@ namespace TheosRenderPipeline
 
         void ResetAfterRetirement()
         {
+            bottled_ = {};
             isolation_.ResetAfterRetirement(); depthCopy_.ResetAfterRetirement();
             motion_.Reset(); depth_.Reset(); scene_.Reset(); sceneSource_.Reset(); uiSource_.Reset(); uiSurface_.Reset();
             encoded_.Reset(); encodedSource_.Reset(); encodedUAV_.Reset(); encodedUAVSource_.Reset();
@@ -276,6 +328,10 @@ namespace TheosRenderPipeline
         }
 
         D3D11ContextIsolation isolation_;
+        struct {
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> motion, depth, output;
+            bool ambiguous{};
+        } bottled_;
         D3D11FrameCopy::Depth depthCopy_;
         std::string guideRefusal_;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> motion_, depth_, scene_, sceneSource_, uiSource_, uiSurface_, encoded_, encodedSource_;

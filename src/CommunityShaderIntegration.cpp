@@ -125,7 +125,9 @@ namespace TheosRenderPipeline::CommunityShaders
             if (IsProducerContext(context)) {
                 observedDispatches.fetch_add(1, std::memory_order_relaxed);
                 if (!ReShadeIntegration::Get().Internal()) {
-                    NvidiaHost::GetSingleton()->CommunityFrame().CaptureDisplayTransform(context, x, y, z, original);
+                    auto& frame = NvidiaHost::GetSingleton()->CommunityFrame();
+                    if (worldBoundary) { frame.ObserveBottledMotion(context, x, y, z); }
+                    frame.CaptureDisplayTransform(context, x, y, z, original);
                 }
             }
         }

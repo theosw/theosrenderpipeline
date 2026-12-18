@@ -173,9 +173,12 @@ namespace TheosRenderPipeline::SourceDLSSG
 		HRESULT CreateSwapChain(IDXGIFactory* a_factory, ID3D11Device* a_device,
 			const DXGI_SWAP_CHAIN_DESC& a_desc, const std::filesystem::path& a_directory,
 			IDXGISwapChain** a_result);
+		// a_fgMotion is a same-format substitute for frame generation only,
+		// supplied by CS after its world-only NR stage.
 		bool Prepare(const sl::Constants& a_constants, ID3D11Texture2D* a_motion,
 			ID3D11Texture2D* a_depth, ID3D11Texture2D* a_ui, ID3D11Texture2D* a_hudless,
-			FrameExtent a_renderExtent, UINT a_displayWidth, UINT a_displayHeight, bool a_neuralEligible = true);
+			FrameExtent a_renderExtent, UINT a_displayWidth, UINT a_displayHeight, bool a_neuralEligible = true,
+			ID3D11Texture2D* a_fgMotion = nullptr);
 		void SetFrameWorldUI(ID3D11Texture2D* a_worldUI) { worldUISource_ = a_worldUI; }
 		void SetFrameWorldUIMotion(std::vector<WorldAttachedUI::MotionEntry> a_entries) { worldUIMotion_ = std::move(a_entries); }
 		void ConfigureNeuralRendering(NeuralOptions a_options, const char* origin = "Apply");

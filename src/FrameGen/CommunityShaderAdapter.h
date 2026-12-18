@@ -4,6 +4,7 @@
 #include "CommunityShaderLens.h"
 #include "SourceDLSSGCamera.h"
 #include "SourceDLSSGNeuralState.h"
+#include <atomic>
 
 namespace TheosRenderPipeline
 {
@@ -42,6 +43,15 @@ namespace TheosRenderPipeline
         ID3D11RenderTargetView* LensTarget(ID3D11RenderTargetView* scene, ID3D11RenderTargetView* framebuffer, bool beforeMenus);
         // What happened to the lens overlay last, for the menu.
         const char* LensRoute() const { return lensRoute_; }
+        // Lab comparison, live for this process only.
+        enum class MotionSource { Idle, Game, Bottled };
+        bool BottledMotionRequested() const { return bottledMotionRequested_.load(); }
+        void RequestBottledMotion(bool value) { bottledMotionRequested_.store(value); }
+        MotionSource LastMotionSource() const { return motionSource_.load(); }
+        void ObserveBottledMotion(ID3D11DeviceContext* context, UINT x, UINT y, UINT z)
+        {
+            if (worldBegun_ && !upscalingCompleted_) { resources_.ObserveBottledMotion(context, x, y, z); }
+        }
         HRESULT CaptureDisplayTransform(ID3D11DeviceContext* context, UINT x, UINT y, UINT z,
             CommunityShaderFrame::Dispatch dispatch);
         bool ConfirmPresentationCopy(ID3D11Resource* source);
@@ -60,6 +70,8 @@ namespace TheosRenderPipeline
         void ComposeLens(bool beforeMenus);
         void RouteLens(const char* route);
         CommunityShaderFrame resources_;
+        std::atomic<bool> bottledMotionRequested_{false};
+        std::atomic<MotionSource> motionSource_{MotionSource::Idle};
         CommunityShaderLens lens_;
         const char* lensRoute_{"No lens overlay seen yet"};
         unsigned lensRoutesLogged_{};

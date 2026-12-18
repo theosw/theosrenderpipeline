@@ -1,4 +1,5 @@
 #include "FrameGen/CommunityShaderFrame.h"
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -11,11 +12,11 @@ static void Require(bool ok, const char* why) { if (!ok) { std::fprintf(stderr, 
 static void Check(HRESULT hr, const char* why) { if (FAILED(hr)) { std::fprintf(stderr, "%08lx: ", hr); } Require(SUCCEEDED(hr), why); }
 
 static ComPtr<ID3D11Texture2D> Texture(ID3D11Device* device, UINT width, UINT height, UINT bindings,
-    const std::vector<float>& values = {})
+    const std::vector<float>& values = {}, DXGI_FORMAT format = DXGI_FORMAT_R32_FLOAT)
 {
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = width; desc.Height = height; desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
-    desc.Format = DXGI_FORMAT_R32_FLOAT; desc.BindFlags = bindings;
+    desc.Format = format; desc.BindFlags = bindings;
     D3D11_SUBRESOURCE_DATA initial{values.data(), width * 4, 0};
     ComPtr<ID3D11Texture2D> result;
     Check(device->CreateTexture2D(&desc, values.empty() ? nullptr : &initial, &result), "texture");
@@ -45,12 +46,92 @@ static void STDMETHODCALLTYPE Dispatch(ID3D11DeviceContext* context, UINT x, UIN
     ++dispatches; context->Dispatch(x, y, z);
 }
 
+static void TestBottledMotion(ID3D11Device* device, ID3D11DeviceContext* context)
+{
+    // The game and Bottled own full-size textures. Only the top left 10x4
+    // region of these 16x8 allocations is active at this render scale.
+    constexpr auto rg = DXGI_FORMAT_R16G16_FLOAT;
+    auto motion = Texture(device, 16, 8, D3D11_BIND_SHADER_RESOURCE, std::vector<float>(128, 0), rg);
+    auto depth = Texture(device, 16, 8, D3D11_BIND_SHADER_RESOURCE, std::vector<float>(128, 1));
+    auto mask = Texture(device, 16, 8, D3D11_BIND_UNORDERED_ACCESS, {}, DXGI_FORMAT_R8_UNORM);
+    auto alpha = Texture(device, 16, 8, D3D11_BIND_UNORDERED_ACCESS, {}, DXGI_FORMAT_R8_UNORM);
+    auto filtered = Texture(device, 16, 8, D3D11_BIND_UNORDERED_ACCESS, {}, rg);
+    ComPtr<ID3D11ShaderResourceView> motionView, depthView;
+    Check(device->CreateShaderResourceView(motion.Get(), nullptr, &motionView), "Bottled motion SRV");
+    Check(device->CreateShaderResourceView(depth.Get(), nullptr, &depthView), "Bottled depth SRV");
+    ComPtr<ID3D11UnorderedAccessView> maskView, alphaView, filteredView;
+    Check(device->CreateUnorderedAccessView(mask.Get(), nullptr, &maskView), "mask UAV");
+    Check(device->CreateUnorderedAccessView(alpha.Get(), nullptr, &alphaView), "transparency UAV");
+    Check(device->CreateUnorderedAccessView(filtered.Get(), nullptr, &filteredView), "motion UAV");
+    constexpr char program[] = R"(
+        Texture2D<float2> motion : register(t2);
+        Texture2D<float> depth : register(t3);
+        RWTexture2D<float2> result : register(u2);
+        [numthreads(8,8,1)] void main(uint3 p : SV_DispatchThreadID) {
+            if (p.x < 10 && p.y < 4) result[p.xy] = motion[p.xy] + float2(depth[p.xy], 0);
+        })";
+    ComPtr<ID3DBlob> code;
+    Check(D3DCompile(program, sizeof(program) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, nullptr), "encode shader");
+    ComPtr<ID3D11ComputeShader> shader;
+    Check(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &shader), "encode CS");
+    ID3D11ShaderResourceView* inputs[]{motionView.Get(), depthView.Get()};
+    ID3D11UnorderedAccessView* outputs[]{maskView.Get(), alphaView.Get(), filteredView.Get()};
+    const auto bind = [&] {
+        context->CSSetShader(shader.Get(), nullptr, 0);
+        context->CSSetShaderResources(2, 2, inputs);
+        context->CSSetUnorderedAccessViews(0, 3, outputs, nullptr);
+    };
+    CommunityShaderFrame frame;
+    const auto begin = [&](unsigned id, bool watch) {
+        Check(frame.CaptureGuides(context, id, motion.Get(), depth.Get(), {10, 4}, {16, 8}, watch), "Bottled guides");
+        bind();
+    };
+    begin(1, false);
+    frame.ObserveBottledMotion(context, 2, 1, 1);
+    Require(!frame.BottledMotion(), "disabled by default");
+    begin(2, true);
+    frame.ObserveBottledMotion(context, 1, 1, 1);
+    context->CSSetShaderResources(3, 1, inputs);
+    frame.ObserveBottledMotion(context, 2, 1, 1);
+    bind();
+    ID3D11UnorderedAccessView* missing{};
+    context->CSSetUnorderedAccessViews(2, 1, &missing, nullptr);
+    frame.ObserveBottledMotion(context, 2, 1, 1);
+    Require(!frame.BottledMotion(), "wrong dispatch, unrelated depth and absent DLSS output rejected");
+    bind();
+    frame.ObserveBottledMotion(context, 2, 1, 1);
+    context->Dispatch(2, 1, 1);
+    context->ClearState();
+    Require(frame.BottledMotion() == filtered.Get(), "Bottled output retained after the producer unbinds");
+    auto shared = Texture(device, 10, 4, D3D11_BIND_SHADER_RESOURCE, {}, rg);
+    Check(TheosRenderPipeline::D3D11FrameCopy::Color(context, frame.BottledMotion(), shared.Get(), {10, 4}), "FG motion copy");
+    for (float pixel : Pixels(context, shared.Get())) {
+        Require(std::bit_cast<unsigned>(pixel) == 0x00003c00u, "FG receives the new half-float (1,0) from this dispatch");
+    }
+    Require(Pixels(context, frame.Motion()) == std::vector<float>(40, 0), "original NR motion stays unchanged");
+    frame.Consume();
+    Require(!frame.BottledMotion(), "consumed output released");
+    begin(3, true);
+    frame.ObserveBottledMotion(context, 2, 1, 1);
+    frame.ObserveBottledMotion(context, 2, 1, 1);
+    Require(!frame.BottledMotion(), "ambiguous match falls back");
+    begin(4, true);
+    frame.ObserveBottledMotion(context, 2, 1, 1);
+    begin(5, true);
+    Require(!frame.BottledMotion(), "skipped frame cannot supply stale motion");
+    frame.ObserveBottledMotion(context, 2, 1, 1);
+    frame.ResetAfterRetirement();
+    Require(!frame.BottledMotion(), "resize releases producer references");
+    context->ClearState();
+}
+
 int main()
 {
     ComPtr<ID3D11Device> device; ComPtr<ID3D11DeviceContext> context;
     const D3D_FEATURE_LEVEL levels[]{D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     Check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 2,
         D3D11_SDK_VERSION, &device, nullptr, &context), "WARP device");
+    TestBottledMotion(device.Get(), context.Get());
     {
         // Bottled's reverse-Z path replaces kMAIN with float depth plus stencil.
         // Exercise the entire guide capture, including its source DSV isolation.
