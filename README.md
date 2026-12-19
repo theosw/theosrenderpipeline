@@ -295,11 +295,15 @@ is off; XeSS uses the Intel startup path. Standard includes Intel's XeSS, XeFG
 and XeLL runtimes in `Data/SKSE/Plugins/TheosRenderPipeline/Intel`, with Intel's
 license in `licenses/Intel-XeSS-LICENSE.txt`.
 
-The DLL selects Community Shaders integration when CommunityShaders.dll is loaded;
-otherwise TRP owns upscaling, with optional ENB. With CS, both editions include a
-CS settings override that keeps CS frame generation and Reflex off; CS retains
-its shading, upscaling, UI and HDR output. CS builds without an Overrides tab
-need both turned off by hand.
+When Community Shaders is loaded, CS handles shading, upscaling, UI and HDR
+output. Otherwise TRP handles upscaling, with optional ENB.
+
+With **CS 2.x or Bottled Shaders 2.x**, enable **Theo's Render Pipeline** under
+**Presets > Baseline** once, then restart Skyrim. Both editions include this
+preset to turn off CS frame generation and Reflex. On **CS 1.9.1**, turn off
+Frame Generation, its force option and Reflex under **Upscaling** in CS, then
+restart Skyrim.
+
 With Bottled Shaders' Camera FX and frame generation on, TRP has Bottled draw its
 lens effects (rain, frost, blood on the lens) into a layer under the HUD, as Bottled
 does for its own frame generation, and no longer onto the scene. Frame generation then
