@@ -4,9 +4,9 @@ Rendering integration for Skyrim: NVIDIA DLSS/DLAA and frame generation,
 experimental Intel XeSS upscaling and XeFG frame generation, optional Neural
 Rendering (NR), and native-resolution menus and HUD.
 
-**0.8.0** adds Frame Warp, an experimental way to reduce mouse lag with or
-without frame generation. Open **Frame generation > Reflex 2** to try the
-built-in TRP shader or NVIDIA Reflex 2. Frame Warp is off by default.
+**0.8.1** fixes the disappearing HUD and reduces third-person hair ghosting
+when using Reflex 2 with Community Shaders or Bottled Shaders. Universal
+also fixes a long pause when first switching to XeFG Tensor.
 
 See [CHANGELOG.md](CHANGELOG.md) for release changes.
 

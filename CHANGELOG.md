@@ -1,3 +1,15 @@
+# 0.8.1
+
+- Fixed the HUD disappearing when moving the mouse with Reflex 2 and
+  Community Shaders or Bottled Shaders.
+- Reduced ghosting around hair in third person with Reflex 2 on these setups.
+- Added **Bottled motion vectors** under **Frame generation** in Lab mode.
+  It is off by default. Use **Save as default** to keep your choice.
+- Removed the old Community Shaders override. On CS 2.x and Bottled Shaders
+  2.x, keep **Theo's Render Pipeline** enabled under **Presets > Baseline**.
+- Fixed a long pause in **Universal** when switching to XeFG Tensor for the
+  first time in a session.
+
 # 0.8.0
 
 - Added experimental Frame Warp to Standard and Universal. It uses your latest
