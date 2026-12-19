@@ -1,7 +1,7 @@
 #include "sdk_pacing.h"
 #include "sdk_pacing_dlssg.h"
 #include "VSyncCadence.h"
-#include "MinHook.h"
+#include "../HookBatch.h"
 #include "PacingSupport.h"
 #include "FlipMeteringState.h"
 #include <intrin.h>
@@ -994,17 +994,14 @@ bool Install(HMODULE provider, std::string& failure) noexcept
             ++created;
         }
         route.store(current, std::memory_order_release);
-        for (const auto& hook : hooks)
-        {
-            if (MH_EnableHook(base+hook.rva) != MH_OK || !ImageRange(base, hook.rva, 16)
-                || !HookPointsTo(base+hook.rva, uintptr_t(hook.callback)))
-            {
-                // Keep every callback/trampoline pinned, even if restoration
-                // fails. The published route stays disabled and admits no owner.
-                for (const auto& rollback : hooks) MH_DisableHook(base+rollback.rva);
-                throw std::runtime_error("pacing_hook_activation");
-            }
-        }
+        const auto address = [base](const Hook& hook) { return base + hook.rva; };
+        const auto verify = [&] {
+            return std::all_of(hooks.begin(), hooks.end(), [&](const Hook& hook) {
+                return ImageRange(base, hook.rva, 16) && HookPointsTo(address(hook), uintptr_t(hook.callback));
+            });
+        };
+        if (!TheosRenderPipeline::XeFGTensor::EnableHookBatch(hooks, address, verify))
+            throw std::runtime_error("pacing_hook_activation");
         firstLayout.store(firstVerified, std::memory_order_release);
         current->enabled.store(true, std::memory_order_release);
         trp_pacing_bridge::WriteLog("extra_pacing_hook", "\"native_present_rva\":"+std::to_string(kNativePresent)+

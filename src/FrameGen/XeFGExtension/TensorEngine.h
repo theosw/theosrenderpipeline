@@ -2,8 +2,8 @@
 // Private reconstruction prototype. All hooks and payloads are process scoped.
 // StopAfterGpuIdle must be called after retiring every attached SDK context.
 #include "KernelMetadata.h"
+#include "HookBatch.h"
 #include <nvapi.h>
-#include <MinHook.h>
 #include <bcrypt.h>
 #include <intrin.h>
 #include <algorithm>
@@ -152,7 +152,8 @@ struct TensorEngine {
         Hook(vt[31],reinterpret_cast<void*>(&Table),table);
         Hook(vt[33],reinterpret_cast<void*>(&Constant),constant);
         Hook(vt[35],reinterpret_cast<void*>(&Constants),constants);
-        for(auto p:hooks){auto r=MH_EnableHook(p);Require(r==MH_OK || r==MH_ERROR_ENABLED,"rebuilt hook published");}
+        Require(TheosRenderPipeline::XeFGTensor::EnableHookBatch(hooks,
+            [](void* target) { return target; }, [] { return true; }), "rebuilt hooks published");
         hooksReady=true;
         }
         enabled.store(true,std::memory_order_release);

@@ -219,7 +219,9 @@ refuses, stays at x2. If the patch state is uncertain, XeFG stops until
 the game restarts. **Send frame time to XeFG** (on by default) gives Intel's
 pacing the measured frame time, which it uses as a check on non-Intel GPUs.
 
-Switching provider pauses for under a second. On NVIDIA cards XeFG runs as
+The game pauses while switching providers. If switching to XeFG takes a long
+time in Universal, try clearing **XeFG options > Tensor model** before applying
+the change. On NVIDIA cards XeFG runs as
 general GPU work and costs noticeably more than DLSS-G, lowering the rendered
 frame rate; DLSS-G remains the better choice there. TRP caches Intel's compiled
 shaders in `%LOCALAPPDATA%\TheosRenderPipeline\PipelineCache`; the first
