@@ -10,8 +10,10 @@ namespace TheosRenderPipeline::NeuralObjects
     bool CurrentFirstPerson();
     bool CurrentPlayer();
     bool Active();
+    bool WarpActive();
     void ResetAfterRetirement();
     void RecordDraw(ID3D11DeviceContext* context, const std::function<void()>& draw);
+    void RecordWarpDraw(ID3D11DeviceContext* context, const std::function<void()>& draw);
     ID3D11Texture2D* Current();
     ID3D11Texture2D* CurrentWarp();
     const char* Status();

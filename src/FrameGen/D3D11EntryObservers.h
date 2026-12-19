@@ -2,6 +2,7 @@
 
 #include <d3d11.h>
 #include <cstddef>
+#include <functional>
 
 namespace TheosRenderPipeline::D3D11EntryObservers
 {
@@ -18,6 +19,10 @@ namespace TheosRenderPipeline::D3D11EntryObservers
     // D3D11 can replace a context's table during Flush, queries or state swaps;
     // patch callable entries instead of writing into that mutable table.
     bool Ensure(ID3D11DeviceContext* context, DispatchObserver dispatch, CopyObserver copy);
+    // Geometry replay needs the depth written by the original draw. Observe
+    // Draw and DrawIndexed afterwards, with a synchronous, non-recursive replay.
+    using DrawObserver = void (*)(ID3D11DeviceContext*, const std::function<void()>& replay);
+    bool EnsureDraws(ID3D11DeviceContext* context, DrawObserver observer);
     std::size_t DispatchEntries();
     std::size_t CopyEntries();
 }

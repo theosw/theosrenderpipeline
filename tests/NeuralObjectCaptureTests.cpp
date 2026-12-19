@@ -1,7 +1,9 @@
 #include "FrameGen/NeuralObjectCapture.h"
+#include "FrameGen/D3D11EntryObservers.h"
 #include <d3dcompiler.h>
 #include <d3d11sdklayers.h>
 #include <array>
+#include <string_view>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,12 +21,87 @@ static std::vector<float> Read(ID3D11Device* device,ID3D11DeviceContext* context
     std::vector<float> result(d.Width*d.Height*channels);for(UINT y=0;y<d.Height;++y)std::memcpy(result.data()+y*d.Width*channels,(const char*)map.pData+y*map.RowPitch,d.Width*channels*4);
     context->Unmap(staging.Get(),0);return result;
 }
-int main()
+// Exercise the same draw boundary as CS without the Skyrim pass classifier.
+static void TestWarpDraws(ID3D11Device* device, ID3D11DeviceContext* context,
+    ID3D11Texture2D* color, ID3D11Texture2D* depth, ID3D11DepthStencilView* dsv)
 {
+    static ObjectCapture warp;
+    static ID3D11Resource* sceneDepth = depth;
+    static unsigned frame = 30, observations{};
+    const auto observe = +[](ID3D11DeviceContext* ctx, const std::function<void()>& replay) {
+        ++observations;
+        Require(warp.Record(ctx, ObjectGroup::Player, frame, {16,16}, sceneDepth, nullptr,
+            replay, true, true) == S_OK, "player draw accepted");
+    };
+    Require(D3D11EntryObservers::EnsureDraws(context, observe), "install CS draw observers");
+    Require(D3D11EntryObservers::EnsureDraws(context, observe), "same observer installs only once");
+    Require(!D3D11EntryObservers::EnsureDraws(context, +[](ID3D11DeviceContext*, const std::function<void()>&) {}),
+        "conflicting observer rejected");
+
+    context->OMSetBlendState(nullptr, nullptr, ~0u);
+    context->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH, 1, 0);
+    context->Draw(3, 0);
+    Require(observations == 1 && warp.Current(frame) && !warp.LastBlended(), "one opaque replay");
+    for (float pixel : Read(device, context, warp.Current(frame), 1))
+        Require(PackedObjectGroup(pixel) == ObjectGroup::Player, "replay sees depth from the original draw");
+
+    // An outer hair shell passes reverse Z but leaves background depth intact.
+    // Additive color makes a missing or duplicate game draw visible in readback.
+    D3D11_DEPTH_STENCIL_DESC reverse{};
+    reverse.DepthEnable = TRUE;
+    reverse.DepthFunc = D3D11_COMPARISON_GREATER_EQUAL;
+    reverse.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    ComPtr<ID3D11DepthStencilState> state;
+    Check(device->CreateDepthStencilState(&reverse, &state), "read-only reverse depth");
+    context->OMSetDepthStencilState(state.Get(), 0);
+    D3D11_BLEND_DESC blend{};
+    auto& rt = blend.RenderTarget[0];
+    rt.BlendEnable = TRUE;
+    rt.SrcBlend = rt.DestBlend = rt.SrcBlendAlpha = rt.DestBlendAlpha = D3D11_BLEND_ONE;
+    rt.BlendOp = rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    ComPtr<ID3D11BlendState> additive;
+    Check(device->CreateBlendState(&blend, &additive), "hair blend");
+    context->OMSetBlendState(additive.Get(), nullptr, ~0u);
+    const UINT indices[]{3,0,1,2};
+    D3D11_BUFFER_DESC ib{};
+    ib.ByteWidth = sizeof(indices);
+    ib.BindFlags = D3D11_BIND_INDEX_BUFFER;
+    ib.Usage = D3D11_USAGE_IMMUTABLE;
+    D3D11_SUBRESOURCE_DATA initial{indices};
+    ComPtr<ID3D11Buffer> buffer;
+    Check(device->CreateBuffer(&ib, &initial, &buffer), "hair indices");
+    context->IASetIndexBuffer(buffer.Get(), DXGI_FORMAT_R32_UINT, 0);
+    ComPtr<ID3D11RenderTargetView> target;
+    context->OMGetRenderTargets(1, &target, nullptr);
+    const float black[4]{};
+    context->ClearRenderTargetView(target.Get(), black);
+    context->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH, 0.125f, 0);
+    ++frame;
+    context->DrawIndexed(3, 1, 0);
+    Require(observations == 2 && warp.Current(frame) && warp.LastBlended(), "one blended replay");
+    auto pixels = Read(device, context, color, 4);
+    auto hair = Read(device, context, warp.Current(frame), 1);
+    for (float pixel : hair)
+        Require(static_cast<unsigned>(PackedObjectGroup(pixel)) == 6 && PackedObjectDepth(pixel) == 0.25f,
+            "blended hair carries player group plus four and shell depth");
+    for (float z : Read(device, context, depth, 1)) Require(z == 0.125f, "hair leaves background depth intact");
+    for (unsigned i = 0; i < pixels.size(); i += 4) Require(pixels[i] == 0.25f, "original hair drawn once");
+    ComPtr<ID3D11BlendState> restored;
+    context->OMGetBlendState(&restored, nullptr, nullptr);
+    Require(restored == additive, "hair blend state restored");
+    warp.Reset();
+    sceneDepth = nullptr;
+}
+int main(int argc, char** argv)
+{
+    const bool hardware = argc == 2 && std::string_view(argv[1]) == "--hardware";
+    Require(argc == 1 || hardware, "supported arguments");
+    const auto driver = hardware ? D3D_DRIVER_TYPE_HARDWARE : D3D_DRIVER_TYPE_WARP;
     ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> context;
-    auto hr=D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,D3D11_CREATE_DEVICE_DEBUG,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context);
-    if(hr==DXGI_ERROR_SDK_COMPONENT_MISSING)hr=D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context);
-    Check(hr,"WARP");
+    auto hr=D3D11CreateDevice(nullptr,driver,nullptr,D3D11_CREATE_DEVICE_DEBUG,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context);
+    if(hr==DXGI_ERROR_SDK_COMPONENT_MISSING)hr=D3D11CreateDevice(nullptr,driver,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context);
+    Check(hr,"D3D11 device");
     constexpr char source[]=R"(
 float4 vs(uint id:SV_VertexID):SV_Position {float2 p=float2((id<<1)&2,id&2);return float4(p*float2(2,-2)+float2(-1,1),0.25,1);}
 float4 ps():SV_Target {return float4(0.25,0.5,0.75,1);})";
@@ -112,7 +189,8 @@ float4 ps():SV_Target {return float4(0.25,0.5,0.75,1);})";
     blendDesc.RenderTarget[0].RenderTargetWriteMask=D3D11_COLOR_WRITE_ENABLE_ALL;ComPtr<ID3D11BlendState> blend;Check(device->CreateBlendState(&blendDesc,&blend),"blend");
     context->OMSetBlendState(blend.Get(),nullptr,~0u);
     Require(capture.Record(context.Get(),ObjectGroup::Player,20,{16,16},depth.Get(),nullptr,[&]{++draws;})==S_FALSE&&!draws,"transparent draw rejected");
+    TestWarpDraws(device.Get(),context.Get(),color.Get(),depth.Get(),dsv.Get());
     context->ClearState();capture.Reset();Require(!capture.Current(14),"reset clears classification");
     ComPtr<ID3D11InfoQueue> info;if(SUCCEEDED(device.As(&info))){for(UINT64 i=0;i<info->GetNumStoredMessages();++i){SIZE_T length{};info->GetMessage(i,nullptr,&length);std::vector<char> bytes(length);auto* m=reinterpret_cast<D3D11_MESSAGE*>(bytes.data());info->GetMessage(i,m,&length);if(m->Severity==D3D11_MESSAGE_SEVERITY_ERROR||m->Severity==D3D11_MESSAGE_SEVERITY_CORRUPTION){std::fprintf(stderr,"%s\n",m->pDescription);Require(false,"D3D11 debug error");}}}
-    std::puts("PASS production opaque-object capture: all groups, depth, frame freshness, state restoration and exclusion paths");
+    std::printf("PASS object capture on %s including opaque groups, reverse-depth blended hair, draw replay and state restoration\n", hardware ? "hardware" : "WARP");
 }

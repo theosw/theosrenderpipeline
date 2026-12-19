@@ -10,10 +10,12 @@
 #include "OverlayUI.h"
 #include "PerformanceTuning.h"
 #include "HookInstallation.h"
+#include "NeuralObjectHooks.h"
 #include "D3D11ContextSlots.h"
 #include "PluginPaths.h"
 #include "SkyrimRuntime.h"
 #include <Psapi.h>
+#include <optional>
 
 namespace TheosRenderPipeline::CommunityShaders
 {
@@ -155,6 +157,16 @@ namespace TheosRenderPipeline::CommunityShaders
         {
             if (!producerContext) { return; }
             const bool observed = D3D11EntryObservers::Ensure(producerContext, &ObserveDispatch, &ObserveCopy);
+            // CS owns its upscaler, so the normal TRP Draw/DrawIndexed hooks
+            // never run here. Replay only the player's Frame Warp geometry.
+            if (NeuralObjects::WarpActive()) {
+                const bool draws = D3D11EntryObservers::EnsureDraws(producerContext, &NeuralObjects::RecordWarpDraw);
+                static std::optional<bool> lastDrawState;
+                if (lastDrawState != draws) {
+                    logger::info("[CS Adapter] Frame Warp draw observers={}", draws ? "installed" : "incomplete");
+                    lastDrawState = draws;
+                }
+            }
             static bool reported{}, failed{};
             if (!reported || (!observed && !failed)) {
                 const auto* table = *reinterpret_cast<std::uintptr_t**>(producerContext);

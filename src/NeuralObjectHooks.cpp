@@ -36,6 +36,7 @@ namespace TheosRenderPipeline::NeuralObjects
         struct Counters
         {
             std::atomic<std::uint64_t> passes, eligible, draws, tagged, hostSkipped, captured;
+            std::atomic<std::uint64_t> warpCaptured, warpBlended;
             std::array<std::atomic<std::uint64_t>, 5> groups;
             std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Skip::Count)> skips;
         };
@@ -52,9 +53,10 @@ namespace TheosRenderPipeline::NeuralObjects
                 if (n(counters.skips[i])) { skipped += std::format(" {}={}", NeuralRendering::ObjectCapture::kSkipNames[i], n(counters.skips[i])); }
             }
             logger::info("[NR Objects] frame={} passes={} eligible={} classified world={} firstPerson={} player={} humanoid={} creature={} "
-                "draws={} tagged={} hostSkipped={} captured={} skipped:{}", frame, n(counters.passes), n(counters.eligible),
+                "draws={} tagged={} hostSkipped={} captured={} warpCaptured={} warpBlended={} skipped:{}", frame, n(counters.passes), n(counters.eligible),
                 n(counters.groups[0]), n(counters.groups[1]), n(counters.groups[2]), n(counters.groups[3]), n(counters.groups[4]),
-                n(counters.draws), n(counters.tagged), n(counters.hostSkipped), n(counters.captured), skipped.empty() ? " none" : skipped);
+                n(counters.draws), n(counters.tagged), n(counters.hostSkipped), n(counters.captured),
+                n(counters.warpCaptured), n(counters.warpBlended), skipped.empty() ? " none" : skipped);
         }
 
         Group Classify(RE::BSGeometry* geometry)
@@ -185,6 +187,11 @@ namespace TheosRenderPipeline::NeuralObjects
             playerFrame.load(std::memory_order_relaxed) == NvidiaHost::GetSingleton()->PresentCount();
     }
     bool Active() { return enabled.load(std::memory_order_relaxed); }
+    bool WarpActive()
+    {
+        return Active() && !warpFailed.load(std::memory_order_relaxed) &&
+            (warpFirstPerson.load(std::memory_order_relaxed) || warpThirdPerson.load(std::memory_order_relaxed));
+    }
     void ResetAfterRetirement()
     {
         capture.Reset(); warpCapture.Reset(); loggedGroups = {};
@@ -192,14 +199,14 @@ namespace TheosRenderPipeline::NeuralObjects
         firstPersonFrame.store(UINT64_MAX, std::memory_order_relaxed);
         playerFrame.store(UINT64_MAX, std::memory_order_relaxed);
     }
-    void RecordDraw(ID3D11DeviceContext* context, const std::function<void()>& draw)
+    static void RecordDrawImpl(ID3D11DeviceContext* context, const std::function<void()>& draw, bool allowNR)
     {
         if (!enabled.load(std::memory_order_relaxed)) { return; }
         auto* host = NvidiaHost::GetSingleton();
         counters.draws.fetch_add(1, std::memory_order_relaxed);
         Summarize(host->PresentCount());
         if (currentGroup == Group::World) { return; }
-        const bool forNR = currentOpaque && nrRequested.load(std::memory_order_relaxed);
+        const bool forNR = allowNR && currentOpaque && nrRequested.load(std::memory_order_relaxed);
         const bool forWarp = !warpFailed.load(std::memory_order_relaxed) &&
             ((currentGroup == Group::FirstPerson && warpFirstPerson.load(std::memory_order_relaxed)) ||
              (currentGroup == Group::Player && warpThirdPerson.load(std::memory_order_relaxed)));
@@ -220,6 +227,10 @@ namespace TheosRenderPipeline::NeuralObjects
             if (result == S_OK) {
                 auto& frame = currentGroup == Group::FirstPerson ? firstPersonFrame : playerFrame;
                 frame.store(host->PresentCount(), std::memory_order_relaxed);
+                counters.warpCaptured.fetch_add(1, std::memory_order_relaxed);
+                if (warpCapture.LastBlended()) { counters.warpBlended.fetch_add(1, std::memory_order_relaxed); }
+            } else if (result == S_FALSE && !forNR) {
+                counters.skips[static_cast<std::size_t>(warpCapture.LastSkip())].fetch_add(1, std::memory_order_relaxed);
             } else if (FAILED(result)) {
                 warpFailed.store(true, std::memory_order_relaxed);
                 logger::warn("[Reflex2] object capture disabled hr=0x{:08X}", static_cast<unsigned>(result));
@@ -249,6 +260,18 @@ namespace TheosRenderPipeline::NeuralObjects
         if (FAILED(hr)) {
             enabled.store(false); status.store("Object capture failed; normal NR retained until Apply");
             logger::warn("[NR Objects] capture failed hr=0x{:08X}; normal NR retained", static_cast<unsigned>(hr));
+        }
+    }
+    void RecordDraw(ID3D11DeviceContext* context, const std::function<void()>& draw)
+    {
+        RecordDrawImpl(context, draw, true);
+    }
+    void RecordWarpDraw(ID3D11DeviceContext* context, const std::function<void()>& draw)
+    {
+        // The CS draw entries are shared by other contexts. Only an engine
+        // pass tagged on this thread may replay, and only into the warp mask.
+        if ((currentGroup == Group::Player || currentGroup == Group::FirstPerson) && WarpActive()) {
+            RecordDrawImpl(context, draw, false);
         }
     }
     ID3D11Texture2D* Current()

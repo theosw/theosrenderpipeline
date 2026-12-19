@@ -1594,10 +1594,10 @@ void main(uint3 id : SV_DispatchThreadID)
 
         if (!loggedFirstActive_) {
             loggedFirstActive_ = true;
-            logger::info("[Reflex2] post-FG Frame Warp active: backend={} {}x{} ui={} compositedUI={} cleanHudless={} mult=x{} fgCap={:.2f}deg maskDist={:.0f}",
+            logger::info("[Reflex2] post-FG Frame Warp active: backend={} {}x{} ui={} compositedUI={} cleanHudless={} mult=x{} fgCap={:.2f}deg maskDist={:.0f} objects={} group={}",
                 BackendModeName(usedBackend), width, height, uiTex != nullptr, snap.params.compositedUI,
                 hudlessForWarp == cleanHudless_.Get(), mult,
-                settings.fgMaxWarpDegrees, inputs.noWarpDistance);
+                settings.fgMaxWarpDegrees, inputs.noWarpDistance, inputs.objects != nullptr, inputs.objectMaskGroup);
         }
     }
 }
