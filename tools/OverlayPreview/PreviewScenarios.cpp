@@ -246,6 +246,7 @@ PreviewScenario CommunityShaders(bool lab = false)
     scenario.summary = "Community Shaders upscaling with TRP NR and DLSS-G x3";
     auto& view = scenario.view;
     view.communityShaders = true;
+    view.session.options.enableUserInterfaceRecomposition = sl::eFalse;
     view.session.options.numFramesToGenerate = 2;
     view.effectiveMultiplier = 3;
     view.outputRate.fps = 171.3f;
@@ -442,6 +443,16 @@ PreviewScenario Intel()
     draft.sourceDLSSG.xefg.generatedFrames = 1;
     scenario.draft = scenario.applied;
     scenario.frameTimesMs = FrameTimes(16.9f);
+    return scenario;
+}
+
+PreviewScenario CommunityShadersXeFG()
+{
+    auto scenario = Intel();
+    scenario.name = "community-shaders-xefg";
+    scenario.summary = "Community Shaders with XeFG extracting the HUD from the frame";
+    scenario.view.communityShaders = true;
+    scenario.view.xefg.uiTexture = false;
     return scenario;
 }
 
@@ -976,7 +987,8 @@ PreviewScenario Reflex2Active(bool lab, Reflex2::BackendMode backend = Reflex2::
 
 std::vector<PreviewScenario> PreviewScenarios()
 {
-    return {Healthy(), NROff(), Presets(), CommunityShaders(), CommunityShaders(true), HostUnavailable(), Objects(), FivePasses(), Compare(), Exposure(), Steady(), ModelRate(), ModelRateLab(), Intel(), TensorRefused(), NRFriendly(),
+    return {Healthy(), NROff(), Presets(), CommunityShaders(), CommunityShaders(true), CommunityShadersXeFG(),
+        HostUnavailable(), Objects(), FivePasses(), Compare(), Exposure(), Steady(), ModelRate(), ModelRateLab(), Intel(), TensorRefused(), NRFriendly(),
         Pascal("pascal-universal", ""),
         Pascal("pascal-standard", NeuralRendering::kPascalEditionReason),
         Pascal("pascal-driver", NeuralRendering::kPascalDriverReason),
