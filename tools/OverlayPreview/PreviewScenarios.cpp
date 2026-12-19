@@ -987,26 +987,40 @@ PreviewScenario Reflex2Active(bool lab, Reflex2::BackendMode backend = Reflex2::
 
 std::vector<PreviewScenario> PreviewScenarios()
 {
-    return {Healthy(), NROff(), Presets(), CommunityShaders(), CommunityShaders(true), CommunityShadersXeFG(),
-        HostUnavailable(), Objects(), FivePasses(), Compare(), Exposure(), Steady(), ModelRate(), ModelRateLab(), Intel(), TensorRefused(), NRFriendly(),
-        Pascal("pascal-universal", ""),
-        Pascal("pascal-standard", NeuralRendering::kPascalEditionReason),
-        Pascal("pascal-driver", NeuralRendering::kPascalDriverReason),
-        Pascal("pascal-missing-pack", NeuralRendering::kPascalAssetReason),
-        Pascal("pascal-checking", NeuralRendering::kPascalAssetsChecking),
-        Pascal("pascal-low-budget", NeuralRendering::kPascalBudgetReason), PascalOldNetwork(), Runtimes(), TestBackendsNvidia(), TestBackendsAmd(), VulkanNvidia(), VendorFSR(), FSR4Forced(), FSR4Pascal(), VulkanBackground(), VulkanAmdRefused(), VulkanAmdPortable(), HIPMissing(), VendorStandard(), VulkanPreparing(), HIPLockedVulkan(), VulkanLockedHIP(), HIPFSRRefused(), Lab(), EvenPacing(), IntelSteady(),
-        AppClean(), AppModel(), AppSteppedAside(), AppNeural(), AppFrameGenerationModel(), AppMultiplier(), AppSmoothMotionConflict(), AppSmoothMotionOnly(),
-        DegradedStartup("degraded-fg-startup", "DLSS-G did not load (feature 1000): normal presentation, the dialog's advice in the menu",
-            "slSetFeatureLoaded feature=1000 Streamline result=34 failed HRESULT=0x80004005"),
-        DegradedStartup("degraded-fg-module", "A Streamline module was missing: normal presentation",
-            "nvngx_dlssg.dll was not loaded from the configured Streamline directory failed HRESULT=0x80004005"),
-        DegradedStartup("degraded-fg-driver", "RTX 30 on driver 566.36: no frame generation, the game still starts",
-            "NVIDIA driver 566.36 is too old for RTX 20/30 frame generation failed HRESULT=0x887A0004"),
-        DegradedStartup("degraded-fg-unlock-off", "RTX 20/30 with SourceDLSSGMFGUnlock=false: no frame generation",
+    // Each scenario includes a frame snapshot and two settings drafts. A vector
+    // initializer list puts the entire set on the stack before copying it.
+    using Factory = PreviewScenario (*)();
+    static constexpr Factory factories[]{
+        Healthy, NROff, Presets, [] { return CommunityShaders(); }, [] { return CommunityShaders(true); },
+        CommunityShadersXeFG, HostUnavailable, Objects, FivePasses, Compare, Exposure, Steady,
+        ModelRate, ModelRateLab, Intel, TensorRefused, NRFriendly,
+        [] { return Pascal("pascal-universal", ""); },
+        [] { return Pascal("pascal-standard", NeuralRendering::kPascalEditionReason); },
+        [] { return Pascal("pascal-driver", NeuralRendering::kPascalDriverReason); },
+        [] { return Pascal("pascal-missing-pack", NeuralRendering::kPascalAssetReason); },
+        [] { return Pascal("pascal-checking", NeuralRendering::kPascalAssetsChecking); },
+        [] { return Pascal("pascal-low-budget", NeuralRendering::kPascalBudgetReason); },
+        PascalOldNetwork, Runtimes, TestBackendsNvidia, TestBackendsAmd, VulkanNvidia, VendorFSR,
+        FSR4Forced, FSR4Pascal, VulkanBackground, VulkanAmdRefused, VulkanAmdPortable, HIPMissing,
+        VendorStandard, VulkanPreparing, HIPLockedVulkan, VulkanLockedHIP, HIPFSRRefused, Lab, EvenPacing,
+        IntelSteady, AppClean, AppModel, AppSteppedAside, AppNeural, AppFrameGenerationModel,
+        AppMultiplier, AppSmoothMotionConflict, AppSmoothMotionOnly,
+        [] { return DegradedStartup("degraded-fg-startup", "DLSS-G did not load (feature 1000): normal presentation, the dialog's advice in the menu",
+            "slSetFeatureLoaded feature=1000 Streamline result=34 failed HRESULT=0x80004005"); },
+        [] { return DegradedStartup("degraded-fg-module", "A Streamline module was missing: normal presentation",
+            "nvngx_dlssg.dll was not loaded from the configured Streamline directory failed HRESULT=0x80004005"); },
+        [] { return DegradedStartup("degraded-fg-driver", "RTX 30 on driver 566.36: no frame generation, the game still starts",
+            "NVIDIA driver 566.36 is too old for RTX 20/30 frame generation failed HRESULT=0x887A0004"); },
+        [] { return DegradedStartup("degraded-fg-unlock-off", "RTX 20/30 with SourceDLSSGMFGUnlock=false: no frame generation",
             "RTX 20/30-series detected, but SourceDLSSGMFGUnlock=false disables its compatibility path. Set it to true in the "
-            "winning MO2 INI (including Overwrite) and restart failed HRESULT=0x887A0004"),
-        DegradedAdapter(),
-        DegradedXeFG(),
-        DegradedMFG(), DegradedGuides(), DegradedNeural(), DegradedSettings(),
-        Reflex2Active(false), Reflex2Active(true), Reflex2Active(false, Reflex2::BackendMode::BuiltinShader)};
+            "winning MO2 INI (including Overwrite) and restart failed HRESULT=0x887A0004"); },
+        DegradedAdapter, DegradedXeFG, DegradedMFG, DegradedGuides, DegradedNeural, DegradedSettings,
+        [] { return Reflex2Active(false); }, [] { return Reflex2Active(true); },
+        [] { return Reflex2Active(false, Reflex2::BackendMode::BuiltinShader); }
+    };
+    std::vector<PreviewScenario> scenarios;
+    scenarios.reserve(std::size(factories));
+    for (const auto make : factories)
+        scenarios.push_back(make());
+    return scenarios;
 }
