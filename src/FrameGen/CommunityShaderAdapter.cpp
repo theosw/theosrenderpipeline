@@ -19,7 +19,8 @@ namespace TheosRenderPipeline
         reset_ = input.reset;
         status_ = "Capturing CS world guides";
         const auto captured = resources_.CaptureGuides(input.context, input.frame, input.motion,
-            input.depth, input.render, input.output);
+            input.depth, input.render, input.output,
+            eligible_ && BottledMotionRequested() && SourceDLSSG::Backend::Get().Enabled());
         if (captured != S_OK) {
             status_ = "CS world guides unavailable";
             // Each distinct refusal once, and a few at most: this runs every frame.
@@ -234,8 +235,22 @@ namespace TheosRenderPipeline
         const auto render = resources_.RenderExtent(), output = resources_.OutputExtent();
         // No UI layer: the HUD is not in one on this route, and DLSS-G's UI
         // layer must hold the whole interface. A lens layer alone is not one.
-        prepared_ = SourceDLSSG::Backend::Get().Prepare(camera_, resources_.Motion(), resources_.Depth(),
-            nullptr, hudless, render, output.width, output.height, eligible_);
+        auto& backend = SourceDLSSG::Backend::Get();
+        const bool compare = eligible_ && BottledMotionRequested() && backend.Enabled();
+        auto* filtered = compare ? resources_.BottledMotion() : nullptr;
+        prepared_ = backend.Prepare(camera_, resources_.Motion(), resources_.Depth(),
+            nullptr, hudless, render, output.width, output.height, eligible_, filtered);
+        const auto source = !prepared_ || !compare ? MotionSource::Idle :
+            filtered ? MotionSource::Bottled : MotionSource::Game;
+        // The Lab indicator follows every frame. Throttle only the diagnostic,
+        // including the case where a missing dispatch alternates with a match.
+        if (source != motionSource_.load()) { motionSource_.store(source); }
+        if (motionLog_.ShouldLogChange(GetTickCount64(), source, 1000)) {
+            logger::info("[CS Adapter] FG motion source: {} (frame={})",
+                source == MotionSource::Bottled ? "Bottled DLSS vectors" :
+                source == MotionSource::Game ? "game vectors, no matching Bottled dispatch" : "inactive",
+                resources_.Frame());
+        }
         status_ = prepared_ ? "CS frame submitted to NVIDIA" : "CS frame preparation failed";
         return prepared_;
     }
@@ -254,6 +269,8 @@ namespace TheosRenderPipeline
     void CommunityShaderAdapter::ResetAfterRetirement()
     {
         resources_.ResetAfterRetirement(); lens_.ResetAfterRetirement(); context_.Reset();
+        motionSource_.store(MotionSource::Idle);
+        motionLog_ = {};
         history_.Reset(); candidate_.Reset();
         worldBegun_ = upscalingCompleted_ = worldCompleted_ = prepared_ = cameraValid_ = false;
         neuralBoundaryReported_ = extendedScene_ = false;

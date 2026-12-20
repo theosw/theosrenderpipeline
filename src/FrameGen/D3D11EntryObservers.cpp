@@ -24,7 +24,11 @@ namespace TheosRenderPipeline::D3D11EntryObservers
         };
         std::array<Entry<Dispatch, DispatchObserver>, Capacity> dispatchEntries;
         std::array<Entry<Copy, CopyObserver>, Capacity> copyEntries;
-        std::atomic<std::size_t> dispatchCount{}, copyCount{};
+        using Draw = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT);
+        using DrawIndexed = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, INT);
+        std::array<Entry<Draw, DrawObserver>, Capacity> drawEntries;
+        std::array<Entry<DrawIndexed, DrawObserver>, Capacity> indexedEntries;
+        std::atomic<std::size_t> dispatchCount{}, copyCount{}, drawCount{};
 
         template<std::size_t Index>
         void STDMETHODCALLTYPE DispatchHook(ID3D11DeviceContext* context, UINT x, UINT y, UINT z)
@@ -50,6 +54,27 @@ namespace TheosRenderPipeline::D3D11EntryObservers
         { return std::array<Dispatch, Capacity>{&DispatchHook<Indices>...}; }
         template<std::size_t... Indices> auto CopyHooks(std::index_sequence<Indices...>)
         { return std::array<Copy, Capacity>{&CopyHook<Indices>...}; }
+
+        template<class Function, class... Args>
+        void ForwardDraw(Entry<Function, DrawObserver>& entry, ID3D11DeviceContext* context, Args... args)
+        {
+            const auto original = entry.original.load(std::memory_order_acquire);
+            const bool observe = depth == 0;
+            Scope scope;
+            const auto replay = [&] { original(context, args...); };
+            replay();
+            if (observe) { entry.observer(context, std::cref(replay)); }
+        }
+        template<std::size_t Index>
+        void STDMETHODCALLTYPE DrawHook(ID3D11DeviceContext* context, UINT count, UINT start)
+        { ForwardDraw(drawEntries[Index], context, count, start); }
+        template<std::size_t Index>
+        void STDMETHODCALLTYPE IndexedHook(ID3D11DeviceContext* context, UINT count, UINT start, INT base)
+        { ForwardDraw(indexedEntries[Index], context, count, start, base); }
+        template<std::size_t... Indices> auto DrawHooks(std::index_sequence<Indices...>)
+        { return std::array<Draw, Capacity>{&DrawHook<Indices>...}; }
+        template<std::size_t... Indices> auto IndexedHooks(std::index_sequence<Indices...>)
+        { return std::array<DrawIndexed, Capacity>{&IndexedHook<Indices>...}; }
 
         template<class Function, class Observer>
         bool Install(void* target, Observer observer, std::array<Entry<Function, Observer>, Capacity>& entries,
@@ -92,6 +117,19 @@ namespace TheosRenderPipeline::D3D11EntryObservers
         const bool dispatchOK = Install(table[D3D11ContextSlots::kDispatch], dispatch, dispatchEntries, dispatchHooks, dispatchCount);
         const bool copyOK = Install(table[D3D11ContextSlots::kCopyResource], copy, copyEntries, copyHooks, copyCount);
         return dispatchOK && copyOK;
+    }
+    bool EnsureDraws(ID3D11DeviceContext* context, DrawObserver observer)
+    {
+        if (!context || !observer || depth) { return false; }
+        std::lock_guard lock(installMutex);
+        static const auto initialized = MH_Initialize();
+        if (initialized != MH_OK && initialized != MH_ERROR_ALREADY_INITIALIZED) { return false; }
+        const auto* table = *reinterpret_cast<void***>(context);
+        static const auto draws = DrawHooks(std::make_index_sequence<Capacity>{});
+        static const auto indexed = IndexedHooks(std::make_index_sequence<Capacity>{});
+        const bool indexedOK = Install(table[D3D11ContextSlots::kDrawIndexed], observer, indexedEntries, indexed, drawCount);
+        const bool drawOK = Install(table[D3D11ContextSlots::kDraw], observer, drawEntries, draws, drawCount);
+        return indexedOK && drawOK;
     }
     std::size_t DispatchEntries() { return dispatchCount.load(std::memory_order_relaxed); }
     std::size_t CopyEntries() { return copyCount.load(std::memory_order_relaxed); }

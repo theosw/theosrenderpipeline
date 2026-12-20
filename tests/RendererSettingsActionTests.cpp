@@ -169,6 +169,16 @@ void Generation()
         Require(CountRendererSettingsChanges(draft, current) == 1, "the lens choice participates in Apply/Discard");
     }
     {
+        CSimpleIniA legacy;
+        RendererSettingsDraft current; current.valid = true;
+        current.sourceDLSSG = LoadPreferences(legacy);
+        Require(!current.sourceDLSSG.bottledMotionVectors, "old INIs keep game motion vectors");
+        auto draft = current;
+        draft.sourceDLSSG.bottledMotionVectors = true;
+        Require(CountRendererSettingsChanges(draft, current) == 1, "Bottled motion participates in Apply/Discard");
+        Require(SanitizePreferences(draft.sourceDLSSG).bottledMotionVectors, "Apply preserves the Bottled opt-in");
+    }
+    {
         using TheosRenderPipeline::XeFGDefaultSceneChangeThreshold;
         CSimpleIniA ini;
         Require(LoadPreferences(ini).xefgSceneChangeThreshold == XeFGDefaultSceneChangeThreshold,

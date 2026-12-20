@@ -1,4 +1,8 @@
-# Theo's Render Pipeline — Universal, 0.8.0
+# Theo's Render Pipeline — Universal, 0.8.1
+
+Version 0.8.1 fixes the disappearing HUD and reduces third-person hair
+ghosting with Reflex 2 on Community Shaders and Bottled Shaders. It also
+fixes a long pause when first switching to XeFG Tensor.
 
 Version 0.8.0 adds experimental Frame Warp. It works with frame generation
 on or off and starts disabled. In **Frame generation > Reflex 2**, choose
@@ -163,9 +167,8 @@ x3-x6 is now included in Universal only.
 
 Version 0.4.0 adds experimental Intel XeSS upscaling and XeFG frame generation
 (official x2, plus experimental x3-x6), selected automatically on AMD and other
-non-NVIDIA GPUs. Standard includes Intel's runtimes. Both editions include a
-Community Shaders override that keeps CS frame generation and Reflex off. NVIDIA
-runtimes and defaults are unchanged; NR still requires NVIDIA RTX hardware.
+non-NVIDIA GPUs. Standard includes Intel's runtimes. NVIDIA runtimes and
+defaults are unchanged. NR still requires NVIDIA RTX hardware.
 
 Version 0.3.7 adds menu-key rebinding under Advanced > Menu key and live
 experimental HDR output switching with Apply. The first HDR activation briefly
@@ -217,7 +220,7 @@ GTX 10 DLSS-G provider, its compatibility pack and NVIDIA-LICENSES.txt.
 For the other NVIDIA runtimes, download the SR/FG files below and the NR
 runtime if you want NR.
 Alternatively, install Standard first and Universal after it in MO2; Standard
-0.8.0 supplies the complete NVIDIA and Intel runtime bundles, including the
+0.8.1 supplies the complete NVIDIA and Intel runtime bundles, including the
 original NR 310.9.16 and the retained older NR runtime. Universal adds the
 compatibility pack and legacy INT8 alternative. In that setup,
 skip the runtime downloads below.
@@ -421,26 +424,19 @@ Radeon (see the AMD section).
 
 ENB is optional. With Community Shaders, keep CS upscaling enabled. TRP provides
 FG/Reflex/NR while CS retains upscaling, render scale, sharpening and colour.
-Both editions include these Community Shaders files:
 
-- CS 1.9.1: `SKSE/Plugins/CommunityShaders/Overrides/TheosRenderPipeline_Upscaling.json`.
-  This override keeps CS frame generation and Reflex off at startup. If you disable
-  it in CS's Overrides tab, turn Frame Generation and Reflex off under CS Upscaling.
-- Newer CS / Bottled Shaders: `SKSE/Plugins/CommunityShaders/Presets/Theos Render Pipeline/Theos Render Pipeline.json`
-  and `SKSE/Plugins/CommunityShaders/Presets/Theos Render Pipeline/Baseline/TheosRenderPipeline_Upscaling.json`.
-  Enable **Theo's Render Pipeline** under **Presets > Baseline** once, then restart
-  Skyrim. The pack keeps CS frame generation and Reflex off and leaves CS upscaling
-  unchanged. You can instead turn Frame Generation and Reflex off under CS Upscaling
-  and restart.
+With **CS 2.x or Bottled Shaders 2.x**, enable **Theo's Render Pipeline** under
+**Presets > Baseline** once, then restart Skyrim. The preset turns off CS frame
+generation and Reflex without changing your upscaling settings.
 
-Newer CS ignores the old Overrides file and may report it as an incompatible
-old-format override. Both formats are included until CS's next stable release so
-CS 1.9.1 still works. On newer CS, installing the files alone does not enable the
-Baseline pack. If CS frame generation stays on or is forced, TRP may be unable to
-start rendering and Skyrim closes after an explanation. If that prevents you from
-opening CS, temporarily disable TRP, start Skyrim and turn Frame Generation off
-under CS Upscaling. Close Skyrim, re-enable TRP and restart. You can then enable
-the Baseline pack on newer CS and restart again. TRP does not change CS's settings files.
+With **CS 1.9.1**, or if you prefer manual setup, turn off **Frame Generation**,
+its force option and **Reflex** under **Upscaling** in CS. Restart Skyrim.
+If Skyrim closes before you can open CS, temporarily disable TRP, make those
+changes, then close Skyrim and re-enable TRP.
+
+If CS reports an old override after an upgrade, remove only
+`SKSE/Plugins/CommunityShaders/Overrides/TheosRenderPipeline_Upscaling.json`
+from any older TRP installation. Keep the copy under `Presets`.
 
 Bottled Shaders' default post-processing preset turns on Depth of Field, lens flare and colour grading; if near objects look blurred, turn off Depth of Field under Post Processing. With Bottled's Camera FX and frame generation on, TRP has Bottled draw its lens effects (rain, frost, blood on the lens) into a layer under the HUD, so frame generation sees them the way it sees the HUD (not yet tested in game). This works on Bottled builds TRP recognises (checked: V2 2.0.1), changes nothing on disk, and Lab > Bottled lens effects turns it off.
 
@@ -489,7 +485,7 @@ an RTX 4080 SUPER: ordinary 6.8.0.2158 and full add-on 6.8.0.2155, with
 early NR and x4. Sky Reflection Fix's ReShade registration was excluded;
 Rumble passed a separate initial test. Combined third-party add-ons,
 Standard gameplay and CS with ReShade remain unverified. These were earlier
-development builds; the exact 0.8.0 package has not been tested with ReShade.
+development builds; the exact 0.8.1 package has not been tested with ReShade.
 
 MartysMods ReGrade+ (ReShade 6.6 or newer) used to crash the game while TRP
 started ReShade: it prepares itself only in a device event that ReShade does not

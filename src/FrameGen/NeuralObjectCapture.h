@@ -20,6 +20,7 @@ namespace TheosRenderPipeline::NeuralRendering
         static constexpr const char* kSkipNames[]{ "none", "input", "side-effects", "no-depth", "depth-target", "depth-shape",
             "viewport", "depth-state", "blend", "state-cache" };
         Skip LastSkip() const { return lastSkip_; }
+        bool LastBlended() const { return lastBlended_; }
         // The values the latest viewport or depth-target check rejected, for diagnostics.
         D3D11_VIEWPORT LastViewport() const { return lastViewport_; }
         UINT LastViewportCount() const { return lastViewportCount_; }
@@ -44,6 +45,7 @@ namespace TheosRenderPipeline::NeuralRendering
         std::unordered_map<ID3D11DepthStencilState*, DepthState> blendedDepths_;
         std::uint64_t frame_{(std::numeric_limits<std::uint64_t>::max)()}, draws_{};
         Skip lastSkip_{Skip::None};
+        bool lastBlended_{};
         D3D11_VIEWPORT lastViewport_{};
         UINT lastViewportCount_{};
     };

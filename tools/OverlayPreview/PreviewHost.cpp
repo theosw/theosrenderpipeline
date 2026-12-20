@@ -127,6 +127,7 @@ void OverlayUI::ApplySettingsDraft(bool saveAsDefault)
 }
 
 void OverlayUI::RequestFrameGeneration(bool) {}
+void OverlayUI::ConfigureBottledMotionLive(bool) {}
 void OverlayUI::ConfigureReflex2Live(const TheosRenderPipeline::Reflex2::Settings& settings)
 {
     namespace R2 = TheosRenderPipeline::Reflex2;
@@ -160,7 +161,7 @@ TheosRenderPipeline::Support::Summary OverlayUI::CaptureSupportSystem()
     summary.gpu = nvidia ? "NVIDIA GeForce RTX 4080 SUPER" : "AMD Radeon RX 7800 XT";
     summary.driver = nvidia ? "621.01 (32.0.16.2101)" : "32.0.21030.2001";
     summary.userProfile = "C:\\Users\\Player";
-    summary.modules = {{"TheosRenderPipeline.dll", "0.8.0.0", "C:\\Users\\Player\\MO2\\mods\\TRP\\SKSE\\Plugins\\TheosRenderPipeline.dll"}};
+    summary.modules = {{"TheosRenderPipeline.dll", "0.8.1.0", "C:\\Users\\Player\\MO2\\mods\\TRP\\SKSE\\Plugins\\TheosRenderPipeline.dll"}};
     return summary;
 }
 void OverlayUI::ClearTimingWindow() {}
@@ -185,8 +186,9 @@ void OverlayUI::DrawLabXeFGControls()
     LabDetailsUnavailable();
 }
 
-void OverlayUI::DrawLabGenerationControls(const FrameView&)
+void OverlayUI::DrawLabGenerationControls(const FrameView& view)
 {
+    DrawBottledMotionControl(view, TR("Using Bottled"));
     LabDetailsUnavailable();
 }
 

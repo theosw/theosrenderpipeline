@@ -26,8 +26,8 @@ namespace TheosRenderPipeline::Reflex2
         ID3D12Resource* depth{};
         ID3D12Resource* objects{};     // Optional packed depth+group object classification texture
         std::uint32_t objectMaskGroup{ 1 }; // 1 = Group::FirstPerson, 2 = Group::Player (3rd person)
-        ID3D12Resource* ui{};          // Optional premultiplied UI layer (composited after warp)
-        ID3D12Resource* backbuffer{};  // Optional fallback display buffer (used only when ui is absent)
+        ID3D12Resource* ui{};          // UI layer, or the finished real frame when uiReference is present
+        ID3D12Resource* uiReference{}; // Same real frame without UI, even on generated presents
         ID3D12Resource* noWarpMask{};  // Optional explicit mask (red > 0 skips warp)
         ID3D12Resource* destination{}; // Swapchain backbuffer or output target
         bool depthInverted{};
@@ -144,6 +144,7 @@ namespace TheosRenderPipeline::Reflex2
         // A closed but unsubmitted list never populated its cached GPU textures.
         void DiscardRecording() noexcept;
         static bool PublicNgxInitialized() noexcept;
+        static bool CanCompareUI(ID3D12Resource* composed, ID3D12Resource* clean, ID3D12Resource* destination) noexcept;
 
         // Caller must retire GPU work referencing owned textures/handles before calling.
         void ResetAfterRetirement();
@@ -153,6 +154,9 @@ namespace TheosRenderPipeline::Reflex2
         const std::string& ShaderStatus() const noexcept { return shaderStatus_; }
 
     private:
+#if defined(TRP_REFLEX2_STANDALONE)
+        friend struct WarpHudTest;
+#endif
         HRESULT EnsureOutputTarget(ID3D12Device* device, UINT width, UINT height, DXGI_FORMAT format);
         HRESULT EnsureMaskResources(ID3D12Device* device, UINT width, UINT height);
         HRESULT EnsureDepthReprojResources(ID3D12Device* device, UINT width, UINT height);

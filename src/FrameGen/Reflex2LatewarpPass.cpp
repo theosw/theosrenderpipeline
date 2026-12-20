@@ -325,7 +325,7 @@ void main(uint3 id : SV_DispatchThreadID)
             std::uint32_t hasUI{};
             std::uint32_t premultipliedUI{};
             std::uint32_t hasNoWarpMask{};
-            std::uint32_t hasBackbuffer{};
+            std::uint32_t hasUIReference{};
             std::uint32_t edgeBlend{};
             std::uint32_t finishNgx{};
             std::uint32_t depthInverted{};
@@ -358,7 +358,7 @@ cbuffer WarpConstants : register(b0)
     uint HasUI;
     uint PremultipliedUI;
     uint HasNoWarpMask;
-    uint HasBackbuffer;
+    uint HasUIReference;
     uint EdgeBlend;
     uint FinishNgx;
     uint DepthInverted;
@@ -373,13 +373,35 @@ Texture2D<float4> HudlessTex : register(t0);
 Texture2D<float> DepthTex : register(t1);
 Texture2D<float4> UITex : register(t2);
 Texture2D<float> NoWarpMaskTex : register(t3);
-Texture2D<float4> BackbufferTex : register(t4);
+Texture2D<float4> UIReferenceTex : register(t4);
 Texture2D<float4> NextRealColorTex : register(t5);
 Texture2D<float> NextRealDepthTex : register(t6);
 Texture2D<float4> PrevRealColorTex : register(t7);
 Texture2D<float> PrevRealDepthTex : register(t8);
 RWTexture2D<float4> OutputTex : register(u0);
 SamplerState LinearClamp : register(s0);
+
+float4 CompositeUI(float4 world, int3 p)
+{
+    if (HasUI == 0) return world;
+    const float4 ui = UITex.Load(p);
+    float a = saturate(ui.a);
+    if (HasUIReference != 0) {
+        // CS has already applied brightness and display encoding. Preserve its
+        // finished pixels only where they differ from the unwarped real scene.
+        // Ignore alpha: the composed frame can be opaque everywhere.
+        a = any(abs(ui.rgb - UIReferenceTex.Load(p).rgb) > 0.001) ? 1.0 : 0.0;
+        world.rgb = lerp(world.rgb, ui.rgb, a);
+    } else if (PremultipliedUI != 0) {
+        world.rgb = world.rgb * (1.0 - a) + ui.rgb;
+    } else {
+        world.rgb = lerp(world.rgb, ui.rgb, a);
+    }
+    if (FinishNgx != 0 && DebugView != 0 && a > 0.08) {
+        world.rgb = lerp(world.rgb, float3(1.0, 0.15, 0.85), 0.35 * a);
+    }
+    return float4(world.rgb, 1.0);
+}
 
 float InvDistProxy(float z)
 {
@@ -585,20 +607,7 @@ void main(uint3 id : SV_DispatchThreadID)
             }
         }
 
-        if (HasUI != 0) {
-            const float4 ui = UITex.Load(int3(id.xy, 0));
-            const float a = saturate(ui.a);
-            if (PremultipliedUI != 0) {
-                color.rgb = color.rgb * (1.0 - a) + ui.rgb;
-            } else {
-                color.rgb = lerp(color.rgb, ui.rgb, a);
-            }
-            if (DebugView != 0 && a > 0.08) {
-                color.rgb = lerp(color.rgb, float3(1.0, 0.15, 0.85), 0.35 * a);
-            }
-            color.a = 1.0;
-        }
-        OutputTex[id.xy] = color;
+        OutputTex[id.xy] = CompositeUI(color, int3(id.xy, 0));
         return;
     }
 
@@ -654,18 +663,7 @@ void main(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    if (HasUI != 0) {
-        const float4 ui = UITex.Load(int3(id.xy, 0));
-        const float a = saturate(ui.a);
-        if (PremultipliedUI != 0) {
-            worldColor.rgb = worldColor.rgb * (1.0 - a) + ui.rgb;
-        } else {
-            worldColor.rgb = lerp(worldColor.rgb, ui.rgb, a);
-        }
-        worldColor.a = 1.0;
-    }
-
-    OutputTex[id.xy] = worldColor;
+    OutputTex[id.xy] = CompositeUI(worldColor, int3(id.xy, 0));
 }
 )";
 
@@ -782,6 +780,20 @@ void main(uint3 id : SV_DispatchThreadID)
     DXGI_FORMAT LatewarpPass::TypedSRVFormat(DXGI_FORMAT format) noexcept
     {
         return TypedUAVFormat(format);
+    }
+
+    bool LatewarpPass::CanCompareUI(ID3D12Resource* composed, ID3D12Resource* clean, ID3D12Resource* destination) noexcept
+    {
+        if (!composed || !clean || !destination || composed == clean) { return false; }
+        const auto dst = destination->GetDesc();
+        const auto format = TypedSRVFormat(dst.Format);
+        const auto matches = [&](ID3D12Resource* image) {
+            const auto desc = image->GetDesc();
+            return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1 &&
+                desc.SampleDesc.Count == 1 && !(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
+                desc.Width == dst.Width && desc.Height == dst.Height && TypedSRVFormat(desc.Format) == format;
+        };
+        return format != DXGI_FORMAT_UNKNOWN && matches(composed) && matches(clean);
     }
 
     DXGI_FORMAT LatewarpPass::DepthSRVFormat(DXGI_FORMAT format) noexcept
@@ -1931,7 +1943,6 @@ void main(uint3 id : SV_DispatchThreadID)
         WarpInputs inputs = source;
         if (finishNgx) {
             inputs.hudless = finishNgxSource; // t0 = warped pure HUD-free world
-            inputs.backbuffer = source.hudless; // t4 = unwarped pure HUD-free world (for edgeBlend)
         }
         HRESULT hr = EnsureShaderPipeline(device);
         if (FAILED(hr)) {
@@ -1991,7 +2002,7 @@ void main(uint3 id : SV_DispatchThreadID)
         cb.hasUI = inputs.ui ? 1u : 0u;
         cb.premultipliedUI = inputs.premultipliedUI ? 1u : 0u;
         cb.hasNoWarpMask = activeMask ? 1u : 0u;
-        cb.hasBackbuffer = inputs.backbuffer ? 1u : 0u;
+        cb.hasUIReference = inputs.uiReference ? 1u : 0u;
         cb.edgeBlend = inputs.edgeBlend ? 1u : 0u;
         cb.finishNgx = finishNgx ? 1u : 0u;
         cb.depthInverted = inputs.depthInverted ? 1u : 0u;
@@ -2035,15 +2046,9 @@ void main(uint3 id : SV_DispatchThreadID)
         srv.Format = DXGI_FORMAT_R8_UNORM;
         device->CreateShaderResourceView(activeMask, &srv, cpuAt(3));
 
-        // t4: Backbuffer (or null SRV)
-        if (inputs.backbuffer) {
-            const DXGI_FORMAT bbFmt = TypedSRVFormat(inputs.backbuffer->GetDesc().Format);
-            srv.Format = bbFmt != DXGI_FORMAT_UNKNOWN ? bbFmt : hudSrvFmt;
-            device->CreateShaderResourceView(inputs.backbuffer, &srv, cpuAt(4));
-        } else {
-            srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            device->CreateShaderResourceView(nullptr, &srv, cpuAt(4));
-        }
+        // t4: real HUD-less reference, independent of the warped/generated world at t0.
+        srv.Format = inputs.uiReference ? TypedSRVFormat(inputs.uiReference->GetDesc().Format) : DXGI_FORMAT_R8G8B8A8_UNORM;
+        device->CreateShaderResourceView(inputs.uiReference, &srv, cpuAt(4));
 
         // t5/t6: NextRealColor / NextRealDepth (or null SRVs)
         if (validNextReal) {
@@ -2088,7 +2093,7 @@ void main(uint3 id : SV_DispatchThreadID)
             if (srvCount < srvResources.size()) { srvResources[srvCount++] = r; }
         };
         pushSrv(inputs.hudless);
-        pushSrv(inputs.backbuffer);
+        pushSrv(inputs.uiReference);
         pushSrv(inputs.depth);
         pushSrv(inputs.ui);
         pushSrv(activeMask);
@@ -2149,6 +2154,10 @@ void main(uint3 id : SV_DispatchThreadID)
             return S_FALSE;
         }
 
+        if (inputs.uiReference && !CanCompareUI(inputs.ui, inputs.uiReference, inputs.destination)) {
+            if (outStatus) { *outStatus = "Incompatible HUD reference"; }
+            return DXGI_ERROR_UNSUPPORTED;
+        }
         if (inputs.ui) {
             const auto ui = inputs.ui->GetDesc();
             const auto dst = inputs.destination->GetDesc();

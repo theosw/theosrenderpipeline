@@ -393,6 +393,11 @@ void OverlayUI::RequestFrameGeneration(bool enabled)
     SourceFrameGeneration::GetSingleton()->RequestRuntimeInterpolation(enabled);
 }
 
+void OverlayUI::ConfigureBottledMotionLive(bool enabled)
+{
+    NvidiaHost::GetSingleton()->CommunityFrame().RequestBottledMotion(enabled);
+}
+
 void OverlayUI::ConfigureReflex2Live(const TheosRenderPipeline::Reflex2::Settings& settings)
 {
     TheosRenderPipeline::SourceDLSSG::Backend::Get().ConfigureReflex2(settings);

@@ -18,6 +18,23 @@ bool NoTensorCores(const OverlayUI::FrameView& view)
 }
 }
 
+void OverlayUI::DrawBottledMotionControl(const FrameView& view, const char* source)
+{
+    auto& useBottled = settingsDraft.sourceDLSSG.bottledMotionVectors;
+    ImGui::BeginDisabled(!view.communityShaders);
+    if (ImGui::Checkbox(TR("Bottled motion vectors (Lab)"), &useBottled))
+        ConfigureBottledMotionLive(useBottled);
+    ImGui::EndDisabled();
+    DrawSettingsHelp(view.communityShaders
+        ? TR("Use Bottled's DLSS motion vectors for frame generation when available.")
+        : TR("Requires Community Shaders."));
+    if (view.communityShaders && useBottled)
+    {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", source);
+    }
+}
+
 void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& view)
 {
     const auto& sourceDLSSGActive = view.sourceDLSSGActive;
@@ -101,7 +118,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
         DrawSettingsValue(TR("UI composition"),
             isPascal ? TR("Current UI on real and generated frames") : anr ? TR("UI layer + HUD-less")
             : intel ? (!view.uiRecomposition ? TR("Interpolated with the scene") : view.xefg.uiTexture ? TR("UI layer + HUD-less") : TR("Extracted from frame"))
-            : !sourceState.uiRecompositionRequested ? TR("Interpolated with the scene")
+            : (view.communityShaders || !sourceState.uiRecompositionRequested) ? TR("Interpolated with the scene")
             : !frameGenerationRuntimeActive ? TR("Recompose requested")
             : sourceState.options.enableUserInterfaceRecomposition == sl::eTrue ? TR("Recomposed by DLSS-G")
                                                                                   : TR("Waiting for HUD-less and UI layers"));
@@ -467,12 +484,17 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
                     else
                     {
                         auto& preset = draft.preset;
-                        int index = preset == SD::DlssgPreset::C ? 2 : preset == SD::DlssgPreset::B ? 1 : 0;
+                        // CS supplies no separate HUD layer to DLSS-G. Keep the saved preset for XeFG.
+                        const bool csDLSSG = view.communityShaders &&
+                            draft.provider == TheosRenderPipeline::FrameGenerationProvider::NVIDIA;
+                        const bool showRecompose = !csDLSSG && SD::UsesUIRecomposition(preset);
+                        int index = preset == SD::DlssgPreset::C ? 2 : showRecompose ? 1 : 0;
                         ImGui::SetNextItemWidth(hudWidth);
                         const char* anrHelp = editANR ? TR("ANR handles the HUD automatically.") : nullptr;
                         const bool hudChanged = Segmented("hud", index, {
                             {TR("Interpolate"), true, anrHelp ? anrHelp : TR("Blends the HUD with the scene. Moving text can blur.")},
-                            {TR("Recompose"), true, anrHelp ? anrHelp : TR("Keeps the HUD sharp in motion. Uses more VRAM.")},
+                            {TR("Recompose"), !csDLSSG, csDLSSG ? TR("Unavailable with DLSS-G and Community Shaders.")
+                                : anrHelp ? anrHelp : TR("Keeps the HUD sharp in motion. Uses more VRAM.")},
                             {TR("Lite"), !editIntel && !editANR, anrHelp ? anrHelp : editIntel ? TR("XeFG uses Interpolate for this setting.")
                                 : TR("Uses less GPU time and blends the HUD with the scene.")}});
                         if (hudChanged) { preset = index == 2 ? SD::DlssgPreset::C : index == 1 ? SD::DlssgPreset::B : SD::DlssgPreset::A; }
@@ -593,7 +615,7 @@ void OverlayUI::DrawFrameGenerationPanel(float tabCardHeight, const FrameView& v
         }
 
         // Keep the original Reflex2 settings keys for existing profiles.
-        DrawSettingsHeading(TR("Reflex 2"));
+        DrawSettingsHeading(TR("Reflex 2 (Experimental)"));
         {
             namespace R2 = TheosRenderPipeline::Reflex2;
             auto& r2 = draft.reflex2;

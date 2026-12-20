@@ -10,14 +10,6 @@
       "policy": "replace"
     },
     {
-      "path": "SKSE/Plugins/CommunityShaders/Overrides/TheosRenderPipeline_Upscaling.json",
-      "editions": [
-        "Standard",
-        "Universal"
-      ],
-      "policy": "replace"
-    },
-    {
       "path": "SKSE/Plugins/CommunityShaders/Presets/Theos Render Pipeline/Baseline/TheosRenderPipeline_Upscaling.json",
       "editions": [
         "Standard",

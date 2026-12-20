@@ -20,6 +20,33 @@
 using namespace TheosRenderPipeline::Reflex2;
 using Microsoft::WRL::ComPtr;
 
+namespace TheosRenderPipeline::Reflex2
+{
+    // Exercise the production cleanup and finish shaders without a vendor runtime or a live presenter.
+    struct WarpHudTest
+    {
+        PostFgPresentHook hook;
+
+        HRESULT CleanGenerated(ID3D12Device* device, ID3D12GraphicsCommandList* list,
+            ID3D12Resource* generated, WarpInputs& inputs)
+        {
+            const auto desc = generated->GetDesc();
+            const auto width = static_cast<UINT>(desc.Width);
+            HRESULT hr = hook.EnsureBackbufferTargets(device, width, desc.Height, desc.Format);
+            if (FAILED(hr)) { return hr; }
+            hr = hook.RecordCleanHudless(device, list, 0, generated, inputs.ui, inputs.uiReference, true, width, desc.Height);
+            if (SUCCEEDED(hr)) { inputs.hudless = hook.cleanHudless_.Get(); }
+            return hr;
+        }
+
+        static HRESULT Finish(LatewarpPass& pass, ID3D12Device* device, ID3D12GraphicsCommandList* list,
+            const WarpInputs& inputs, ID3D12Resource* warped)
+        {
+            return pass.RecordFinishNgx(device, list, 0, inputs, nullptr, warped);
+        }
+    };
+}
+
 namespace
 {
     int gFailures = 0;
@@ -659,7 +686,9 @@ namespace
         CHECK(NVSDK_NGX_SUCCEED(params.Get("Latewarp.Backbuffer.Subrect.Height", &u)) && u == 1440u);
     }
 
-    void TestBuiltinD3D12WarpExecution()
+    enum class HudCase { Layer, Composited, Generated, NvidiaFinish };
+
+    void TestD3D12WarpExecution(HudCase hud)
     {
         ComPtr<IDXGIFactory4> factory;
         if (FAILED(::CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
@@ -704,11 +733,13 @@ namespace
                 D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&out)));
         };
 
+        const bool composed = hud != HudCase::Layer;
+        const auto format = composed ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
         ComPtr<ID3D12Resource> hudless, ui, depth, dest;
-        CHECK(createTex(DXGI_FORMAT_R8G8B8A8_UNORM, hudless));
-        CHECK(createTex(DXGI_FORMAT_R8G8B8A8_UNORM, ui));
+        CHECK(createTex(format, hudless));
+        CHECK(createTex(format, ui));
         CHECK(createTex(DXGI_FORMAT_R32_FLOAT, depth));
-        CHECK(createTex(DXGI_FORMAT_R8G8B8A8_UNORM, dest));
+        CHECK(createTex(format, dest));
 
         auto uploadTex = [&](ID3D12Resource* target, const void* pixels, UINT bpp, ComPtr<ID3D12Resource>& staging) {
             D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
@@ -780,9 +811,9 @@ namespace
             }
         }
 
-        // Combined FG backbuffer = world + green crosshair at (64,64) to test Backbuffer delta-blend too.
+        // CS supplies a full, opaque display image, including a green crosshair at (64,64).
         ComPtr<ID3D12Resource> backbuf;
-        CHECK(createTex(DXGI_FORMAT_R8G8B8A8_UNORM, backbuf));
+        CHECK(createTex(format, backbuf));
         std::vector<std::uint8_t> backPixels = hudPixels;
         for (UINT y = 63; y <= 65; ++y) {
             for (UINT x = 63; x <= 65; ++x) {
@@ -797,7 +828,7 @@ namespace
         // Supply a bright BLUE NextReal donor frame aligned to the target camera so the newly
         // uncovered right border strip (where srcUV.x > 1.0 in the rendered frame) fills with BLUE.
         ComPtr<ID3D12Resource> donorColor;
-        CHECK(createTex(DXGI_FORMAT_R8G8B8A8_UNORM, donorColor));
+        CHECK(createTex(format, donorColor));
         std::vector<std::uint8_t> donorPixels(kW * kH * 4, 0);
         for (UINT i = 0; i < kW * kH; ++i) {
             donorPixels[i * 4 + 0] = 0;
@@ -805,12 +836,30 @@ namespace
             donorPixels[i * 4 + 2] = 255;
             donorPixels[i * 4 + 3] = 255;
         }
+        const auto uploadColor = [&](ID3D12Resource* target, const std::vector<std::uint8_t>& pixels,
+                                     ComPtr<ID3D12Resource>& staging) {
+            if (!composed) { uploadTex(target, pixels.data(), 4, staging); return; }
+            std::vector<UINT> packed(kW * kH);
+            for (UINT i = 0; i < packed.size(); ++i) {
+                const auto* c = pixels.data() + i * 4;
+                packed[i] = (c[0] * 1023u / 255) | ((c[1] * 1023u / 255) << 10) |
+                    ((c[2] * 1023u / 255) << 20) | ((c[3] * 3u / 255) << 30);
+            }
+            uploadTex(target, packed.data(), 4, staging);
+        };
         ComPtr<ID3D12Resource> s1, s2, s3, s4, s5;
-        uploadTex(hudless.Get(), hudPixels.data(), 4, s1);
-        uploadTex(ui.Get(), uiPixels.data(), 4, s2);
+        uploadColor(hudless.Get(), hudPixels, s1);
+        if (hud == HudCase::Generated) {
+            // This blue patch exists only in the generated world. It should move with the red stripe.
+            uiPixels = backPixels;
+            for (UINT y = 37; y <= 43; ++y) {
+                for (UINT x = 62; x <= 66; ++x) { uiPixels[(y * kW + x) * 4 + 2] = 255; }
+            }
+        }
+        uploadColor(ui.Get(), uiPixels, s2);
         uploadTex(depth.Get(), depthPixels.data(), 4, s3);
-        uploadTex(backbuf.Get(), backPixels.data(), 4, s4);
-        uploadTex(donorColor.Get(), donorPixels.data(), 4, s5);
+        uploadColor(backbuf.Get(), backPixels, s4);
+        uploadColor(donorColor.Get(), donorPixels, s5);
 
         const auto cam = MakeTestCamera(false, false);
         const float yawDeg = 5.0f;
@@ -824,10 +873,10 @@ namespace
         donorCam.cameraRight = { cY, sY, 0.0f };
 
         WarpInputs in{};
-        in.backbuffer = backbuf.Get();
-        in.hudless = backbuf.Get();
+        in.hudless = hudless.Get();
         in.depth = depth.Get();
-        in.ui = ui.Get();
+        in.ui = composed ? backbuf.Get() : ui.Get();
+        in.uiReference = composed ? hudless.Get() : nullptr;
         in.destination = dest.Get();
         in.depthInverted = false;
         in.premultipliedUI = true;
@@ -844,11 +893,22 @@ namespace
         CHECK(in.hasNextReal);
 
         LatewarpPass pass;
+        WarpHudTest fixture;
+        if (hud == HudCase::Generated) {
+            CHECK(fixture.CleanGenerated(device.Get(), list.Get(), ui.Get(), in) == S_OK);
+        }
+        if (composed) {
+            auto bad = in;
+            bad.uiReference = depth.Get();
+            CHECK(pass.Record(device.Get(), list.Get(), 0, BackendMode::BuiltinShader, bad) == DXGI_ERROR_UNSUPPORTED);
+        }
         BackendMode used{};
         std::string status;
-        const HRESULT hr = pass.Record(device.Get(), list.Get(), 0, BackendMode::BuiltinShader, in, &used, &status);
+        const HRESULT hr = hud == HudCase::NvidiaFinish
+            ? WarpHudTest::Finish(pass, device.Get(), list.Get(), in, donorColor.Get())
+            : pass.Record(device.Get(), list.Get(), 0, BackendMode::BuiltinShader, in, &used, &status);
         CHECK(hr == S_OK);
-        CHECK(used == BackendMode::BuiltinShader);
+        if (hud != HudCase::NvidiaFinish) { CHECK(used == BackendMode::BuiltinShader); }
 
         // Readback dest.
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
@@ -893,13 +953,27 @@ namespace
         D3D12_RANGE readRange{ 0, static_cast<SIZE_T>(totalBytes) };
         CHECK(SUCCEEDED(readback->Map(0, &readRange, reinterpret_cast<void**>(const_cast<std::uint8_t**>(&mapped)))));
 
-        const auto pixelAt = [&](UINT x, UINT y) {
-            return mapped + fp.Offset + static_cast<std::size_t>(y) * fp.Footprint.RowPitch + static_cast<std::size_t>(x) * 4;
+        const auto pixelAt = [&](UINT x, UINT y) -> std::array<UINT, 3> {
+            const auto* p = mapped + fp.Offset + static_cast<std::size_t>(y) * fp.Footprint.RowPitch + static_cast<std::size_t>(x) * 4;
+            if (!composed) { return {p[0], p[1], p[2]}; }
+            UINT v{};
+            std::memcpy(&v, p, sizeof(v));
+            return {(v >> 2) & 255u, (v >> 12) & 255u, (v >> 22) & 255u};
         };
 
         // 1. UI crosshair at (64, 64) must remain stationary and pure GREEN!
-        const auto* uiCenter = pixelAt(64, 64);
+        const auto uiCenter = pixelAt(64, 64);
         CHECK(uiCenter[0] < 10 && uiCenter[1] > 240 && uiCenter[2] < 10);
+        for (UINT x = 0; x < kW; ++x) {
+            if (x < 63 || x > 65) { CHECK(pixelAt(x, 64)[1] < 10); } // No displaced duplicate.
+        }
+        const D3D12_RANGE noWrite{ 0, 0 };
+        if (hud == HudCase::NvidiaFinish) {
+            // Stand-in for a warped NGX image: blue throughout, except where UI is restored.
+            CHECK(pixelAt(64, 20)[2] > 240 && pixelAt(32, 64)[2] > 240);
+            readback->Unmap(0, &noWrite);
+            return;
+        }
 
         // 2. Red world stripe on row y=20 (away from UI) must have shifted LEFT to ~64 - 0.5*128*tan(5 deg)*fx.
         double redCentroidX = 0.0;
@@ -914,6 +988,10 @@ namespace
         const double expectedShiftPx = 0.5 * kW * std::tan(yawDeg * kDegToRad) * rendered.viewToClip._11;
         const double expectedX = 64.0 - expectedShiftPx;
         CHECK(std::abs(actualX - expectedX) < 1.5);
+        if (hud == HudCase::Generated) {
+            CHECK(pixelAt(static_cast<UINT>(std::round(expectedX)), 40)[2] > 240);
+            CHECK(pixelAt(64, 40)[2] < 10);
+        }
 
         // 3. Foreground row y=110 (depth 0.25 < threshold for dist=0.5) must be masked and stay UNWARPED at x ~ 64!
         double fgCentroidX = 0.0;
@@ -927,10 +1005,9 @@ namespace
         CHECK(std::abs((fgCentroidX / fgWeight) - 64.0) < 0.5);
 
         // 4. Newly uncovered right border pixel (x=125, y=20) must be filled with BLUE from NextReal donor!
-        const auto* rightEdge = pixelAt(125, 20);
+        const auto rightEdge = pixelAt(125, 20);
         CHECK(rightEdge[0] < 10 && rightEdge[1] < 10 && rightEdge[2] > 240);
 
-        const D3D12_RANGE noWrite{ 0, 0 };
         readback->Unmap(0, &noWrite);
         pass.ResetAfterRetirement();
     }
@@ -1350,7 +1427,8 @@ namespace
             D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&depth))));
         ComPtr<ID3D12Fence> ready;
         CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&ready))));
-        auto publish = [&](unsigned id, UINT64 target, ID3D12Resource* ui = nullptr, bool openDialogue = false) {
+        auto publish = [&](unsigned id, UINT64 target, ID3D12Resource* ui = nullptr, bool openDialogue = false,
+                           ID3D12Resource* clean = nullptr, bool tagged = true) {
             ComPtr<ID3D12CommandAllocator> alloc;
             ComPtr<ID3D12GraphicsCommandList> list;
             CHECK(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))));
@@ -1358,9 +1436,13 @@ namespace
                 nullptr, IID_PPV_ARGS(&list))));
             PostFgFrameParams params{};
             params.source = id;
-            params.tagged = true;
+            params.tagged = tagged;
+            params.allowBurstMode = false;
+            params.expectedMultiplier = clean ? 4 : 1;
             params.depth = depth.Get();
             params.ui = ui;
+            params.clean = clean;
+            params.compositedUI = clean != nullptr;
             params.curCamera = MakeTestCamera();
             params.settings.testYawDegrees = 1.0f;
             const int slot = hook.RecordFrameSnapshot(device.Get(), list.Get(), params);
@@ -1375,6 +1457,7 @@ namespace
             if (openDialogue) { hook.PauseForDialogue(); }
             // Control availability independently of actual copy retirement.
             hook.PublishFrameSnapshot(slot, ready.Get(), target);
+            return slot;
         };
         auto flip = [&](unsigned source) {
             ScopedOutput tag({ source, 0, 1, false });
@@ -1407,15 +1490,69 @@ namespace
         CHECK(enable(false));
         CHECK(vt[8] == present && vt[22] == present1);
 
+        // Feed untagged x4 batches through the actual swapchain hook. In steady
+        // state only the current and previous real frames and a writer are needed.
+        CHECK(enable(true));
+        ComPtr<ID3D12Resource> composed, clean;
+        td.Format = sc.Format;
+        for (auto* target : { composed.GetAddressOf(), clean.GetAddressOf() }) {
+            CHECK(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &td,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(target))));
+        }
+        ComPtr<ID3D12Fence> retired;
+        CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&retired))));
+        auto publishCS = [&](unsigned id, UINT64 target, bool tagged = false) {
+            return publish(id, target, composed.Get(), false, clean.Get(), tagged);
+        };
+        const auto start = hook.Telemetry();
+        for (unsigned frame = 1; frame <= 12; ++frame) {
+            publishCS(frame, 1);
+            for (int i = 0; i < 4; ++i) { chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT); }
+            CHECK(SUCCEEDED(queue->Signal(retired.Get(), frame)));
+            CHECK(SUCCEEDED(retired->SetEventOnCompletion(frame, nullptr)));
+        }
+        CHECK(hook.Telemetry().warpedPresents == start.warpedPresents + 48);
+        std::printf("CS untagged x4: %zu HUD copies after 12 retired batches\n", hook.AllocatedHudSnapshots());
+        CHECK(hook.AllocatedHudSnapshots() == 3);
+        CHECK(hook.Drain());
+
+        // Simulate a backed-up producer. Even snapshots dropped from the FIFO
+        // may still be in flight. The entire eight-slot capacity must remain.
+        unsigned occupied = 0;
+        for (unsigned i = 0; i < 8; ++i) {
+            const int slot = publishCS(20 + i, i == 7 ? 3 : 2);
+            if (slot >= 0 && slot < 8) { occupied |= 1u << slot; }
+        }
+        CHECK(occupied == 0xff && hook.AllocatedHudSnapshots() == 8);
+        CHECK(SUCCEEDED(ready->Signal(2)));
+        // A menu invalidates the FIFO. The last copy's outstanding producer
+        // fence must still prevent both trimming and reuse until signalled.
+        hook.Pause();
+        for (unsigned i = 0; i < 320; ++i) { publishCS(30 + i, 2); }
+        CHECK(hook.AllocatedHudSnapshots() == 4);
+        CHECK(SUCCEEDED(ready->Signal(3)));
+        for (unsigned i = 0; i < 8; ++i) { publishCS(350 + i, 3); }
+        CHECK(hook.AllocatedHudSnapshots() == 3);
+        std::printf("CS backlog: 8 slots available, %zu retained after retirement\n", hook.AllocatedHudSnapshots());
+        CHECK(enable(false));
+        CHECK(hook.AllocatedHudSnapshots() == 0);
+
+        // Tagged providers can request a source that fell out of the FIFO.
+        CHECK(enable(true));
+        for (unsigned i = 0; i < 8; ++i) { publishCS(400 + i, 3, true); }
+        const auto taggedStart = hook.Telemetry();
+        CHECK(flip(400).warpedPresents == taggedStart.warpedPresents + 1);
+        CHECK(enable(false));
+
         CHECK(enable(true));
         // Opening dialogue after recording must suppress the pending warp
         // but retain the producer fence even for a discarded snapshot.
-        publish(14, 2, nullptr, true);
+        publish(14, 4, nullptr, true);
         CHECK(flip(14).skipNoSnapshot == skipped.skipNoSnapshot);
         CHECK(!hook.Drain());
         CHECK(!hook.Detach());
         CHECK(hook.Telemetry().retirementFault && hook.Attached());
-        CHECK(SUCCEEDED(ready->Signal(2)));
+        CHECK(SUCCEEDED(ready->Signal(4)));
         CHECK(!enable(true));
         CHECK(!enable(false));
         std::puts("Exercised native Present, tagged guides, disable and retirement failure");
@@ -2061,7 +2198,9 @@ int main()
     TestThirdPersonOrbitMath();
     TestTimestampedMouseRing();
     TestNgxParameterContract();
-    TestBuiltinD3D12WarpExecution();
+    for (auto hud : {HudCase::Layer, HudCase::Composited, HudCase::Generated, HudCase::NvidiaFinish}) {
+        TestD3D12WarpExecution(hud);
+    }
     TestRollingBgCacheHoleFill();
     TestRollingBgCacheHoleFill(Drop::InvalidMatrix);
     TestRollingBgCacheHoleFill(Drop::MissingNgx);

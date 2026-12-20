@@ -117,17 +117,18 @@ It does not acquire runtimes, deploy files or launch a GPU test or game.
 `TRP_XEFG_HELPER_BUILD_FAULT_TARGET=ON` additionally builds the separate
 `trp_xefg_tensor_fault` test target under `fault/`; never package that DLL.
 
-The standalone build also provides CPU-only admission and lifetime tests for
-the production pacing hooks:
+The standalone build also provides CPU-only tests for pacing and hook activation.
 
 ```powershell
-cmake --build out/build/xefg-helper --config Release --target TRPXeFGVSyncCadenceTests
+cmake --build out/build/xefg-helper --config Release --target TRPXeFGVSyncCadenceTests TRPXeFGHookBatchTests
 ctest --test-dir out/build/xefg-helper -C Release --output-on-failure
 ```
 
 These check VSync admission/refusal, timing samples, multiplier changes,
 reset/retirement and unchanged driver packet bytes without creating a graphics
-device or loading Intel's runtime. They do not establish display cadence.
+device or loading Intel's runtime. A simulated MinHook queue checks that each
+group takes one apply and that a failed group stays disabled when the next
+group starts. These tests do not establish display cadence.
 
 ## Runtime bundle and validation
 

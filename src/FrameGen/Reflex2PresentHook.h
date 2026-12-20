@@ -319,6 +319,7 @@ namespace TheosRenderPipeline::Reflex2
         bool depthInverted{};
         ID3D12Resource* depth{};
         ID3D12Resource* ui{};
+        bool compositedUI{};       // ui and clean are the same real frame with and without its HUD
         ID3D12Resource* clean{};   // Skyrim's clean HUD-less world scene (for SWAP_SOURCE)
         ID3D12Resource* objects{}; // Exact 1st-person object classification texture
     };
@@ -366,6 +367,9 @@ namespace TheosRenderPipeline::Reflex2
 
         void PublishFrameSnapshot(int snapshotSlot, ID3D12Fence* readyFence, UINT64 readyFenceValue);
 
+        // Render thread only, alongside snapshot allocation and retirement.
+        std::size_t AllocatedHudSnapshots() const noexcept;
+
         void Pause() noexcept
         {
             warpArmed_.store(false, std::memory_order_release);
@@ -391,6 +395,9 @@ namespace TheosRenderPipeline::Reflex2
         PostFgTelemetry Telemetry() const;
 
     private:
+#if defined(TRP_REFLEX2_STANDALONE)
+        friend struct WarpHudTest;
+#endif
         PostFgPresentHook() = default;
         ~PostFgPresentHook();
         PostFgPresentHook(const PostFgPresentHook&) = delete;
@@ -406,7 +413,7 @@ namespace TheosRenderPipeline::Reflex2
         HRESULT EnsureCleanHudlessPipeline(ID3D12Device* device);
         HRESULT RecordCleanHudless(ID3D12Device* device, ID3D12GraphicsCommandList* list,
             std::size_t slot, ID3D12Resource* backbufferCopy, ID3D12Resource* uiTex,
-            ID3D12Resource* cleanSceneTex, UINT width, UINT height);
+            ID3D12Resource* cleanSceneTex, bool compositedUI, UINT width, UINT height);
         HRESULT EnsureSnapshotTextures(ID3D12Device* device, std::size_t idx,
             ID3D12Resource* depth, ID3D12Resource* ui, ID3D12Resource* clean, ID3D12Resource* objects);
         bool WaitForFenceValue(ID3D12Fence* fence, UINT64 target);
@@ -429,6 +436,15 @@ namespace TheosRenderPipeline::Reflex2
             std::atomic<UINT64> lastReadFenceValue{ 0 };
             std::uint64_t seq{};
             bool valid{};
+
+            void ReleaseTextures()
+            {
+                depth.Reset();
+                ui.Reset();
+                clean.Reset();
+                objects.Reset();
+                hasUI = hasClean = hasObjects = false;
+            }
         };
 
         std::atomic<IDXGISwapChain*> activeChain_{ nullptr };

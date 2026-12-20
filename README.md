@@ -4,9 +4,9 @@ Rendering integration for Skyrim: NVIDIA DLSS/DLAA and frame generation,
 experimental Intel XeSS upscaling and XeFG frame generation, optional Neural
 Rendering (NR), and native-resolution menus and HUD.
 
-**0.8.0** adds Frame Warp, an experimental way to reduce mouse lag with or
-without frame generation. Open **Frame generation > Reflex 2** to try the
-built-in TRP shader or NVIDIA Reflex 2. Frame Warp is off by default.
+**0.8.1** fixes the disappearing HUD and reduces third-person hair ghosting
+when using Reflex 2 with Community Shaders or Bottled Shaders. Universal
+also fixes a long pause when first switching to XeFG Tensor.
 
 See [CHANGELOG.md](CHANGELOG.md) for release changes.
 
@@ -219,7 +219,9 @@ refuses, stays at x2. If the patch state is uncertain, XeFG stops until
 the game restarts. **Send frame time to XeFG** (on by default) gives Intel's
 pacing the measured frame time, which it uses as a check on non-Intel GPUs.
 
-Switching provider pauses for under a second. On NVIDIA cards XeFG runs as
+The game pauses while switching providers. If switching to XeFG takes a long
+time in Universal, try clearing **XeFG options > Tensor model** before applying
+the change. On NVIDIA cards XeFG runs as
 general GPU work and costs noticeably more than DLSS-G, lowering the rendered
 frame rate; DLSS-G remains the better choice there. TRP caches Intel's compiled
 shaders in `%LOCALAPPDATA%\TheosRenderPipeline\PipelineCache`; the first
@@ -293,11 +295,15 @@ is off; XeSS uses the Intel startup path. Standard includes Intel's XeSS, XeFG
 and XeLL runtimes in `Data/SKSE/Plugins/TheosRenderPipeline/Intel`, with Intel's
 license in `licenses/Intel-XeSS-LICENSE.txt`.
 
-The DLL selects Community Shaders integration when CommunityShaders.dll is loaded;
-otherwise TRP owns upscaling, with optional ENB. With CS, both editions include a
-CS settings override that keeps CS frame generation and Reflex off; CS retains
-its shading, upscaling, UI and HDR output. CS builds without an Overrides tab
-need both turned off by hand.
+When Community Shaders is loaded, CS handles shading, upscaling, UI and HDR
+output. Otherwise TRP handles upscaling, with optional ENB.
+
+With **CS 2.x or Bottled Shaders 2.x**, enable **Theo's Render Pipeline** under
+**Presets > Baseline** once, then restart Skyrim. Both editions include this
+preset to turn off CS frame generation and Reflex. On **CS 1.9.1**, turn off
+Frame Generation, its force option and Reflex under **Upscaling** in CS, then
+restart Skyrim.
+
 With Bottled Shaders' Camera FX and frame generation on, TRP has Bottled draw its
 lens effects (rain, frost, blood on the lens) into a layer under the HUD, as Bottled
 does for its own frame generation, and no longer onto the scene. Frame generation then
@@ -308,6 +314,12 @@ whether it did, and `CommunityShaders.dll` on disk is untouched. **Lab > Bottled
 effects** (`[CommunityShaders] LensEffects`) puts them back on the scene. With CS HDR
 Display the lens overlay goes onto CS's own interface surface with the HUD, while its
 light effects (sun and moon glare, embers) stay on the scene.
+
+With **Advanced > Lab mode** on, **Frame generation > Bottled motion vectors**
+lets TRP use Bottled's DLSS motion vectors when available. It defaults to off.
+**Save as default** keeps your choice across restarts, even when Lab mode is
+hidden. Frames without matching Bottled vectors use the game's motion vectors.
+
 Keep SSE ReShade Helper disabled when using TRP's ReShade integration. Use one shading
 setup per profile and disable competing upscaler/frame-generation injectors.
 

@@ -19,6 +19,16 @@ int main()
     Require(std::string(TRPAmdDiagnostics::Session()) == TRPAmdDiagnostics::Session(), "session is stable");
     Require(!AMDOutputActive(true, 0, false), "loaded worker with zero compositions is still initializing");
     Require(AMDOutputActive(true, 1, false), "first composed output establishes active NR");
+    enum class Motion { Idle, Game, Bottled };
+    StateLogLimiter<Motion> motion;
+    Require(!motion.ShouldLogChange(0, Motion::Idle, 1000), "disabled motion diagnostics start quiet");
+    Require(motion.ShouldLogChange(1, Motion::Game, 1000), "first fallback is visible");
+    for (unsigned ms = 2; ms <= 1000; ++ms) {
+        Require(!motion.ShouldLogChange(ms, ms % 2 ? Motion::Game : Motion::Bottled, 1000), "no motion source spam");
+    }
+    Require(motion.ShouldLogChange(1001, Motion::Bottled, 1000), "stable recovery after a suppressed change");
+    Require(!motion.ShouldLogChange(12000, Motion::Bottled, 1000), "stable motion has no heartbeat");
+    Require(motion.ShouldLogChange(12001, Motion::Idle, 1000), "return to idle is visible");
     Require(!AMDOutputActive(true, 100, true), "retained compositions do not hide a failure");
     Require(!AMDOutputActive(false, 100, false), "retained compositions do not imply a running worker");
     StateLogLimiter<NRDiagnosticState> nr;

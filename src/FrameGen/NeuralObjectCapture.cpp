@@ -167,6 +167,6 @@ namespace TheosRenderPipeline::NeuralRendering
         context->OMSetRenderTargets(targetCount, rawTargets, dsv.Get());
         context->OMSetDepthStencilState(depthState.Get(), stencil);
         context->OMSetBlendState(blend.Get(), factors, sampleMask);
-        ++draws_; lastSkip_ = Skip::None; return S_OK;
+        ++draws_; lastBlended_ = isBlended; lastSkip_ = Skip::None; return S_OK;
     }
 }

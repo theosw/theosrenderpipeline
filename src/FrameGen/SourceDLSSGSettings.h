@@ -48,6 +48,8 @@ namespace TheosRenderPipeline::SourceDLSSG
 		bool fsrWatermark{ false };
 		// Lab: where Bottled Shaders' Camera FX lens overlay goes for frame generation. Live.
 		CommunityLensMode communityLens{ CommunityLensMode::WithHUD };
+		// Lab: prefer Bottled's DLSS motion vectors when available for this frame.
+		bool bottledMotionVectors{ false };
 		// Route world-attached floating icons (quest/status markers, BTPS, moreHUD 3D info,
 		// Floating Damage) into HUD-less with per-icon motion vectors when UI recomposition is active.
 		bool worldAttachedUI{ false };
@@ -130,6 +132,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		value.fsrWatermark = ini.GetBoolValue("Upscaling", "FSRWatermark", false);
 		value.communityLens = SanitizeCommunityLens(ini.GetLongValue("CommunityShaders", "LensEffects",
 			static_cast<long>(CommunityLensMode::WithHUD)));
+		value.bottledMotionVectors = ini.GetBoolValue("CommunityShaders", "BottledMotionVectors", false);
 		value.worldAttachedUI = ini.GetBoolValue("FrameGeneration", "WorldAttachedUI", false);
 		value.xefgSceneChangeThreshold = static_cast<float>(ini.GetDoubleValue("FrameGeneration", "XeFGSceneChangeThreshold",
 			XeFGDefaultSceneChangeThreshold));
@@ -235,6 +238,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		ini.SetBoolValue("FrameGeneration", "XeFGEvenPacing", value.xefgEvenPacing);
 		ini.SetBoolValue("Upscaling", "FSRWatermark", value.fsrWatermark);
 		ini.SetLongValue("CommunityShaders", "LensEffects", static_cast<long>(value.communityLens));
+		ini.SetBoolValue("CommunityShaders", "BottledMotionVectors", value.bottledMotionVectors);
 		ini.SetBoolValue("FrameGeneration", "WorldAttachedUI", value.worldAttachedUI);
 		ini.Delete("Upscaling", "FSRVersion");
 		ini.SetDoubleValue("FrameGeneration", "XeFGSceneChangeThreshold", value.xefgSceneChangeThreshold);

@@ -129,6 +129,12 @@ void OverlayUI::DrawLabGenerationControls(const FrameView& view)
         }
     }
     {
+        using Source = TheosRenderPipeline::CommunityShaderAdapter::MotionSource;
+        const auto source = NvidiaHost::GetSingleton()->CommunityFrame().LastMotionSource();
+        DrawBottledMotionControl(view, source == Source::Bottled ? TR("Using Bottled") :
+            source == Source::Game ? TR("Using game vectors") : TR("Waiting for frame generation"));
+    }
+    {
         // Bottled Shaders' Camera FX lens overlay under TRP's frame generation.
         using TheosRenderPipeline::CommunityLensMode;
         namespace Lens = TheosRenderPipeline::BottledLens;

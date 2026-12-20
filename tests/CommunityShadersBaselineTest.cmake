@@ -1,22 +1,11 @@
-# Checks the packaged Community Shaders settings override. CS 1.9.1 reads
-# {ModName}_{FeatureShortName}.json from SKSE/Plugins/CommunityShaders/Overrides,
-# merges it over the user's saved feature settings at startup and ignores keys
-# starting with "_". The file must keep CS frame generation and Reflex off and
-# leave every other Upscaling setting to the user.
-
-if(NOT DEFINED OVERRIDE_FILE OR NOT EXISTS "${OVERRIDE_FILE}")
-    message(FATAL_ERROR "OVERRIDE_FILE is missing: ${OVERRIDE_FILE}")
+# CS 2.x and Bottled report legacy overrides as incompatible at startup.
+file(GLOB legacyOverrides "${CS_ROOT}/Overrides/*.json")
+if(legacyOverrides)
+    message(FATAL_ERROR "Legacy Community Shaders overrides in package: ${legacyOverrides}")
 endif()
 
-get_filename_component(name "${OVERRIDE_FILE}" NAME)
-if(NOT name STREQUAL "TheosRenderPipeline_Upscaling.json")
-    message(FATAL_ERROR "CS matches overrides to features by file name; got ${name}")
-endif()
-
-file(READ "${OVERRIDE_FILE}" json)
-
-# New CS uses explicitly enabled Baseline packs; stable 1.9.1 uses Overrides.
-file(READ "${PRESET_ROOT}/Theos Render Pipeline.json" metadata)
+set(presetRoot "${CS_ROOT}/Presets/Theos Render Pipeline")
+file(READ "${presetRoot}/Theos Render Pipeline.json" metadata)
 foreach(field IN ITEMS name author version description type)
     string(JSON value ERROR_VARIABLE error GET "${metadata}" "${field}")
     if(error OR value STREQUAL "")
@@ -28,15 +17,11 @@ string(JSON packName GET "${metadata}" name)
 if(NOT packType STREQUAL "Baseline" OR NOT packName STREQUAL "Theo's Render Pipeline")
     message(FATAL_ERROR "CS must discover this pack as Theo's Render Pipeline, type Baseline")
 endif()
-file(SHA256 "${OVERRIDE_FILE}" overrideHash)
-file(SHA256 "${PRESET_ROOT}/Baseline/TheosRenderPipeline_Upscaling.json" baselineHash)
-if(NOT overrideHash STREQUAL baselineHash)
-    message(FATAL_ERROR "Baseline and legacy override must have identical bytes")
-endif()
 
+file(READ "${presetRoot}/Baseline/TheosRenderPipeline_Upscaling.json" json)
 string(JSON type ERROR_VARIABLE error TYPE "${json}")
 if(error OR NOT type STREQUAL "OBJECT")
-    message(FATAL_ERROR "Override must be a JSON object: ${error}")
+    message(FATAL_ERROR "Baseline settings must be a JSON object: ${error}")
 endif()
 
 set(expected

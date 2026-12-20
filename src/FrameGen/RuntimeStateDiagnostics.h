@@ -10,12 +10,21 @@ namespace TheosRenderPipeline::SourceDLSSG
     public:
         bool ShouldLog(std::uint64_t now, const State& state)
         {
-            if (!logged_ || (state != previous_ && now - last_ >= 250) || now - last_ >= 10000) {
-                logged_ = true; last_ = now; previous_ = state; return true;
-            }
-            return false;
+            if (!logged_ || now - last_ >= 10000) { return Record(now, state); }
+            return ShouldLogChange(now, state, 250);
+        }
+        // Change-only diagnostics start in the default state and have no
+        // heartbeat. Retry suppressed changes until the source settles.
+        bool ShouldLogChange(std::uint64_t now, const State& state, std::uint64_t intervalMs)
+        {
+            if (state == previous_ || (logged_ && now - last_ < intervalMs)) { return false; }
+            return Record(now, state);
         }
     private:
+        bool Record(std::uint64_t now, const State& state)
+        {
+            logged_ = true; last_ = now; previous_ = state; return true;
+        }
         State previous_{};
         std::uint64_t last_{};
         bool logged_{};

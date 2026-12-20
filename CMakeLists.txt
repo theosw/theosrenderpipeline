@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.21)
 
 project(
 	TheosRenderPipeline
-	VERSION 0.8.0
+	VERSION 0.8.1
 	LANGUAGES C CXX
 )
 
@@ -454,10 +454,9 @@ if(TRP_BUILD_COMPATIBILITY_TESTS)
     target_include_directories(TRPStartupPreferencesTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
         "${TRP_SIMPLEINI_INCLUDE_DIR}")
     add_test(NAME StartupPreferences COMMAND TRPStartupPreferencesTests "${CMAKE_CURRENT_SOURCE_DIR}/package/SKSE/Plugins/TheosRenderPipeline.ini")
-    add_test(NAME CommunityShadersOverride COMMAND "${CMAKE_COMMAND}"
-        "-DOVERRIDE_FILE=${CMAKE_CURRENT_SOURCE_DIR}/package/SKSE/Plugins/CommunityShaders/Overrides/TheosRenderPipeline_Upscaling.json"
-        "-DPRESET_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/package/SKSE/Plugins/CommunityShaders/Presets/Theos Render Pipeline"
-        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/CommunityShadersOverrideTest.cmake")
+    add_test(NAME CommunityShadersBaseline COMMAND "${CMAKE_COMMAND}"
+        "-DCS_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/package/SKSE/Plugins/CommunityShaders"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/CommunityShadersBaselineTest.cmake")
     add_test(NAME PackageInventory COMMAND "${CMAKE_COMMAND}"
         "-DPACKAGE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/package"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/PackageInventoryTest.cmake")
@@ -557,7 +556,7 @@ if(TRP_BUILD_COMPATIBILITY_TESTS)
     target_compile_features(TRPNeuralObjectCaptureTests PRIVATE cxx_std_23)
     target_compile_definitions(TRPNeuralObjectCaptureTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_include_directories(TRPNeuralObjectCaptureTests PRIVATE src)
-    target_link_libraries(TRPNeuralObjectCaptureTests PRIVATE d3d11 d3d12 dxgi d3dcompiler)
+    target_link_libraries(TRPNeuralObjectCaptureTests PRIVATE TRPD3D11EntryObservers d3d11 d3d12 dxgi d3dcompiler)
     add_test(NAME NeuralObjectCapture COMMAND TRPNeuralObjectCaptureTests)
 
     add_executable(TRPNeuralObjectBlendTests tests/NeuralObjectBlendTests.cpp src/FrameGen/NeuralObjectBlend.cpp src/FrameGen/NeuralObjectControl.cpp)

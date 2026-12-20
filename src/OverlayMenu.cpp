@@ -220,8 +220,11 @@ void OverlayUI::DrawSettingsActions(const FrameView& view)
         if (ImGui::Button(TR("Discard"), ImVec2(Px(110.0f), 0.0f)))
         {
             const auto preview = settingsDraft.sourceDLSSG.reflex2;
+            const bool bottledPreview = settingsDraft.sourceDLSSG.bottledMotionVectors;
             CaptureSettingsDraft();
-            // Frame Warp previews edits immediately, so restore the renderer as well as the controls.
+            // Restore live previews even if their controls are now hidden.
+            if (bottledPreview != settingsDraft.sourceDLSSG.bottledMotionVectors)
+                ConfigureBottledMotionLive(settingsDraft.sourceDLSSG.bottledMotionVectors);
             if (preview != settingsDraft.sourceDLSSG.reflex2)
             {
                 reflex2TestYaw_ = reflex2TestPitch_ = 0.0f;
