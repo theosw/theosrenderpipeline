@@ -1,5 +1,6 @@
 #include "DxgiEntryHook.h"
 #include "HookSafety.h"
+#include <dxgi1_2.h>
 #include <MinHook.h>
 #include <array>
 #include <cstddef>
@@ -83,15 +84,47 @@ namespace TheosRenderPipeline::DxgiEntryHook
             std::size_t hookCount{};
         };
 
+        using CreateForHwndFn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, HWND,
+            const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
         std::array<Slot<CreateSwapChainFn>, Capacity> createSwapChainSlots;
+        std::array<Slot<CreateForHwndFn>, Capacity> createForHwndSlots;
         std::array<Slot<PresentFn>, Capacity> presentSlots;
+
+        thread_local NativeSwapChainCaptureScope* capture{};
+
+        void ObserveNativeChain(HWND window, IUnknown* device, IDXGISwapChain* chain)
+        {
+            if (window != capture->window || !device || !chain) { return; }
+            Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+            if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&queue))) && queue) {
+                capture->chain = chain;
+                capture->queue = std::move(queue);
+            }
+        }
 
         template<std::size_t Index>
         HRESULT STDMETHODCALLTYPE DispatchCreateSwapChain(IDXGIFactory* factory, IUnknown* device,
             DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** out)
         {
             const auto fn = createSwapChainSlots[Index].head.load(std::memory_order_acquire);
-            return fn ? fn(factory, device, desc, out) : E_UNEXPECTED;
+            const auto hr = fn ? fn(factory, device, desc, out) : E_UNEXPECTED;
+            if (capture && SUCCEEDED(hr) && desc && out) {
+                ObserveNativeChain(desc->OutputWindow, device, *out);
+            }
+            return hr;
+        }
+
+        template<std::size_t Index>
+        HRESULT STDMETHODCALLTYPE DispatchCreateForHwnd(IDXGIFactory2* factory, IUnknown* device, HWND window,
+            const DXGI_SWAP_CHAIN_DESC1* desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen,
+            IDXGIOutput* restrictToOutput, IDXGISwapChain1** out)
+        {
+            const auto fn = createForHwndSlots[Index].head.load(std::memory_order_acquire);
+            const auto hr = fn ? fn(factory, device, window, desc, fullscreen, restrictToOutput, out) : E_UNEXPECTED;
+            if (capture && SUCCEEDED(hr) && out) {
+                ObserveNativeChain(window, device, *out);
+            }
+            return hr;
         }
 
         template<std::size_t Index>
@@ -108,37 +141,47 @@ namespace TheosRenderPipeline::DxgiEntryHook
         }
 
         template<std::size_t... Indices>
+        auto CreateForHwndDispatchers(std::index_sequence<Indices...>)
+        {
+            return std::array<CreateForHwndFn, Capacity>{&DispatchCreateForHwnd<Indices>...};
+        }
+
+        template<std::size_t... Indices>
         auto PresentDispatchers(std::index_sequence<Indices...>)
         {
             return std::array<PresentFn, Capacity>{&DispatchPresent<Indices>...};
         }
 
+        // Omitting the registrant ensures a forwarding dispatcher exists without
+        // consuming a chain position or replacing an existing hook's head.
         template<class Fn>
-        bool InstallOnSlot(void* instance, std::size_t vtableIndex, Fn hook, std::atomic<Fn>& outOriginal,
-            bool onlyIfPriorJump, std::array<Slot<Fn>, Capacity>& slots, const std::array<Fn, Capacity>& dispatchers)
+        bool InstallOnSlot(void* instance, std::size_t vtableIndex, std::array<Slot<Fn>, Capacity>& slots,
+            const std::array<Fn, Capacity>& dispatchers, Fn hook = nullptr,
+            std::atomic<Fn>* outOriginal = nullptr, bool onlyIfPriorJump = false)
         {
-            if (!instance || !hook || !HookSafety::Executable(reinterpret_cast<std::uintptr_t>(hook))) { return false; }
-            if (outOriginal.load(std::memory_order_acquire) != nullptr) { return false; }
+            if (outOriginal && (!hook || !HookSafety::Executable(reinterpret_cast<std::uintptr_t>(hook)) ||
+                outOriginal->load(std::memory_order_acquire) != nullptr)) { return false; }
             void* target{};
             if (!ReadVTableSlot(instance, vtableIndex, target)) { return false; }
             if (target == reinterpret_cast<void*>(hook)) { return false; }
             if (onlyIfPriorJump && !HasPriorEntryJump(target)) { return false; }
 
             std::lock_guard lock(installMutex);
-            if (outOriginal.load(std::memory_order_acquire) != nullptr) { return false; }
+            if (outOriginal && outOriginal->load(std::memory_order_acquire) != nullptr) { return false; }
 
             // Check if another internal TRP hook already owns a MinHook on this exact target.
             std::size_t freeIndex = Capacity;
             for (std::size_t i = 0; i < Capacity; ++i) {
                 auto& slot = slots[i];
                 if (slot.target == target) {
+                    if (!outOriginal) { return true; }
                     for (std::size_t j = 0; j < slot.hookCount; ++j) {
                         if (slot.hooks[j] == hook) { return false; } // Reject duplicate/self re-hook.
                     }
                     if (slot.hookCount >= MaxChain) { return false; }
                     const Fn previous = slot.head.load(std::memory_order_relaxed);
                     // Publish previous head before exposing the new hook to concurrent callers.
-                    outOriginal.store(previous, std::memory_order_release);
+                    outOriginal->store(previous, std::memory_order_release);
                     slot.hooks[slot.hookCount++] = hook;
                     slot.head.store(hook, std::memory_order_release);
                     return true;
@@ -159,34 +202,55 @@ namespace TheosRenderPipeline::DxgiEntryHook
             const auto trampoline = reinterpret_cast<Fn>(rawOriginal);
             auto& slot = slots[freeIndex];
             // Publish the trampoline and head BEFORE enabling so no thread can observe null.
-            outOriginal.store(trampoline, std::memory_order_release);
-            slot.head.store(hook, std::memory_order_release);
+            if (outOriginal) { outOriginal->store(trampoline, std::memory_order_release); }
+            slot.head.store(hook ? hook : trampoline, std::memory_order_release);
             if (MH_EnableHook(target) != MH_OK) {
                 // Never destroy a trampoline after MH_EnableHook attempted Freeze/
                 // ProcessThreadIPs: a resumed thread may still execute in it.
                 slot.head.store(nullptr, std::memory_order_release);
-                outOriginal.store(nullptr, std::memory_order_release);
+                if (outOriginal) { outOriginal->store(nullptr, std::memory_order_release); }
                 return false;
             }
             slot.target = target;
             slot.hooks[0] = hook;
-            slot.hookCount = 1;
+            slot.hookCount = hook ? 1 : 0;
             return true;
         }
+
+        const auto createDispatchers = CreateSwapChainDispatchers(std::make_index_sequence<Capacity>{});
+    }
+
+    NativeSwapChainCaptureScope::NativeSwapChainCaptureScope(IDXGIFactory* factory, HWND hwnd) :
+        window(hwnd), previous_(std::exchange(capture, nullptr))
+    {
+        if (!factory || !window) { return; }
+        // Capture is optional. Never fall back to changing vtable slots if a
+        // target cannot be safely detoured. Creation must still go through.
+        observingCreate = InstallOnSlot(factory, 10, createSwapChainSlots, createDispatchers);
+        Microsoft::WRL::ComPtr<IDXGIFactory2> factory2;
+        if (SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(&factory2))) && factory2) {
+            static const auto dispatchers = CreateForHwndDispatchers(std::make_index_sequence<Capacity>{});
+            observingCreateForHwnd = InstallOnSlot(factory2.Get(), 15, createForHwndSlots, dispatchers);
+        }
+        capture = this;
+    }
+
+    NativeSwapChainCaptureScope::~NativeSwapChainCaptureScope()
+    {
+        capture = previous_;
     }
 
     bool InstallCreateSwapChain(IDXGIFactory* factory, CreateSwapChainFn hook,
         std::atomic<CreateSwapChainFn>& outOriginal, bool onlyIfPriorJump)
     {
-        static const auto dispatchers = CreateSwapChainDispatchers(std::make_index_sequence<Capacity>{});
-        return InstallOnSlot(factory, 10, hook, outOriginal, onlyIfPriorJump, createSwapChainSlots, dispatchers);
+        return InstallOnSlot(factory, 10, createSwapChainSlots, createDispatchers, hook, &outOriginal, onlyIfPriorJump);
     }
 
     bool InstallPresent(IDXGISwapChain* swapChain, PresentFn hook,
         std::atomic<PresentFn>& outOriginal, bool onlyIfPriorJump)
     {
         static const auto dispatchers = PresentDispatchers(std::make_index_sequence<Capacity>{});
-        return InstallOnSlot(swapChain, 8, hook, outOriginal, onlyIfPriorJump, presentSlots, dispatchers);
+        return InstallOnSlot(swapChain, 8, presentSlots, dispatchers, hook, &outOriginal, onlyIfPriorJump);
     }
 
     bool CreateSwapChainHasPriorJump(IDXGIFactory* factory)

@@ -257,38 +257,6 @@ namespace TheosRenderPipeline::Reflex2
     // observed at full USB polling rate without ever stealing RegisterRawInputDevices.
     void EnsureRawInputObserverInstalled();
 
-    // Scoped vtable intercept on the real IDXGIFactory / IDXGIFactory2 around
-    // Streamline swapchain creation to
-    // capture the actual underlying DXGI swapchain and the exact D3D12 command
-    // queue that submits its Presents. Unrelated threads always forward cleanly
-    // through the preserved original factory methods.
-    class NativeSwapChainCaptureScope final
-    {
-    public:
-        explicit NativeSwapChainCaptureScope(IDXGIFactory* factory);
-        ~NativeSwapChainCaptureScope();
-        NativeSwapChainCaptureScope(const NativeSwapChainCaptureScope&) = delete;
-        NativeSwapChainCaptureScope& operator=(const NativeSwapChainCaptureScope&) = delete;
-
-        // Non-owning swapchain pointer (never AddRef'd, so presenter refcount probes stay exact).
-        IDXGISwapChain* SwapChain() const noexcept { return capturedChain_; }
-        ID3D12CommandQueue* Queue() const noexcept { return capturedQueue_.Get(); }
-
-    private:
-        static HRESULT STDMETHODCALLTYPE HookCreateSwapChain(
-            IDXGIFactory* self, IUnknown* pDevice, DXGI_SWAP_CHAIN_DESC* pDesc, IDXGISwapChain** ppSwapChain);
-        static HRESULT STDMETHODCALLTYPE HookCreateSwapChainForHwnd(
-            IDXGIFactory2* self, IUnknown* pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc,
-            const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc, IDXGIOutput* pRestrictToOutput,
-            IDXGISwapChain1** ppSwapChain);
-
-        void** vtable_{};
-        bool hookedCreate_{};
-        bool hookedCreateForHwnd_{};
-        IDXGISwapChain* capturedChain_{};
-        Microsoft::WRL::ComPtr<ID3D12CommandQueue> capturedQueue_;
-    };
-
     struct PostFgFrameParams
     {
         Settings settings{};

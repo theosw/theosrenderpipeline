@@ -3,6 +3,7 @@
 #include "DxgiEntryHook.h"
 #include "HookDetour.h"
 #include "NeuralObjectHookContract.h"
+#include <dxgi1_2.h>
 #include <atomic>
 #include <iostream>
 #include <stdexcept>
@@ -224,6 +225,7 @@ namespace
     std::atomic<DxgiPresentFn> dxgiPresentOriginal{};
 
     std::uintptr_t predecessorExpectedCreateSlot{};
+    std::uintptr_t predecessorExpectedHwndSlot{};
     DxgiCreateFn predecessorCreateTrampoline{};
     std::uintptr_t predecessorExpectedPresentSlot{};
     DxgiPresentFn predecessorPresentTrampoline{};
@@ -248,6 +250,32 @@ namespace
             return static_cast<HRESULT>(0x887A0001u); // DXGI_ERROR_INVALID_CALL (CSVideoFix miss)
         }
         return predecessorCreateTrampoline(self, dev, desc, out) + 10;
+    }
+    // Only the IUnknown prefix of the queue is used by the observer.
+    struct TestQueue final : IUnknown
+    {
+        ULONG references{1};
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override
+        {
+            *out = nullptr;
+            if (iid != __uuidof(ID3D12CommandQueue) && iid != __uuidof(IUnknown)) { return E_NOINTERFACE; }
+            *out = this;
+            AddRef();
+            return S_OK;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override { return ++references; }
+        ULONG STDMETHODCALLTYPE Release() override { return --references; }
+    };
+
+    HRESULT STDMETHODCALLTYPE HwndPredecessor(IDXGIFactory2* self, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1* desc,
+        const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1** out)
+    {
+        if (reinterpret_cast<FakeComObject*>(self)->vtable[15] != predecessorExpectedHwndSlot) {
+            return DXGI_ERROR_INVALID_CALL;
+        }
+        if (!desc) { return E_INVALIDARG; }
+        *out = reinterpret_cast<IDXGISwapChain1*>(self); // identity token, never dereferenced
+        return S_OK;
     }
     HRESULT STDMETHODCALLTYPE DxgiE9Hook(IDXGIFactory* self, IUnknown* dev, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** out)
     {
@@ -370,7 +398,22 @@ namespace
         e9Page.Put(0, &backOp, 1); e9Page.Put(1, &e9Rel, 4);
 
         std::array<std::uintptr_t, 16> e9VTable{};
+        // Slot 15 starts with CS Video Fix's E9 and no other TRP registrant.
+        const auto hwndHandler = reinterpret_cast<std::uintptr_t>(&HwndPredecessor);
+        e9Page.Put(1536, absJump, sizeof(absJump));
+        e9Page.Put(1538, &hwndHandler, sizeof(hwndHandler));
+        const auto hwndRel = static_cast<std::int32_t>(e9Page.At(1536) - e9Page.At(1280) - 5);
+        e9Page.Put(1280, &backOp, 1); e9Page.Put(1281, &hwndRel, 4);
+        predecessorExpectedHwndSlot = e9Page.At(1280);
+        const auto factoryQuery = +[](IDXGIFactory* self, REFIID iid, void** result) -> HRESULT {
+            *result = iid == __uuidof(IDXGIFactory2) ? self : nullptr;
+            return *result ? S_OK : E_NOINTERFACE;
+        };
+        const auto factoryRelease = +[](IDXGIFactory*) -> ULONG { return 1; };
+        e9VTable[0] = reinterpret_cast<std::uintptr_t>(factoryQuery);
+        e9VTable[2] = reinterpret_cast<std::uintptr_t>(factoryRelease);
         e9VTable[10] = e9Page.At(0);
+        e9VTable[15] = predecessorExpectedHwndSlot;
         FakeComObject e9Obj{e9VTable.data()};
         auto* e9Factory = reinterpret_cast<IDXGIFactory*>(&e9Obj);
 
@@ -395,12 +438,38 @@ namespace
 
         // Ordinary factory call after synthetic handoff traverses ReShade hook -> TRP hook -> CSVideoFix -> body!
         syntheticHandoffActive.store(false, std::memory_order_release);
-        dxgiHook1Calls = dxgiHook2Calls = dxgiPredecessorCalls = 0;
-        const HRESULT ordinaryHr = reinterpret_cast<DxgiCreateFn>(e9VTable[10])(
-            e9Factory, reinterpret_cast<IUnknown*>(5ull), nullptr, nullptr);
-        Require(ordinaryHr == static_cast<HRESULT>(5 + 10 + 100 + 1000),
-            "ordinary call after ReShade handoff reaches CSVideoFix with intact vtable[10] (not 0x887A0001)");
-        Require(dxgiHook2Calls == 1 && dxgiHook1Calls == 1 && dxgiPredecessorCalls == 1, "all three layers execute once");
+        const auto ordinaryCall = [&] {
+            dxgiHook1Calls = dxgiHook2Calls = dxgiPredecessorCalls = 0;
+            const HRESULT ordinaryHr = reinterpret_cast<DxgiCreateFn>(e9VTable[10])(
+                e9Factory, reinterpret_cast<IUnknown*>(5ull), nullptr, nullptr);
+            Require(ordinaryHr == static_cast<HRESULT>(5 + 10 + 100 + 1000),
+                "ordinary call after ReShade handoff reaches CSVideoFix with intact vtable[10] (not 0x887A0001)");
+            Require(dxgiHook2Calls == 1 && dxgiHook1Calls == 1 && dxgiPredecessorCalls == 1, "all three layers execute once");
+        };
+        TestQueue queue;
+        const auto window = reinterpret_cast<HWND>(1ull);
+        auto* factory2 = reinterpret_cast<IDXGIFactory2*>(&e9Obj);
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        for (int i = 0; i < 2; ++i) {
+            NativeSwapChainCaptureScope capture(e9Factory, window);
+            Require(capture.observingCreate && capture.observingCreateForHwnd, "both entries observed");
+            Require(e9VTable[10] == predecessorExpectedCreateSlot && e9VTable[15] == predecessorExpectedHwndSlot,
+                "startup and replacement preserve both CSVideoFix slots");
+            ordinaryCall();
+            IDXGISwapChain1* chain{};
+            auto create = [&](const DXGI_SWAP_CHAIN_DESC1* description) {
+                return factory2->CreateSwapChainForHwnd(&queue, window, description, nullptr, nullptr, &chain);
+            };
+            HRESULT other{};
+            std::thread worker([&] { other = create(&desc); });
+            worker.join();
+            Require(other == S_OK && chain && !capture.chain && !capture.queue, "other thread passes through");
+            Require(create(nullptr) == E_INVALIDARG && !capture.chain && !capture.queue, "failed call ignores stale output");
+            Require(create(&desc) == S_OK && capture.chain == chain &&
+                capture.queue.Get() == reinterpret_cast<ID3D12CommandQueue*>(&queue), "slot 15 captures exact pair");
+        }
+        Require(queue.references == 1, "both scopes released their queue");
+        ordinaryCall();
 
         // 3. External FF 25 [rip+disp] dispatch cell whose target changes live after installation.
         Page ff25Page;

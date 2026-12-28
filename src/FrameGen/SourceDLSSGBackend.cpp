@@ -4,6 +4,7 @@
 #endif
 #include "ReShadeIntegration.h"
 #include "../EngineScreenshot.h"
+#include "../DxgiEntryHook.h"
 #include "SourceDLSSGBackend.h"
 #include "Reflex2PresentHook.h"
 #include "AdapterInventory.h"
@@ -56,6 +57,12 @@ namespace TheosRenderPipeline::SourceDLSSG
                 SourceFrameGeneration::GetSingleton()->settings.nativeUICompositionMode);
         }
 #endif
+
+		void LogStreamlineCapture(const DxgiEntryHook::NativeSwapChainCaptureScope& capture, const char* phase)
+		{
+			logger::info("[Reflex2] Streamline {} native swapchain and present queue captured={} observing CreateSwapChain={} CreateSwapChainForHwnd={}",
+				phase, capture.chain && capture.queue, capture.observingCreate, capture.observingCreateForHwnd);
+		}
 
 		bool IsWindowFocused(HWND a_window)
 		{
@@ -572,7 +579,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 			// Only Streamline hides the native queue. Capture it during creation
 			// to allow enabling warp later, without installing a Present hook.
 			const bool streamline = !anrStartup && !startupTransport_ && !NativePascalPresenter() && !intelStartup;
-			Reflex2::NativeSwapChainCaptureScope capture(streamline ? nativeFactory_.Get() : nullptr);
+			DxgiEntryHook::NativeSwapChainCaptureScope capture(streamline ? nativeFactory_.Get() : nullptr, window_);
 			if (anrStartup) {
 				if (!Check(nativeFactory_->CreateSwapChain(anr_.Queue(), &desc, &native), "ANR native swapchain")) { return fault_; }
 			} else if (NativePascalPresenter()) {
@@ -590,8 +597,9 @@ namespace TheosRenderPipeline::SourceDLSSG
 						XeFGConfiguration(), IntelPipelines(XeFGPipelineCache(), xefg_.PipelineCacheName(), xefg_.RuntimeModule()), nullptr, XeFGVSyncCadence()))) { return fault_; }
 				providerStatus_ = "Intel XeFG presenter; latency owner=XeLL";
 			} else if (!Check(streamlineFactory_->CreateSwapChain(queue_.Get(), &desc, &native), "Streamline swapchain")) { return fault_; }
-			capturedRealChain = capture.SwapChain();
-			capturedRealQueue = capture.Queue();
+			capturedRealChain = capture.chain;
+			capturedRealQueue = capture.queue;
+			if (streamline) { LogStreamlineCapture(capture, "startup"); }
 		}
 		retainedNative_ = native;
 		if (intelStartup) {
@@ -2510,14 +2518,15 @@ namespace TheosRenderPipeline::SourceDLSSG
 				}
 			} else {
 				const bool streamline = !native && replacementProvider_ == FrameGenerationProvider::NVIDIA && !PascalSwitchSupport();
-				Reflex2::NativeSwapChainCaptureScope capture(streamline ? nativeFactory_.Get() : nullptr);
+				DxgiEntryHook::NativeSwapChainCaptureScope capture(streamline ? nativeFactory_.Get() : nullptr, window_);
 				auto nativeDesc = presenterDesc_;
 				nativeDesc.BufferCount = 2;
 				nativeDesc.Flags &= ~UINT(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
 				created = native ? nativeFactory_->CreateSwapChain(queue_.Get(), &nativeDesc, &replacement) :
 					CreatePresenter(replacementProvider_, &replacement);
-				capturedRealChain = capture.SwapChain();
-				capturedRealQueue = capture.Queue();
+				capturedRealChain = capture.chain;
+				capturedRealQueue = capture.queue;
+				if (streamline && SUCCEEDED(created)) { LogStreamlineCapture(capture, "replacement"); }
 			}
 			// Retain partial creation until the discard callback proves retirement.
 			retainedNative_ = replacement;

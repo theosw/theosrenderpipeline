@@ -1,5 +1,6 @@
 #include "FrameGen/PresenterFactory.h"
 #include "FrameGen/PresenterReleaseProbe.h"
+#include "DxgiEntryHook.h"
 #include <d3d12sdklayers.h>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +12,15 @@ static void Require(bool ok, const char* what)
     if (!ok) { std::fprintf(stderr, "FAIL %s\n", what); std::exit(1); }
 }
 static void Check(HRESULT hr, const char* what) { Require(SUCCEEDED(hr), what); }
+
+static std::atomic<DxgiEntryHook::CreateSwapChainFn> previousCreate{};
+static unsigned forwarded{};
+static HRESULT STDMETHODCALLTYPE ForwardCreate(IDXGIFactory* factory, IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc,
+    IDXGISwapChain** out)
+{
+    ++forwarded;
+    return previousCreate.load()(factory, device, desc, out);
+}
 
 int main()
 {
@@ -39,7 +49,43 @@ int main()
     ComPtr<PresenterFactory> capture;
     capture.Attach(new PresenterFactory(factory2.Get()));
     ComPtr<IDXGISwapChain1> chain;
-    Check(capture->CreateSwapChainForHwnd(queue.Get(), window, &desc, nullptr, nullptr, &chain), "capture actual native");
+    auto otherWindow = CreateWindowExW(0, L"STATIC", L"TRP legacy creation test", WS_OVERLAPPEDWINDOW,
+        0, 0, 64, 64, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    Require(otherWindow != nullptr, "second window");
+    auto** table = *reinterpret_cast<void***>(factory2.Get());
+    const auto create = table[10], createForHwnd = table[15];
+    {
+        DxgiEntryHook::NativeSwapChainCaptureScope outer(factory2.Get(), otherWindow);
+        {
+            DxgiEntryHook::NativeSwapChainCaptureScope inner(factory2.Get(), window);
+            Require(table[10] == create && table[15] == createForHwnd, "capture preserves both DXGI slots");
+            Check(capture->CreateSwapChainForHwnd(queue.Get(), window, &desc, nullptr, nullptr, &chain), "capture actual native");
+            Require(inner.chain == chain.Get() && inner.queue.Get() == queue.Get(), "capture HWND native and actual queue");
+        }
+        Require(!outer.chain && !outer.queue, "nested observation stays local");
+        Require(DxgiEntryHook::InstallCreateSwapChain(factory2.Get(), &ForwardCreate, previousCreate),
+            "a hook can register after observation installed the dispatcher");
+        DXGI_SWAP_CHAIN_DESC legacy{};
+        Check(chain->GetDesc(&legacy), "legacy description");
+        legacy.OutputWindow = otherWindow;
+        ComPtr<IDXGISwapChain> second;
+        Check(factory2->CreateSwapChain(next.Get(), &legacy, &second), "legacy native creation");
+        Require(forwarded == 1, "later hook forwards exactly once");
+        Require(outer.chain == second.Get() && outer.queue.Get() == next.Get(), "outer scope restored with exact queue");
+        PresenterReleaseProbe probe(second.Get());
+        second.Reset();
+        probe.Release([](UINT, void*, HRESULT hr, ULONG) { Check(hr, "legacy buffer probe"); },
+            [](void*, ULONG n) { Require(n == 0, "active capture holds no chain reference"); });
+    }
+    Require(table[10] == create && table[15] == createForHwnd, "both slots unchanged after capture");
+    {
+        DxgiEntryHook::NativeSwapChainCaptureScope wrongWindow(factory2.Get(), window);
+        ComPtr<IDXGISwapChain1> unrelated;
+        Check(factory2->CreateSwapChainForHwnd(queue.Get(), otherWindow, &desc, nullptr, nullptr, &unrelated),
+            "unrelated creation succeeds");
+        Require(!wrongWindow.chain && !wrongWindow.queue, "ignore a different HWND on the same thread");
+    }
+    DestroyWindow(otherWindow);
     Require(capture->Native() == chain.Get(), "captured identity");
     ComPtr<IDXGISwapChain> retained = capture->Native();
     chain.Reset(); capture->ReleaseNative(); capture.Reset();

@@ -171,12 +171,9 @@ void main(uint3 id : SV_DispatchThreadID)
             return count;
         }
 
-        constexpr std::size_t kFactoryCreateSwapChainSlot = 10;
-        constexpr std::size_t kFactoryCreateSwapChainForHwndSlot = 15;
         constexpr std::size_t kSwapChainPresentSlot = 8;
         constexpr std::size_t kSwapChainPresent1Slot = 22;
 
-        thread_local NativeSwapChainCaptureScope* tCaptureScope = nullptr;
         thread_local bool tInPresentHook = false;
 
         struct PresentRecursionGuard
@@ -194,26 +191,6 @@ void main(uint3 id : SV_DispatchThreadID)
                 if (owns) { tInPresentHook = false; }
             }
         };
-
-        using FnFactoryCreate = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
-        using FnFactoryCreateHwnd = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, HWND,
-            const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
-
-        struct PatchedFactoryVtable
-        {
-            VtableHookSlot create;
-            VtableHookSlot createHwnd;
-        };
-
-        std::mutex gFactoryVtableMutex;
-        std::unordered_map<void**, PatchedFactoryVtable> gPatchedFactoryVtables;
-
-        PatchedFactoryVtable FindPatchedFactory(void** vtable)
-        {
-            std::scoped_lock lock(gFactoryVtableMutex);
-            const auto it = gPatchedFactoryVtables.find(vtable);
-            return it != gPatchedFactoryVtables.end() ? it->second : PatchedFactoryVtable{};
-        }
 
         using FnPresent = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
         using FnPresent1 = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
@@ -305,82 +282,6 @@ void main(uint3 id : SV_DispatchThreadID)
     }
 
 #endif
-
-    // ---- NativeSwapChainCaptureScope ------------------------------------------------------------
-
-    NativeSwapChainCaptureScope::NativeSwapChainCaptureScope(IDXGIFactory* factory)
-    {
-        if (!factory) { return; }
-        vtable_ = *reinterpret_cast<void***>(factory);
-        if (!vtable_) { return; }
-
-        std::scoped_lock flock(gFactoryVtableMutex);
-        auto& entry = gPatchedFactoryVtables[vtable_];
-        hookedCreate_ = entry.create.Attach(vtable_, kFactoryCreateSwapChainSlot,
-            reinterpret_cast<void*>(&HookCreateSwapChain));
-        ComPtr<IDXGIFactory2> factory2;
-        if (SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(&factory2))) && factory2 &&
-            *reinterpret_cast<void***>(factory2.Get()) == vtable_) {
-            hookedCreateForHwnd_ = entry.createHwnd.Attach(vtable_, kFactoryCreateSwapChainForHwndSlot,
-                reinterpret_cast<void*>(&HookCreateSwapChainForHwnd));
-        }
-        tCaptureScope = this;
-    }
-
-    NativeSwapChainCaptureScope::~NativeSwapChainCaptureScope()
-    {
-        if (tCaptureScope == this) { tCaptureScope = nullptr; }
-        if (vtable_) {
-            std::scoped_lock flock(gFactoryVtableMutex);
-            auto& entry = gPatchedFactoryVtables.at(vtable_);
-            if (hookedCreateForHwnd_) {
-                entry.createHwnd.Detach(vtable_, kFactoryCreateSwapChainForHwndSlot,
-                    reinterpret_cast<void*>(&HookCreateSwapChainForHwnd));
-            }
-            if (hookedCreate_) {
-                entry.create.Detach(vtable_, kFactoryCreateSwapChainSlot,
-                    reinterpret_cast<void*>(&HookCreateSwapChain));
-            }
-        }
-    }
-
-    HRESULT STDMETHODCALLTYPE NativeSwapChainCaptureScope::HookCreateSwapChain(
-        IDXGIFactory* self, IUnknown* pDevice, DXGI_SWAP_CHAIN_DESC* pDesc, IDXGISwapChain** ppSwapChain)
-    {
-        auto* scope = tCaptureScope;
-        const auto patched = FindPatchedFactory(*reinterpret_cast<void***>(self));
-        const auto orig = reinterpret_cast<FnFactoryCreate>(patched.create.original);
-        if (!orig) { return E_UNEXPECTED; }
-        const HRESULT hr = orig(self, pDevice, pDesc, ppSwapChain);
-        if (scope && SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && pDevice) {
-            ComPtr<ID3D12CommandQueue> queue;
-            if (SUCCEEDED(pDevice->QueryInterface(IID_PPV_ARGS(&queue))) && queue) {
-                scope->capturedChain_ = *ppSwapChain;
-                scope->capturedQueue_ = queue;
-            }
-        }
-        return hr;
-    }
-
-    HRESULT STDMETHODCALLTYPE NativeSwapChainCaptureScope::HookCreateSwapChainForHwnd(
-        IDXGIFactory2* self, IUnknown* pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc,
-        const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc, IDXGIOutput* pRestrictToOutput,
-        IDXGISwapChain1** ppSwapChain)
-    {
-        auto* scope = tCaptureScope;
-        const auto patched = FindPatchedFactory(*reinterpret_cast<void***>(self));
-        const auto orig = reinterpret_cast<FnFactoryCreateHwnd>(patched.createHwnd.original);
-        if (!orig) { return E_UNEXPECTED; }
-        const HRESULT hr = orig(self, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
-        if (scope && SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && pDevice) {
-            ComPtr<ID3D12CommandQueue> queue;
-            if (SUCCEEDED(pDevice->QueryInterface(IID_PPV_ARGS(&queue))) && queue) {
-                scope->capturedChain_ = *ppSwapChain;
-                scope->capturedQueue_ = queue;
-            }
-        }
-        return hr;
-    }
 
     // ---- PostFgPresentHook ----------------------------------------------------------------------
 
