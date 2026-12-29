@@ -1,11 +1,33 @@
 #pragma once
+#include <d3d12.h>
 #include <dxgi.h>
+#include <wrl/client.h>
 #include <atomic>
 
 namespace TheosRenderPipeline::DxgiEntryHook
 {
     using CreateSwapChainFn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
     using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
+
+    // Observe Streamline's native creation on this thread and HWND only. The
+    // entry detours stay installed, so even during capture a predecessor can
+    // look up its own trampoline by the original factory vtable entry.
+    struct NativeSwapChainCaptureScope final
+    {
+        NativeSwapChainCaptureScope(IDXGIFactory* factory, HWND window);
+        ~NativeSwapChainCaptureScope();
+        NativeSwapChainCaptureScope(const NativeSwapChainCaptureScope&) = delete;
+        NativeSwapChainCaptureScope& operator=(const NativeSwapChainCaptureScope&) = delete;
+
+        const HWND window;
+        bool observingCreate{};
+        bool observingCreateForHwnd{};
+        IDXGISwapChain* chain{}; // Borrowed. An extra reference breaks presenter retirement probes.
+        Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+
+    private:
+        NativeSwapChainCaptureScope* previous_;
+    };
 
     // Install a thread-safe MinHook inline entry detour on factory->vtable[10]
     // (IDXGIFactory::CreateSwapChain) without modifying the vtable slot.

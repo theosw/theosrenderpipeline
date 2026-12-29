@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.21)
 
 project(
 	TheosRenderPipeline
-	VERSION 0.8.1
+	VERSION 0.8.2
 	LANGUAGES C CXX
 )
 
@@ -816,7 +816,7 @@ if(TRP_BUILD_COMPATIBILITY_TESTS)
     target_compile_features(TRPPresenterFactoryTests PRIVATE cxx_std_23)
     target_compile_definitions(TRPPresenterFactoryTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_include_directories(TRPPresenterFactoryTests PRIVATE src)
-    target_link_libraries(TRPPresenterFactoryTests PRIVATE d3d12 dxgi user32)
+    target_link_libraries(TRPPresenterFactoryTests PRIVATE TRPD3D11EntryObservers d3d12 dxgi user32)
     add_test(NAME PresenterFactory COMMAND TRPPresenterFactoryTests)
     add_executable(TRPPresenterReplacementTests tests/PresenterReplacementTests.cpp)
     target_compile_features(TRPPresenterReplacementTests PRIVATE cxx_std_23)

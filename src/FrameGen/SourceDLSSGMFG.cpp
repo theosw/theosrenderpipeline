@@ -35,7 +35,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 	[[noreturn]] void MFGUnlock::Fail(const char* reason)
 	{
 		Fail(reason, (state_.adapter == midpoint_fix::AdapterKind::Ampere || state_.adapter == midpoint_fix::AdapterKind::Turing) ?
-			std::string("RTX 20/30-series frame generation requires the Universal compatibility path.\n"
+			std::string("Turing RTX and RTX 30-series frame generation requires the Universal compatibility path.\n"
 				"Keep SourceDLSSGMFGUnlock=true and include TheosRenderPipeline.log when reporting this startup failure.\n") :
 			std::format("Temporal error: {}. Attempts: {}.\n\n"
 				"Set SourceDLSSGMFGUnlock=false under [Experimental] in SKSE/Plugins/TheosRenderPipeline.User.ini to use the unmodified NVIDIA runtime.\n",
@@ -82,15 +82,15 @@ namespace TheosRenderPipeline::SourceDLSSG
 		}
 		const auto version = read ? NvidiaDriverVersion(userMode.LowPart) : 0u;
 		if (!version) {
-			spdlog::warn("[SourceDLSSG MFG] NVIDIA driver version unavailable; RTX 20/30 frame generation needs {} or newer",
+			spdlog::warn("[SourceDLSSG MFG] NVIDIA driver version unavailable. Turing RTX and RTX 30 frame generation needs {} or newer",
 				DriverVersionText(kBackportRecommendedDriver));
 			return true;
 		}
-		spdlog::info("[SourceDLSSG MFG] NVIDIA driver {}; RTX 20/30 frame generation needs {} or newer",
+		spdlog::info("[SourceDLSSG MFG] NVIDIA driver {}. Turing RTX and RTX 30 frame generation needs {} or newer",
 			DriverVersionText(version), DriverVersionText(kBackportMinimumDriver));
 		if (BackportDriverSupported(version)) { return true; }
 		// Known from the version alone, before any module is loaded: the kernels would fail to compile every frame.
-		return Refuse(std::format("NVIDIA driver {} is too old for RTX 20/30 frame generation", DriverVersionText(version)));
+		return Refuse(std::format("NVIDIA driver {} is too old for Turing RTX or RTX 30 frame generation", DriverVersionText(version)));
 	}
 	void MFGUnlock::EnterStartupScope() noexcept { trp::ampere::EnterStartupScope(); }
 	void MFGUnlock::LeaveStartupScope() noexcept { trp::ampere::LeaveStartupScope(); }
@@ -120,7 +120,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		spdlog::info("[SourceDLSSG MFG] selected route={} compatibilityRequested={}",
 			state_.UsesTuringUnlock() ? "Turing" : state_.UsesAmpereUnlock() ? "Ampere" : state_.UsesAdaUnlock() ? "Ada" : "Native", state_.requested);
 		if ((adapter == midpoint_fix::AdapterKind::Ampere || adapter == midpoint_fix::AdapterKind::Turing) && !state_.requested) {
-			return Refuse("RTX 20/30-series detected, but SourceDLSSGMFGUnlock=false disables its compatibility path. "
+			return Refuse("SourceDLSSGMFGUnlock=false disables frame generation on Turing RTX and RTX 30-series cards. "
 				"Set it to true in the winning MO2 INI (including Overwrite) and restart");
 		}
 		return !state_.UsesProviderBackport() || CheckBackportDriver(device, userModeDriver);
@@ -136,7 +136,7 @@ namespace TheosRenderPipeline::SourceDLSSG
                     spdlog::critical("[SourceDLSSG Turing] {}", detail);
                     spdlog::default_logger()->flush();
                     const auto hint = StartupHints::DialogHintFor(detail, StartupHints::CurrentFacts(detail));
-                    util::report_and_fail(std::format("Theo's Render Pipeline: RTX 20 frame-generation compatibility stopped.\n\n{}\n\n{}{}"
+                    util::report_and_fail(std::format("Theo's Render Pipeline: Turing RTX frame-generation compatibility stopped.\n\n{}\n\n{}{}"
                         "See TheosRenderPipeline.log for details. Skyrim will close after this message.",
                         detail, hint, hint.empty() ? "" : "\n"));
                 })) {

@@ -1,4 +1,4 @@
-# Experimental RTX 20 compatibility
+# Experimental Turing RTX compatibility
 
 Universal's Turing path prepares the supported DLSS-G provider for SM75 before
 Streamline initialization, retaining all released 0.2.5 fixes. Standard supplies
@@ -26,8 +26,11 @@ selection, failure handling, integration and validation. See
 
 - Supported provider: DLSS-G 310.9.1, SHA-256
   `FF6E90EB78B827927DFF5B4ECC6B1C870C2E9BCA29ED9F48C7D348CC9E170B82`.
-- Physical RTX 20 identification is required; SM75 alone also describes GTX 16
-  and does not admit it. Existing RTX 30/40 paths are preserved.
+- CUDA and NVAPI must agree on the physical Turing adapter. The product check
+  admits GeForce RTX 2060/2070/2080 variants, Quadro RTX 3000/4000/5000/6000/8000
+  and TITAN RTX. GTX 16 and other non-RTX SM75 devices remain excluded.
+  The Quadro and TITAN models have product-name tests only. Hardware validation
+  of frame generation on those models is still pending.
 - Candidate `b96baa393dbc1996b403cf200c2088f3046b5d5d` has a volunteer RTX 2060
   run on Skyrim 1.6.1170 with ENB/ReShade: 1920x1080 output, 1280x720 DLSS Quality,
   reported 144 Hz and VSync. Across about 25 minutes the runtime reports
