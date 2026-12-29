@@ -1,37 +1,43 @@
-# RTX 20 compatibility — Universal 0.4.0
+# Experimental Turing RTX frame generation in Universal 0.8.2
 
-This retains the RTX 2060-tested compatibility path and the released maintenance fixes.
-Earlier compatibility builds have positive ENB/RTX 4080 SUPER regression feedback.
-RTX 20 support remains experimental. Intended cards are RTX 2060, 2070 and
-2080 variants; GTX 16 and other Turing products are excluded.
+The Turing path accepts GeForce RTX 2060, 2070 and 2080 variants, Quadro
+RTX 3000, 4000, 5000, 6000 and 8000, and TITAN RTX. The GPU must match the
+physical rendering adapter and report Turing through CUDA and NVAPI.
+GTX 16 and other non-RTX cards remain excluded.
 
-Keep Standard enabled for its runtimes (0.3.0 and 0.2.5 supply the same bundle).
-Disable the previous Universal edition and enable Universal 0.4.0 below Standard
-in MO2. Existing settings can stay; compatibility requires
-`[Experimental] SourceDLSSGMFGUnlock=true`. Packaged defaults remain x2,
-dynamic MFG off and NR off. No NVIDIA runtime replacement is part of this fix.
+An earlier RTX 2060 test reached x2, x3, x4 and x6 with ENB and ReShade.
+The Quadro and TITAN models still need in-game testing. Results on one GPU
+do not establish image quality or display cadence on another.
 
-Use windowed/borderless mode with hardware-accelerated GPU scheduling. With
-Community Shaders, disable its frame generation, Reflex and HDR. Keep other
-upscaler/frame-generation injectors disabled. Leave HDR off for this compatibility
-test; HDR on RTX 20 has not been tested.
+## Set up
 
-1. With NR off, compare FG off/x2/x4 in the same scene and observe camera motion.
-2. Play through a loading screen, open/close the menu and toggle FG off/on.
-3. Save settings and restart once. Test NR separately afterward; it is expensive
-   on the recorded RTX 2060 setup.
+Install Standard 0.8.2 and enable Universal 0.8.2 below it in MO2.
+Disable older TRP packages. Keep `SourceDLSSGMFGUnlock=true` under
+`[Experimental]` in the active settings. Standard supplies the NVIDIA
+runtimes. Keep its bundled Streamline-RTX20-30 folder intact.
 
-Send an End-menu screenshot and `TheosRenderPipeline.log` from
-`Documents/My Games/Skyrim Special Edition/SKSE` before another launch overwrites
-it. Include GPU/driver, ENB or CS and the settings used. On startup/kernel failure,
-send the message and log rather than repeatedly reinstalling.
+Start with windowed or borderless SDR, hardware-accelerated GPU scheduling
+enabled, Neural Rendering off and Frame Warp off. Disable competing frame
+generation and upscaling injectors. If using Community Shaders, enable
+Theo's Render Pipeline under Presets > Baseline and verify CS frame
+generation and Reflex are off.
 
-The log should select `route=Turing` and `stage=network-selection` with
-`target=SM75 networks=2 kernelLoads=39 source=prepared-PTX`. This identifies
-preparation; actual output and image quality are separate observations.
+## Check output
 
-To roll back, disable Universal 0.4.0 and restore the previous setup. Standard
-alone is not an RTX 20 FG fallback because TRP still requires its FG host at
-startup. This RTX 2060 result does not establish other RTX 20 models, CS on
-RTX 20, repeated restart stability, image equivalence or physical display
-cadence. Weapon jitter remains unresolved; NR can be expensive on this GPU.
+1. Compare frame generation off, x2 and x4 on the same route. Use the End
+   menu to check the active provider and runtime output. Watch for camera
+   jitter and HUD movement.
+2. Go through a loading screen, open and close a menu, and toggle frame
+   generation off and back on.
+3. Save settings and restart once. Test Neural Rendering separately.
+
+The log should show `route=Turing` and `stage=network-selection` with
+`target=SM75 networks=2 kernelLoads=39 source=prepared-PTX`. Those lines
+confirm preparation. Check `actuallyPresented` in active gameplay to see
+how many outputs the runtime reports.
+
+For a report, save `TheosRenderPipeline.log` from
+`Documents/My Games/Skyrim Special Edition/SKSE` before the next launch.
+Include the GPU, driver, graphics mods, settings, and a screenshot of the
+End menu or any startup error. If the test fails, disable both 0.8.2
+packages and restore your previous matched pair and settings.
