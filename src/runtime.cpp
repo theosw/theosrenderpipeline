@@ -36,10 +36,14 @@ using Create = decltype(&NVSDK_NGX_D3D12_CreateFeature);
 // NVIDIA public NVAPI ABI: nvapi.h / nvapi_interface.h, CreateCuModule.
 using CreateModule = int (__cdecl*)(ID3D12Device*, const void*, std::uint32_t, void**);
 constexpr std::uint32_t kAmpere = 0x170, kAda = 0x190, kTuring = 0x160;
-bool IsRTX20(std::string_view name) {
-    // SM75 also includes GTX 16; do not expose RTX features based on SM alone.
+bool IsTuringRTX(std::string_view name) {
+    // BindAdapter has already matched the physical Turing GPU. SM75 also
+    // includes GTX 16 and non-RTX workstation cards.
     if (name.starts_with("NVIDIA ")) name.remove_prefix(7);
-    for (const auto model : {"GeForce RTX 2060", "GeForce RTX 2070", "GeForce RTX 2080"}) {
+    if (name == "TITAN RTX") return true;
+    for (const auto model : {"GeForce RTX 2060", "GeForce RTX 2070", "GeForce RTX 2080",
+                             "Quadro RTX 3000", "Quadro RTX 4000", "Quadro RTX 5000",
+                             "Quadro RTX 6000", "Quadro RTX 8000"}) {
         const std::string_view prefix(model);
         if (name.starts_with(prefix) && (name.size()==prefix.size() || name[prefix.size()]==' ')) return true;
     }
@@ -323,8 +327,10 @@ bool BindAdapter(ID3D12Device* device) {
     if (s.targetSm==75) {
         const auto getName=reinterpret_cast<GetName>(s.query(0xceee8e9f));
         std::array<char,64> name{};
-        if (!getName || getName(s.gpu,name.data())!=0 || name.back()!=0 || !IsRTX20(name.data()))
-            return Fail("SM75 test requires a physical GeForce RTX 2060, 2070 or 2080; GTX 16 and other Turing products are not qualified");
+        if (!getName || getName(s.gpu,name.data())!=0 || name.back()!=0)
+            return Fail("NVAPI could not identify the physical Turing GPU model");
+        if (!IsTuringRTX(name.data()))
+            return Fail("Turing frame generation requires a GeForce RTX 2060/2070/2080, Quadro RTX 3000/4000/5000/6000/8000 or TITAN RTX");
         Message(name.data());
     }
     return true;

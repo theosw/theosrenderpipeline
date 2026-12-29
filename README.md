@@ -1,7 +1,7 @@
 # DLSS-G Turing compatibility
 
 Windows/C++ compatibility component that runs NVIDIA DLSS-G frame generation and
-multi-frame generation on RTX 20 (Turing) GPUs, alongside the RTX 30 (Ampere) and
+multi-frame generation on Turing RTX GPUs, alongside the RTX 30 (Ampere) and
 RTX 40 (Ada) unlock paths. It has shipped in the Universal edition of
 [Theo's Render Pipeline](https://github.com/theosw/theosrenderpipeline) (TRP) for
 Skyrim since 0.3.0, where RTX 20 users report working frame generation. It is a
@@ -22,7 +22,8 @@ selection, failure diagnosis and tests. See [credits](THIRD-PARTY.md).
 
 ## Scope
 
-- Physical RTX 20 detection; GTX 16 and unrelated SM75 devices are not admitted.
+- Physical Turing RTX detection for GeForce RTX 20, Quadro RTX and TITAN RTX.
+  Quadro and TITAN support is experimental and unverified in game.
 - SM75 PTX preparation, temporal program conversion and exact provider checks.
 - Selection of the matching PTX endpoint networks instead of raw SM86 cubins.
 - Scoped module/resolver interception, transactional writes and a synchronous

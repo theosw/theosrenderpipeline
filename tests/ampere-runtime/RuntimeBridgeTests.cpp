@@ -364,10 +364,16 @@ void FalseSuccess() {
 int main(int argc,char** argv) {try {
     Require(argc==2,"runtime_tests <case>");std::string mode=argv[1];
     if(mode.starts_with("turing-")) { mode.erase(0,7);State().nativeArchitecture=kTuring;State().targetSm=75; }
-    Require(IsRTX20("NVIDIA GeForce RTX 2060") && IsRTX20("GeForce RTX 2070 SUPER") &&
-        IsRTX20("GeForce RTX 2080 Ti") && IsRTX20("GeForce RTX 2070 with Max-Q Design"), "RTX20 product admission");
-    Require(!IsRTX20("GeForce GTX 1660 Ti") && !IsRTX20("GeForce GTX 1650") && !IsRTX20("Quadro RTX 4000") &&
-        !IsRTX20("GeForce RTX 3060") && !IsRTX20("GeForce RTX 20600") && !IsRTX20(""), "unqualified SM75 products refused");
+    for (const auto name : {"NVIDIA GeForce RTX 2060", "GeForce RTX 2070 SUPER", "GeForce RTX 2080 Ti",
+                            "GeForce RTX 2070 with Max-Q Design", "Quadro RTX 3000", "Quadro RTX 4000",
+                            "NVIDIA Quadro RTX 5000 with Max-Q Design", "NVIDIA Quadro RTX 6000",
+                            "Quadro RTX 6000", "Quadro RTX 8000", "TITAN RTX", "NVIDIA TITAN RTX"})
+        Require(IsTuringRTX(name), name);
+    for (const auto name : {"GeForce GTX 1660 Ti", "NVIDIA GeForce GTX 1650", "Quadro T2000", "Tesla T4",
+                            "GeForce RTX 3060", "GeForce RTX 20600", "Quadro RTX 60000", "Quadro RTX 6000X",
+                            "Quadro RTX 7000", "RTX 6000 Ada Generation", "RTX A6000", "TITAN RTX2",
+                            "TITAN V", "RTX", ""})
+        Require(!IsTuringRTX(name), name);
     Require(midpoint_fix::ClassifyCUDAAdapter(7,5)==midpoint_fix::AdapterKind::Turing,"SM75 selects Turing");
     Require(midpoint_fix::ClassifyCUDAAdapter(8,6)==midpoint_fix::AdapterKind::Ampere,"SM86 selects Ampere");
     Require(midpoint_fix::ClassifyCUDAAdapter(8,9)==midpoint_fix::AdapterKind::Ada,"SM89 selects Ada");
