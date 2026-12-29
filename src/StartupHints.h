@@ -47,7 +47,8 @@ namespace TheosRenderPipeline::StartupHints
         if (Contains(status, "swapchain ownership was not acquired")) { return Failure::SwapchainNotAcquired; }
         if (Contains(status, "configured DLSS-G module or required export missing") ||
             Contains(status, "prepared Ampere modules changed")) { return Failure::CompatibilityRuntimeMissing; }
-        if (Contains(status, "is too old for RTX 20/30 frame generation")) { return Failure::DriverTooOld; }
+        if (Contains(status, "is too old for RTX 20/30 frame generation") ||
+            Contains(status, "is too old for Turing RTX or RTX 30 frame generation")) { return Failure::DriverTooOld; }
         if (Contains(status, "direct DLSS feature initialization failed")) { return Failure::DLSSUnavailable; }
         if (Contains(status, "SourceDLSSGMFGUnlock=false disables")) { return Failure::CompatibilityDisabled; }
         if (Contains(status, "Intel XeFG startup")) { return Failure::XeFGUnavailable; }
@@ -98,7 +99,7 @@ namespace TheosRenderPipeline::StartupHints
             break;
         case Failure::FrameGenerationUnavailable:
             if (facts.frameGenerationUnsupportedReported) { line("NVIDIA's runtime reported DLSS frame generation as unsupported on this system."); }
-            if (!facts.universal) { line("RTX 20/30 cards need the Universal edition installed below Standard in MO2."); }
+            if (!facts.universal) { line("Turing RTX and RTX 30 cards need the Universal edition installed below Standard in MO2."); }
             if (facts.frameGenerationOverrideReported) {
                 line("NVIDIA reported a frame-generation override. In NVIDIA App's Skyrim profile, set the DLSS overrides to "
                      "Use the 3D application setting.");
@@ -152,7 +153,7 @@ namespace TheosRenderPipeline::StartupHints
             }
             break;
         case Failure::CompatibilityDisabled:
-            line("RTX 20 and RTX 30 cards need TRP's compatibility path for frame generation, and a setting turns it off. "
+            line("Turing RTX and RTX 30 cards need TRP's compatibility path for frame generation, and a setting turns it off. "
                  "Set SourceDLSSGMFGUnlock=true under [Experimental] in SKSE/Plugins/TheosRenderPipeline.User.ini "
                  "(in MO2, also check Overwrite), then start Skyrim again.");
             break;

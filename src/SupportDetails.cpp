@@ -34,7 +34,7 @@ namespace TheosRenderPipeline::Support
             }
             if (view.provider == FrameGenerationProvider::NVIDIA) {
                 const auto& mfg = view.mfg;
-                summary.frameGeneration += std::format(" | path {}", mfg.UsesTuringUnlock() ? "RTX 20 compatibility" :
+                summary.frameGeneration += std::format(" | path {}", mfg.UsesTuringUnlock() ? "Turing RTX compatibility" :
                     mfg.UsesAmpereUnlock() ? "RTX 30 compatibility" : mfg.UsesAdaUnlock() ? "RTX 40 unlock" : "native");
                 if (!mfg.status.empty()) { summary.frameGeneration += std::format(" ({})", mfg.status); }
             } else if (view.provider == FrameGenerationProvider::ANR) {

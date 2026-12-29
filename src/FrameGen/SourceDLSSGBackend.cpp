@@ -189,7 +189,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 			if (std::filesystem::is_regular_file(backport / L"nvngx_dlssg.dll", error) &&
 				std::filesystem::is_regular_file(backport / L"sl.interposer.dll", error)) {
 				logger::info("[SourceDLSSG] {} uses the DLSS-G 310.9.1 set: {}",
-					mfgUnlock_.Snapshot().UsesTuringUnlock() ? "RTX 20" : "RTX 30 (RTX30LegacyDLSSG)", backport.string());
+					mfgUnlock_.Snapshot().UsesTuringUnlock() ? "Turing RTX" : "RTX 30 (RTX30LegacyDLSSG)", backport.string());
 				directory_ = backport;
 			} else {
 				logger::warn("[SourceDLSSG] DLSS-G 310.9.1 folder {} is missing; using {}", backport.string(), directory_.string());

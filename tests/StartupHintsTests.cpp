@@ -32,6 +32,7 @@ int main()
     Require(Classify("NVAPI does not match the physical compatibility adapter") == Failure::CompatibilityAdapterUnidentified, "NVAPI");
     Require(Classify("Ampere provider ABI is unsupported") == Failure::CompatibilityRuntimeUnsupported, "unsupported runtime");
     Require(Classify("NVIDIA driver 566.36 is too old for RTX 20/30 frame generation") == Failure::DriverTooOld, "old driver");
+    Require(Classify("NVIDIA driver 566.36 is too old for Turing RTX or RTX 30 frame generation") == Failure::DriverTooOld, "Turing driver");
     Require(Has(Hint(Failure::DriverTooOld, {}), "572.16 or newer"), "old driver hint names the version to install");
 
     // Smooth Motion on (RTX 4080 SUPER, driver 621.01): NGX could not create its D3D11 kernels and TRP stopped with this status.

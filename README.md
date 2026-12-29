@@ -4,9 +4,9 @@ Rendering integration for Skyrim: NVIDIA DLSS/DLAA and frame generation,
 experimental Intel XeSS upscaling and XeFG frame generation, optional Neural
 Rendering (NR), and native-resolution menus and HUD.
 
-**0.8.1** fixes the disappearing HUD and reduces third-person hair ghosting
-when using Reflex 2 with Community Shaders or Bottled Shaders. Universal
-also fixes a long pause when first switching to XeFG Tensor.
+**0.8.2** hardens DXGI swapchain creation and fixes a startup failure with
+CS Video Fix 2.1. Universal also lets Quadro RTX and TITAN RTX owners try
+experimental Turing frame generation. These cards still need in-game testing.
 
 See [CHANGELOG.md](CHANGELOG.md) for release changes.
 

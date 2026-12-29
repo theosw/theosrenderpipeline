@@ -1,4 +1,9 @@
-# Theo's Render Pipeline — Universal, 0.8.1
+# Theo's Render Pipeline — Universal, 0.8.2
+
+Version 0.8.2 hardens DXGI swapchain creation and fixes a startup failure
+with CS Video Fix 2.1. Experimental Turing frame generation now accepts
+Quadro RTX 3000, 4000, 5000, 6000, 8000 and TITAN RTX. In-game testing on
+these cards is pending. GTX 16 and non-RTX workstation cards remain excluded.
 
 Version 0.8.1 fixes the disappearing HUD and reduces third-person hair
 ghosting with Reflex 2 on Community Shaders and Bottled Shaders. It also
@@ -220,7 +225,7 @@ GTX 10 DLSS-G provider, its compatibility pack and NVIDIA-LICENSES.txt.
 For the other NVIDIA runtimes, download the SR/FG files below and the NR
 runtime if you want NR.
 Alternatively, install Standard first and Universal after it in MO2; Standard
-0.8.1 supplies the complete NVIDIA and Intel runtime bundles, including the
+0.8.2 supplies the complete NVIDIA and Intel runtime bundles, including the
 original NR 310.9.16 and the retained older NR runtime. Universal adds the
 compatibility pack and legacy INT8 alternative. In that setup,
 skip the runtime downloads below.
@@ -485,7 +490,7 @@ an RTX 4080 SUPER: ordinary 6.8.0.2158 and full add-on 6.8.0.2155, with
 early NR and x4. Sky Reflection Fix's ReShade registration was excluded;
 Rumble passed a separate initial test. Combined third-party add-ons,
 Standard gameplay and CS with ReShade remain unverified. These were earlier
-development builds; the exact 0.8.1 package has not been tested with ReShade.
+development builds. The exact 0.8.2 package has not been tested with ReShade.
 
 MartysMods ReGrade+ (ReShade 6.6 or newer) used to crash the game while TRP
 started ReShade: it prepares itself only in a device event that ReShade does not

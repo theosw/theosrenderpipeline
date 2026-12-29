@@ -1,3 +1,13 @@
+# 0.8.2
+
+- Hardened DXGI swapchain creation during startup and frame generation
+  provider changes.
+- Fixed a bug with CS Video Fix 2.1 that could prevent Skyrim from starting
+  with error 0x887A0001, even with Frame Warp off.
+- Universal now allows Quadro RTX 3000, 4000, 5000, 6000, 8000 and TITAN RTX
+  to try experimental Turing frame generation. In-game validation on these
+  cards is pending.
+
 # 0.8.1
 
 - Fixed the HUD disappearing when moving the mouse with Reflex 2 and
