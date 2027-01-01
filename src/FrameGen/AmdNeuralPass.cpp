@@ -62,7 +62,8 @@ namespace TheosRenderPipeline::SourceDLSSG {
     }
     std::filesystem::path AmdNeuralPass::RuntimePath() { return Directory()/L"dlss5nr_runtime.dll"; }
     std::filesystem::path AmdNeuralPass::ModelPath() { return Directory().parent_path()/L"NVIDIA"/L"nvngx_dlssnr_310.9.16.dll"; }
-    const char* AmdNeuralPass::Availability(bool amdAdapter) {
+    const char* AmdNeuralPass::Availability([[maybe_unused]] bool amdAdapter)
+    {
 #if !defined(TRP_VENDOR_NEUTRAL_NR) && !defined(TRP_AMD_NR_TESTING)
         return NeuralRendering::kVendorEditionReason;
 #else

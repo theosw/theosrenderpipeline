@@ -1,6 +1,5 @@
 """CPU-only compiled PTX bounds checks. Requires CUDA 12.9 ptxas; no GPU."""
 from pathlib import Path
-import math
 import os
 import shutil
 import struct

@@ -104,7 +104,9 @@ HRESULT STDMETHODCALLTYPE SwapChain::GetDevice(REFIID a_iid, void** a_device)
 }
 
 // Times each host Present in three phases so a hitch names its stage.
-template<class InnerPresent> HRESULT SwapChain::PresentThrough(InnerPresent&& a_present, UINT sync, UINT flags, bool present1)
+template <class InnerPresent>
+HRESULT SwapChain::PresentThrough(InnerPresent&& a_present, [[maybe_unused]] UINT sync, [[maybe_unused]] UINT flags,
+                                  [[maybe_unused]] bool present1)
 {
 	using Clock = std::chrono::steady_clock;
 	const auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };

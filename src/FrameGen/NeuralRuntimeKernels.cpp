@@ -184,7 +184,7 @@ namespace TheosRenderPipeline::NeuralRendering
 
         struct FreeStorage { void operator()(void* address) const { if (address) { VirtualFree(address, 0, MEM_RELEASE); } } };
         using Storage = std::unique_ptr<void, FreeStorage>;
-        Storage NearbyStorage(std::uintptr_t module, std::size_t PackSize)
+        Storage NearbyStorage(std::uintptr_t module, std::size_t allocationBytes)
         {
             SYSTEM_INFO system{};
             GetSystemInfo(&system);
@@ -196,7 +196,7 @@ namespace TheosRenderPipeline::NeuralRendering
             // signed-displacement limits, including a below-image allocation.
             constexpr std::uintptr_t reach = 0x7F000000;
             const auto low = (std::max)(minimum, module > reach ? module-reach : minimum);
-            const auto high = (std::min)(maximum-PackSize, module+reach-PackSize);
+            const auto high = (std::min)(maximum - allocationBytes, module + reach - allocationBytes);
             const auto search = [&](std::uintptr_t start, std::uintptr_t limit) -> Storage {
                 auto address = (start+granularity-1) & ~(granularity-1);
                 while (address <= limit) {
@@ -204,8 +204,13 @@ namespace TheosRenderPipeline::NeuralRendering
                     if (!VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info))) { break; }
                     const auto regionEnd = reinterpret_cast<std::uintptr_t>(info.BaseAddress)+info.RegionSize;
                     if (regionEnd <= address) { break; }
-                    if (info.State == MEM_FREE && regionEnd-address >= PackSize) {
-                        if (auto* storage = VirtualAlloc(reinterpret_cast<void*>(address), PackSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) { return Storage(storage); }
+                    if (info.State == MEM_FREE && regionEnd - address >= allocationBytes)
+                    {
+                        if (auto* storage = VirtualAlloc(reinterpret_cast<void*>(address), allocationBytes,
+                                                         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
+                        {
+                            return Storage(storage);
+                        }
                     }
                     address = (regionEnd+granularity-1) & ~(granularity-1);
                 }

@@ -6,8 +6,16 @@
 #include "NativeUIBridge.h"
 #include "RenderDrawDataScan.h"
 
+// CommonLib 8.1.0 passes -16 to Xbyak's unsigned alignment mask in ContextHook.h.
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4245)
+#endif
 #include <RE/Skyrim.h>
 #include <SKSE/SKSE.h>
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 #include "../Shared/FileHash.h"
 #include "../Shared/ModuleInfo.h"
 

@@ -787,8 +787,9 @@ namespace TheosRenderPipeline::DlssgPascal
         if(s.demoted) return "GTX 10 DLSS-G could not allocate retained frame surfaces; restart to retry.";
         if(format != 28 && format != 87) return "GTX 10 DLSS-G requires 8-bit SDR output.";
         if(!SupportedOutput(width,height,format)) return "GTX 10 DLSS-G requires 1920x1080 or 2560x1440 SDR output.";
-        if(s.initialized && (width!=s.width || height!=s.height || format!=s.colorFormat ||
-            (rw && rw!=s.renderWidth) || (rh && rh!=s.renderHeight)))
+        if (s.initialized &&
+            (width != s.width || height != s.height || format != static_cast<unsigned>(s.colorFormat) ||
+             (rw && rw != s.renderWidth) || (rh && rh != s.renderHeight)))
             return "GTX 10 DLSS-G requires its initial output and render resolution; restore them or restart.";
         return nullptr;
     }
