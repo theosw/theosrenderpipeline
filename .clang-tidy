@@ -1,0 +1,15 @@
+Checks: >
+  -*,
+  bugprone-use-after-move,
+  bugprone-sizeof-expression,
+  bugprone-suspicious-memset-usage,
+  bugprone-dangling-handle,
+  bugprone-branch-clone,
+  bugprone-integer-division,
+  bugprone-unused-raii,
+  bugprone-assignment-in-if-condition,
+  performance-for-range-copy,
+  performance-unnecessary-copy-initialization,
+  performance-move-const-arg
+WarningsAsErrors: '*'
+HeaderFilterRegex: '(^|[/\\])(src|include)[/\\]'

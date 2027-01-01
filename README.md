@@ -425,6 +425,9 @@ data does not exclude a GPU fault, and breadcrumbs do not identify a cause alone
 
 ## Build
 
+Use [the code quality checks](tools/quality/README.md) for changed lines and the
+standalone MSVC and Clang builds. They run independently of the game build.
+
 Requires Windows, Visual Studio 2022 C++ tools/Windows SDK, CMake and vcpkg.
 Use CommonLibSSE-NG 8.1.0 at `3c0f5a87c3b166c9a6712d5c3bd180e9ac5ad0fd`,
 Streamline 2.11.1 public headers and NGX SDK headers/import library, the

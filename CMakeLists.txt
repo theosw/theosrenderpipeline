@@ -28,7 +28,7 @@ set(SKSE_SUPPORT_XBYAK ON CACHE BOOL "" FORCE)
 
 function(arp_configure_plugin_target target)
     if(CMAKE_GENERATOR MATCHES "Visual Studio")
-        target_compile_options(${target} PRIVATE /MP /W4 /permissive- /Zc:__cplusplus /utf-8)
+        target_compile_options(${target} PRIVATE /MP /W4 /WX /permissive- /Zc:__cplusplus /utf-8)
         target_link_options(${target} PRIVATE
             "$<$<CONFIG:DEBUG>:/INCREMENTAL;/OPT:NOREF;/OPT:NOICF>"
             "$<$<CONFIG:RELEASE>:/LTCG;/INCREMENTAL:NO;/OPT:REF;/OPT:ICF;/DEBUG:FULL>")

@@ -22,3 +22,5 @@ CMakeLists.txt text eol=lf
 *.ttf binary
 .gitignore text eol=lf
 *.ini text eol=lf
+
+tools/quality/pre-commit text eol=lf

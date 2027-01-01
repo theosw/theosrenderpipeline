@@ -1,0 +1,5 @@
+#!/bin/sh
+# Other worktrees may still be on branches predating these checks.
+if git ls-files --error-unmatch tools/Check-CodeQuality.ps1 >/dev/null 2>&1; then
+    exec pwsh -NoProfile -File tools/Check-CodeQuality.ps1 -Staged
+fi
