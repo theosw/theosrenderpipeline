@@ -480,6 +480,14 @@ namespace TheosRenderPipeline::SourceDLSSG
 			ProviderName(RequestedProvider()), ProviderName(provider_));
 		if ((!queue_ && !Check(device12_->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue_)), "presenting queue")) ||
 			!Check(interop_.Initialize(device11_.Get(), device12_.Get(), queue_.Get()), "shared interop")) { return fault_; }
+		if (NvidiaAdapter()) {
+			if (const auto created = frameEnd_.Create(device11_.Get(), adapter.Get()); SUCCEEDED(created)) {
+				logger::info("[SourceDLSSG] hidden D3D11 frame end created");
+			} else {
+				logger::warn("[SourceDLSSG] no hidden D3D11 frame end, fps may stay low after loading a save: 0x{:08X}",
+					static_cast<std::uint32_t>(created));
+			}
+		}
 #if defined(TRP_DLSSG_PASCAL)
         if (NativePascalPresenter()) {
             const auto* layers = PascalLayersUnavailable();
@@ -1642,6 +1650,10 @@ namespace TheosRenderPipeline::SourceDLSSG
 		// (or another native error) with an unexplained E_FAIL.
 		if (FAILED(a_result)) { Check(a_result, "native Present"); }
 		if (FAILED(a_result)) { return a_result; }
+		if (const auto ended = frameEnd_.EndFrame(); FAILED(ended)) {
+			logger::warn("[SourceDLSSG] hidden D3D11 frame end stopped, fps may stay low after loading a save: 0x{:08X}",
+				static_cast<std::uint32_t>(ended));
+		}
         if (NativePascalPresenter()) {
             nativePascalPrepared_ = nativePascalLayers_ = false;
             ++nativePascalFrame_;
