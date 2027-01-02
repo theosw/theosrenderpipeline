@@ -14,6 +14,7 @@
 #include "SourceDLSSGInterop.h"
 #include "SourceDLSSGDeviceLoss.h"
 #include "D3D11FrameCopy.h"
+#include "D3D11FrameEnd.h"
 #include "SourceDLSSGSession.h"
 #include "DlssgPreset.h"
 #include "CommunityLensMode.h"
@@ -549,6 +550,7 @@ namespace TheosRenderPipeline::SourceDLSSG
 		mutable std::mutex generationMutex_;
 		GenerationRequest generationRequest_;
 		Interop interop_;
+		D3D11FrameEnd frameEnd_; // NVIDIA only; stays empty on other GPUs.
 		DeviceLossDiagnostics deviceLoss_;
 #if defined(ARP_DEVELOPER_DIAGNOSTICS)
 		TheosRenderPipeline::SourceOutputCapture outputCapture_;

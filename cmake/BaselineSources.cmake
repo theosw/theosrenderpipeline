@@ -63,6 +63,7 @@ set(ARP_BASELINE_SOURCES
     src/FrameGen/SourceNvidiaFramePreparation.h
     src/FrameGen/SourceCameraSelection.h
     src/FrameGen/D3D11FrameCopy.h
+    src/FrameGen/D3D11FrameEnd.h
     src/FrameGen/D3D11ContextIsolation.h
     src/FrameGen/D3D12Helpers.h
     src/FrameGen/FinalFrameCapture.h
